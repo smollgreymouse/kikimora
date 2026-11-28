@@ -577,12 +577,16 @@ jobs:
             linux/tests/toad/mode-transition-crash-vm.sh
             linux/tests/toad/managed-dual-profile-netns.sh
             linux/tests/toad/vm-disconnect-teardown-acceptance.sh
+            linux/tests/toad/installed-desktop-journey-vm.sh
           )
           for file in "${files[@]}"; do
             test -f "$file"
             bash -n "$file"
             shellcheck --shell=bash --format=gcc --exclude=SC1091 "$file"
           done
+          # 09G-W6.1: the installed desktop journey's Python driver is compiled
+          # here so a syntax error fails the contract job, not a VM run.
+          python3 -m py_compile desktop/tests/installed_desktop_journey.py
       - name: Enforce the T1R2 identity contract on the Linux harnesses
         run: |
           set -euo pipefail
@@ -594,6 +598,7 @@ jobs:
             linux/tests/toad/mode-transition-crash-vm.sh
             linux/tests/toad/managed-dual-profile-netns.sh
             linux/tests/toad/vm-disconnect-teardown-acceptance.sh
+            linux/tests/toad/installed-desktop-journey-vm.sh
           )
           for file in "${files[@]}"; do
             grep -q "harness sha256:" "$file" ||

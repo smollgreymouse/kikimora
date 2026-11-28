@@ -301,9 +301,11 @@ target_link_libraries(real-core-e2e-test PRIVATE
 )
 add_test(NAME real-core-e2e COMMAND real-core-e2e-test)
 
-# 09G-W0.3: the shared FakeCore/RealCore semantic contract. The RealCore
-# create/remove rows are the designed red gate until W3 makes the role
-# lifecycle live — never skip or weaken them.
+# 09G-W0.3: the shared FakeCore/RealCore semantic contract. Its RealCore
+# create/remove rows were the designed red gate until 09G-W3 made the role
+# lifecycle live; they are now a required GREEN gate. The binary must always run
+# and execute the FakeCore rows, and on a platform that can host the fixture it
+# executes the RealCore rows too — never a whole-test QSKIP.
 qt_add_executable(core-semantic-contract-test
     tests/CoreSemanticContractTest.cpp
     tests/support/LiveCoreFixture.cpp

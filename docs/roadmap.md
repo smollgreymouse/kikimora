@@ -3238,16 +3238,58 @@ acceptance without a separate native macOS packet.
 
 ---
 
-# 20. U8e/U9e — installed UI acceptance against the candidate
+# 20. U8c/U8e/U9e — installed acceptance against the candidate
 
 Do not run final installed-UI acceptance before J produces immutable candidate
 artifacts.
 
+## 20.0 The three lanes are DIFFERENT and not interchangeable
+
+09G-W6.1 defines them explicitly, because the older text below let one lane's
+green stand in for another's:
+
+~~~text
+U8c = installed-core Qt component compatibility
+      desktop/tests/guest-run-suites.sh
+      offscreen test binaries against the installed core socket
+
+U8e = installed Linux desktop journey
+      linux/tests/toad/installed-desktop-journey-vm.sh
+      + desktop/tests/installed_desktop_journey.py
+      + the real /usr/bin/kikimora-ui inside a real GNOME/Wayland session
+
+U9e = installed Windows component/real-core lane
+      desktop/tests/guest-run-suites.ps1
+~~~
+
+**U8c never substitutes for U8e.** U8c proves that the Qt components agree with
+the installed core's API and semantics; it cannot prove the installed
+executable launches, that a graphical session admits it, that first-run
+authorization completes in-session, or that per-user XDG autostart behaves at
+the next login. Those are U8e rows. Likewise G5 (the package/runtime lifecycle)
+explicitly starts the core for its own transaction and is never U8e evidence.
+
+U9e stays the Windows installed component/real-core lane until a separate
+Windows real-shell first-run journey is designed (W1 is Linux-only). However
+every W3-W5 cross-platform core/API semantic must pass U9e.
+
 ## 20.1 Ubuntu U8e
 
-Install exactly the J candidate artifact.
+Install exactly the J candidate artifact and run the INSTALLED DESKTOP JOURNEY:
 
-Run:
+~~~text
+linux/tests/toad/installed-desktop-journey-vm.sh \
+    --phase fresh --candidate <deb> --expected-version <v> \
+    --expected-source-sha <S> --expected-deb-sha256 <sha> ...
+~~~
+
+It launches the real packaged /usr/bin/kikimora-ui through the desktop session
+machinery in the desktop user's real GNOME/Wayland session and drives it with
+AT-SPI. The journey requires the full same-session first-run: one polkit
+authorization, the SAME process reconnecting, core Ready with all roles off, and
+the autostart off/on rows behaving at the next login.
+
+The installed-CORE component lane runs alongside as U8c, never instead:
 
 ~~~text
 desktop/tests/guest-run-suites.sh
@@ -3302,7 +3344,7 @@ route secrets remain inaccessible.
 
 ## 20.3 UI release evidence
 
-U8e/U9e require:
+U8c/U8e/U9e require (each lane records its own, and U8c's does not imply U8e's):
 
 ~~~text
 runner exit 0

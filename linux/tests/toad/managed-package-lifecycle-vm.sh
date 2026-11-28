@@ -202,11 +202,27 @@ assert_installed() {
     [[ -x /usr/local/bin/leshy ]] || die "leshy binary missing"
 }
 
+# 09G-W6.2: this is the PACKAGE/RUNTIME lane (U8c/G5), never the installed
+# desktop journey (U8e). It asserts the package payload, the privileged helper,
+# the polkit policy and the per-user autostart CONTRACT — a system-wide
+# /etc/xdg/autostart entry is exactly what W1.6 removed, and its absence is part
+# of the contract now.
 assert_ui_payload() {
     [[ -x /usr/bin/kikimora-ui ]] || die "integrated package lost /usr/bin/kikimora-ui"
     [[ -f /usr/share/applications/kikimora.desktop ]] || die "desktop entry missing"
-    [[ -f /etc/xdg/autostart/kikimora.desktop ]] || die "XDG autostart entry missing"
+    [[ ! -f /etc/xdg/autostart/kikimora.desktop ]] ||
+        die "a system-wide /etc/xdg/autostart entry must NOT be shipped (W1.6: autostart is per-user)"
     [[ -f /usr/share/icons/hicolor/256x256/apps/kikimora.png ]] || die "icon missing"
+    # W1.2/W1.3: the privileged first-run helper and its polkit action ship with
+    # every artifact, and the operator registry is a root-owned directory the
+    # helper writes into.
+    [[ -x /usr/libexec/kikimora/kikimora-authorize-user ]] ||
+        die "the first-run authorization helper is missing"
+    [[ -f /usr/share/polkit-1/actions/io.github.smollgreymouse.kikimora.policy ]] ||
+        die "the first-run polkit policy is missing"
+    [[ -d /etc/kikimora/operators.d ]] || die "the operator registry directory is missing"
+    [[ "$(stat -c '%U' /etc/kikimora/operators.d)" == "root" ]] ||
+        die "the operator registry directory must be root-owned, found $(stat -c '%U' /etc/kikimora/operators.d)"
     local deps
     deps="$(dpkg-deb --field "$CANDIDATE" Depends)"
     # Debian dependency alternatives may declare either name first (the
@@ -234,6 +250,11 @@ PY
 # runtime and reports the committed generation.
 managed_smoke() {
     note "managed smoke on the installed package"
+    # 09G-W6.2: this preparation is G5-only. G5 is the package/runtime lane; it
+    # explicitly starts the core for its own transaction and is NEVER evidence
+    # for the installed desktop journey (U8e), which launches the packaged UI in
+    # a real GNOME/Wayland session instead.
+    note "G5-only preparation: explicitly starting the core for this smoke; this is NOT U8e evidence"
     assert_installed
     # A fresh install intentionally leaves the unit inactive: the deb's
     # postinst starts the service only across an upgrade (the

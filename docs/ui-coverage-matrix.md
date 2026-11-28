@@ -597,7 +597,25 @@ This closes the MajorUpgrade/ProductVersion risk left by the 1.3.1 C8R
 re-anchor: legacy-local, legacy-managed, partial-destination, all four
 in-flight phases and the restart subrows migrated on the 1.4.0 package.
 
-### Final U8e — installed Linux
+### Lane definitions (09G-W6.1, 2026-11-28)
+
+The historical rows below say "U8e" for what is now formally the U8c lane
+(installed-core Qt component compatibility, `desktop/tests/guest-run-suites.sh`).
+That lane is retained as historical evidence for the gates it actually ran; it
+is NOT the installed desktop journey and never substitutes for it.
+
+~~~text
+U8c = installed-core Qt component compatibility    guest-run-suites.sh
+U8e = installed Linux desktop journey             installed-desktop-journey-vm.sh
+                                                  + installed_desktop_journey.py
+                                                  + real kikimora-ui in GNOME/Wayland
+U9e = installed Windows component/real-core lane   guest-run-suites.ps1
+~~~
+
+Any future production verdict must name which lane produced its evidence, and a
+green U8c result may never be cited as U8e.
+
+### Final U8c (recorded as U8e at the time) — installed Linux components
 
 ~~~text
 candidate deb   7fd1335b19f3a5c43f6d6bb0b01eb4d00f74ea109639aea8ac47a94ee6de276b

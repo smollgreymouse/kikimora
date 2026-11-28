@@ -66,7 +66,15 @@ RUN_LOGS=()
 
 # The deb payload installs the core CLI under /usr/local/bin (the G5/G6
 # preflight anchors ./usr/local/bin/kikimora-core); fall back to /usr/bin for
-# older layouts (U8e 2026-11-21).
+# older layouts.
+#
+# 09G-W0.1/W6.1 terminology: THIS script is U8c — the installed-CORE Qt
+# component-compatibility lane (offscreen test binaries against the installed
+# core socket). It is NOT U8e, the installed Linux desktop journey
+# (linux/tests/toad/installed-desktop-journey-vm.sh +
+# desktop/tests/installed_desktop_journey.py), and it never substitutes for it:
+# U8c cannot prove the installed executable, the graphical session, first-run
+# authorization or XDG autostart.
 CORE_CLI="${KIKIMORA_CORE_CLI:-}"
 [[ -x "$CORE_CLI" ]] || CORE_CLI="/usr/local/bin/kikimora-core"
 [[ -x "$CORE_CLI" ]] || CORE_CLI="/usr/bin/kikimora-core"

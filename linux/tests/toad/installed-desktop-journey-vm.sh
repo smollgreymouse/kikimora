@@ -87,11 +87,20 @@ JOURNEY_PY="$SCRIPT_DIR/../../../desktop/tests/installed_desktop_journey.py"
 note() { echo "== $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+# T1R2 identity contract (09G-W6.1): this harness must state which source tree
+# and which harness bytes produced the evidence. The hosted CI contract checks
+# both lines, so an evidence bundle can never be attributed to the wrong SHA.
+HARNESS_SHA256="$(sha256sum "${BASH_SOURCE[0]}" | cut -d' ' -f1)"
+SOURCE_SHA="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
+note "harness sha256: $HARNESS_SHA256"
+note "source sha: $SOURCE_SHA"
+
 JOURNEY_USER_UID="$(id -u "$JOURNEY_USER")" || fail "user $JOURNEY_USER does not exist"
 RUNTIME_DIR="/run/user/$JOURNEY_USER_UID"
 
 POLKIT_RULE="/etc/polkit-1/rules.d/49-kikimora-installed-journey.rules"
 USER_AUTOSTART="/home/$JOURNEY_USER/.config/autostart/kikimora.desktop"
+# shellcheck disable=SC2317  # reached through the EXIT trap, never directly.
 cleanup() {
     rm -f "$POLKIT_RULE" 2>/dev/null || true
     # Harness hygiene: the launched UI does not survive the harness run.
@@ -341,7 +350,6 @@ if [[ -n "$UI_PID" ]]; then
         grep -Fxq "DISPLAY=$USER_DISPLAY" <<<"$PROC_ENV" \
             || fail "the UI process lost DISPLAY"
     fi
-    UI_SESSION="$(loginctl show-session "$(loginctl list-sessions --no-legend | awk -v u="$JOURNEY_USER" '{for (i = 2; i <= NF; i++) if ($i == u) print $1}' | while read -r sid; do echo "$sid"; done | head -1)" -p Id --value 2>/dev/null || true)"
     note "installed /usr/bin/kikimora-ui runs in the session (pid $UI_PID, detected session $SESSION_ID)"
 fi
 
@@ -361,8 +369,14 @@ if [[ -n "$USER_DISPLAY" ]]; then JOURNEY_ENV+=("DISPLAY=$USER_DISPLAY"); fi
 if [[ -n "$USER_XDG_CURRENT_DESKTOP" ]]; then JOURNEY_ENV+=("XDG_CURRENT_DESKTOP=$USER_XDG_CURRENT_DESKTOP"); fi
 if [[ "$PHASE" == "fresh" ]]; then
     JOURNEY_RC=0
+    # The journey runs as the desktop user; the log redirect must also be
+    # written by that user, or root's shell would create a root-owned file. The
+    # redirect itself is opened by this root shell into an already user-owned
+    # file, which is exactly the intent (no second identity switch).
+    install -o "$JOURNEY_USER" -g "$JOURNEY_USER" -m 0600 /dev/null "$JOURNEY_LOG"
+    # shellcheck disable=SC2024
     sudo -u "$JOURNEY_USER" env "${JOURNEY_ENV[@]}" python3 "$JOURNEY_PY" "$STEP_LOG" \
-        >"$JOURNEY_LOG" 2>&1 || JOURNEY_RC=$?
+        >>"$JOURNEY_LOG" 2>&1 || JOURNEY_RC=$?
 else
     JOURNEY_RC=0
     : >"$JOURNEY_LOG"
