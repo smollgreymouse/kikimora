@@ -926,7 +926,52 @@ remaining blockers: none for W2.4; W2.5 resumes from the VM stash
 
 ### W2.5 — canonical RoleDrawer/live binding
 
-Status: NOT STARTED
+Status: DONE — 2026-11-28
+
+~~~text
+step: W2.5
+source SHA before: b8dbb90 (W2.4 closure)
+commits:
+    36cdf74 feat(09g-w2.5): canonical RoleDrawer with live binding and
+        draft separation
+files:
+    desktop/qml/Drawers/RoleDrawer.qml (roleData prop replaced by
+        liveRoleData re-resolved from Core.roles.getById(roleId) on every
+        Core.revision; section reset moved from onRoleDataChanged to
+        onRoleIdChanged)
+    desktop/qml/Main.qml (the drawer receives only the stable role id;
+        openProfileDrawerArea objectName on the sheet trigger)
+    desktop/qml/Controls/KRoleList.qml (inline KRoleDetailDrawer
+        instantiation, expandedRole/expandable/currentRole removed; role
+        activation emits roleActivated(roleId); the profile filter looks
+        membership up by the stable role id)
+    desktop/qml/Drawers/ProfileDrawer.qml (roleSelected(roleId); the dead
+        roleMoveRequested wiring deleted; the sheet click opens the
+        canonical drawer through Main)
+    desktop/qml/Controls/KRoleDetailDrawer.qml (draft separation:
+        resetRouteDraft, drafts load on roleId change and on completion,
+        routeListEditor is explicit local state — a clean baseline follows
+        snapshots, a dirty draft is never overwritten; the
+        onRoleDataChanged draft reset removed)
+    desktop/tests/UiBehaviorTest.cpp (drawerFollowsTheRoleAcrossLive
+        Snapshots — the drawer follows Primary by id across a scenario
+        churn incl. the action text; profileDrawerPathOpensTheSameRole
+        Drawer — the sheet's role click opens the same canonical drawer)
+JRN findings advanced:
+    JRN-23: the duplicate action path is removed, not repaired — one
+        canonical RoleDrawer serves every surface
+S-01..S-06 contracts rerun: PRESERVED — no safety-contract change (the
+        drawer keeps rendering core-reported actions; gating comes in W2.7)
+commands:
+    VM (w1-accept @ 36cdf74 content): ninja full build GREEN; ui-behavior
+        41/0, ui-accessibility 10/0, tray-menu 12/0, real-core-ui 6/0
+results: all green, zero skips
+QML warnings: none
+failpoint/crash rows: n/a
+artifact/package identity: n/a
+remaining blockers: none for W2.5; the executor's w25-wip stash on
+    ~/w1-accept is fully covered by this commit and was dropped
+
 
 ### W2.6 — operation-local UI feedback
 
