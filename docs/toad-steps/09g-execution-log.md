@@ -879,7 +879,50 @@ remaining blockers: none for W2.3
 
 ### W2.4 — remove optimistic profile/membership state
 
-Status: NOT STARTED
+Status: DONE — 2026-11-28 (verification-only: the surface landed inside the
+W2.3 commit)
+
+~~~text
+step: W2.4
+source SHA before: d9e8a33 (W2.3 closure)
+commits: none — no code change; the sub-step's surface already shipped in
+    8304964 and its tests were marked 09G-W2.4 there
+files: none (verification only)
+verification evidence (grep + the W2.3 gates on the same tree):
+    - RealCoreClient.h/.cpp contain none of the five deleted members
+      (m_pendingProfileName, m_pendingProfileSwitch,
+      m_profileSwitchFallback, m_pendingTunnelProfilesRole,
+      m_pendingTunnelProfilesFallback) and processIncomingMessage has no
+      optimistic rollback branches;
+    - setActiveProfile/setTunnelProfiles send only the request
+      (RealCoreClient.cpp carries the 09G-W2.4 comments);
+    - m_activeProfile and m_roleProfiles change only from the
+      authoritative snapshot; the merge-retention fallback around
+      "snapshot carries the membership of the running composition only"
+      is kept as the plan requires until W3;
+    - the three required test rows exist and are green:
+      blockedProfileSwitchDoesNotChangeOptimisticProfile (selector stays
+      authoritative while pending, blocked completion carries its own
+      request id), blockedMembershipEditDoesNotChangeOptimisticMembership,
+      rejectedMembershipEditNeverAppearsAndFailsItsRequest (model stays
+      authoritative, ok=false reply emits the local result, the rejected
+      value never appears)
+JRN findings advanced: JRN-15/JRN-16 closure row — no client-side
+    optimistic profile/membership mutation remains in RealCoreClient
+S-01..S-06 contracts rerun: PRESERVED — same tree as the W2.3 gate
+commands:
+    VM (w1-accept @ b64cd20/d9e8a33 content): the full W2.3 gate rerun
+        covers this sub-step (real-core-client 35/0, ui-behavior 39/0,
+        real-core-matrix 14/0 — the live switch/membership flows; see the
+        W2.3 entry for the complete matrix)
+results: all suites green except the standing designed red gate; zero skips
+QML warnings: none
+failpoint/crash rows: n/a
+artifact/package identity: n/a
+remaining blockers: none for W2.4; W2.5 resumes from the VM stash
+    stash@{0} "w25-wip" in ~/w1-accept (its id-addressing hunks are
+    already committed; apply only the draft-lifecycle remainder)
+
 
 ### W2.5 — canonical RoleDrawer/live binding
 
