@@ -95,6 +95,10 @@ func serviceOptions() serveOptions {
 		// C:\ProgramData\Kikimora\state\core\control-route-auth.key under the
 		// hardened state root.
 		stateDir: filepath.Join(windowsProgramDataRoot, "state", "core"),
+		// 09G-W3.1: the live role lifecycle roots below the hardened data
+		// root (state\toads and secrets; SYSTEM+Administrators only).
+		roleStateDir: filepath.Join(windowsProgramDataRoot, "state", "toads"),
+		secretsDir:   filepath.Join(windowsProgramDataRoot, "secrets"),
 	}
 	configs, err := configsFromDir(opts.configDir)
 	if err != nil {

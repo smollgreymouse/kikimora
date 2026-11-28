@@ -46,25 +46,56 @@ type TunnelSpec struct {
 // CreateTunnel writes a new toad configuration into dir and returns its path. The written
 // file is loaded back through Load, so an underspecified tunnel is rejected instead of
 // leaving a broken config behind.
+//
+// 09G-W3.1: compatibility path only. The canonical desktop import constructs
+// a full Config itself (control.buildImportedConfig/buildOpenConnectConfig)
+// and persists it through WriteTunnelConfig; this helper keeps the legacy
+// TunnelSpec normalization alive for the old CreateTunnel API tests.
 func CreateTunnel(dir string, spec TunnelSpec) (string, error) {
 	cfg, err := spec.toConfig()
 	if err != nil {
 		return "", err
 	}
-	// Fields the loader insists on but an operator should not have to repeat: the
-	// interface follows the tunnel name, the state directory sits next to toads/.
+	// Legacy normalization: fields the loader insists on but an operator
+	// should not have to repeat. The state directory sits next to toads/.
 	cfg.Address = append([]string(nil), spec.Address...)
 	if len(cfg.Address) == 0 {
 		// A VLESS link never carries an address for the managed interface; hand
 		// out the first free 10.9.0.x/32 so two pasted links cannot collide.
-		cfg.Address = []string{assignTunnelAddress(dir)}
+		cfg.Address = []string{AssignTunnelAddress(dir)}
 	}
-	cfg.Interface = tunnelInterface(cfg.Name)
+	cfg.Interface = TunnelInterface(cfg.Name)
 	cfg.MTU = 1380
 	cfg.StateDir = filepath.Join(filepath.Dir(dir), "state", cfg.Name)
 	// A role is its tunnel plus exactly one Leshy list, and the list is named after the role.
 	cfg.LeshyZone = cfg.Name
 
+	return WriteTunnelConfig(dir, cfg)
+}
+
+// WriteTunnelConfig persists a fully constructed tunnel configuration
+// durably and returns its path (09G-W3.1). This is the create
+// linearization point of the live role lifecycle: when it returns nil
+// error, the role TOML is committed on disk and a crash before the API
+// answer still loads the role as a committed, desired=false member on
+// restart.
+//
+// Contract: cfg must be non-nil and complete — the helper validates it,
+// refuses an invalid instance name, refuses to overwrite an existing
+// destination, encodes the full Config, writes it atomically with 0600,
+// reads it back through Load, and durably removes the file when the
+// verification fails. The helper never derives StateDir or any product
+// path: the caller owns exactly those values.
+func WriteTunnelConfig(dir string, cfg *Config) (string, error) {
+	if cfg == nil {
+		return "", fmt.Errorf("tunnel configuration is nil")
+	}
+	if err := cfg.Validate(); err != nil {
+		return "", fmt.Errorf("tunnel %q is not valid: %w", cfg.Name, err)
+	}
+	if !instanceNameRE.MatchString(cfg.Name) {
+		return "", fmt.Errorf("invalid tunnel name %q", cfg.Name)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("create toads directory: %w", err)
 	}
@@ -186,11 +217,12 @@ func containsString(values []string, want string) bool {
 	return false
 }
 
-// assignTunnelAddress hands out the first free 10.9.0.n/32 for a tunnel the
-// operator pasted without an explicit address. Existing configurations own
-// their addresses; a name that does not load is skipped, because a broken
-// file must not make the new tunnel uncreatable.
-func assignTunnelAddress(dir string) string {
+// AssignTunnelAddress hands out the first free 10.9.0.n/32 for a tunnel the
+// operator pasted without an explicit address (exported 09G-W3.1: the
+// canonical import path in the control package uses it instead of a copy).
+// Existing configurations own their addresses; a name that does not load is
+// skipped, because a broken file must not make the new tunnel uncreatable.
+func AssignTunnelAddress(dir string) string {
 	taken := make(map[string]bool)
 	if entries, err := os.ReadDir(dir); err == nil {
 		for _, entry := range entries {
@@ -217,9 +249,16 @@ func assignTunnelAddress(dir string) string {
 	return "10.9.0.2/32"
 }
 
-// tunnelInterface derives an interface name from the tunnel name: the loader accepts
+// ValidateInstanceName reports whether name is a valid tunnel/role/profile
+// instance name (exported 09G-W3.4: the control package builds canonical
+// configs and must share the one naming rule, not copy the regex).
+func ValidateInstanceName(name string) bool {
+	return instanceNameRE.MatchString(name)
+}
+
+// TunnelInterface derives an interface name from the tunnel name: the loader accepts
 // [A-Za-z0-9_.-]{1,63} only, so everything else becomes a dash.
-func tunnelInterface(name string) string {
+func TunnelInterface(name string) string {
 	slug := strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',

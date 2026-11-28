@@ -325,6 +325,10 @@ type serveOptions struct {
 	leshyConfig  string
 	routingDir   string
 	bypassConfig string
+	// 09G-W3.1: the live role lifecycle roots (serve flags; the packaged
+	// Windows service derives them from ProgramData).
+	roleStateDir string
+	secretsDir   string
 	// diagnosticsHostSources nil keeps the production default (true); the
 	// console serve flag parses an explicit bool, the packaged service
 	// leaves it nil so a zero value can never flip production behavior.
@@ -396,6 +400,8 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		RoutingDir:       opts.routingDir,
 		BypassConfig:     opts.bypassConfig,
 		LeshyPublication: opts.leshyPublicationDir,
+		RoleStateRoot:    opts.roleStateDir,
+		SecretsDir:       opts.secretsDir,
 	}); err != nil {
 		return err
 	}
@@ -623,6 +629,11 @@ func serve(args []string) error {
 	leshyConfig := fs.String("leshy-config", "", "generated Leshy router configuration path (development/test)")
 	routingDir := fs.String("routing-dir", "", "Leshy routing-list directory (development/test)")
 	bypassConfig := fs.String("bypass-config", "", "bypass decision file path (development/test)")
+	// 09G-W3.1: the live role lifecycle roots. Production sets them through
+	// the packaged service arguments; an empty value keeps the platform
+	// default.
+	roleStateDir := fs.String("role-state-dir", "", "mutable per-role state root")
+	secretsDir := fs.String("secrets-dir", "", "core-owned per-role secret directory")
 	diagnosticsHostSources := fs.Bool("diagnostics-host-sources", true, "collect journal/event-log/network state in diagnostics (development/test)")
 	leshyReload := fs.Bool("leshy-reload", true, "restart the system Leshy service after routing/bypass writes (development/test)")
 	leshyReloadCommand := fs.String("leshy-reload-command", "", "run this command instead of the system Leshy restart after routing/bypass writes (development/test)")
@@ -655,6 +666,8 @@ func serve(args []string) error {
 		leshyConfig:            *leshyConfig,
 		routingDir:             *routingDir,
 		bypassConfig:           *bypassConfig,
+		roleStateDir:           *roleStateDir,
+		secretsDir:             *secretsDir,
 		diagnosticsHostSources: diagnosticsHostSources,
 		leshyReload:            leshyReload,
 		leshyReloadCommand:     *leshyReloadCommand,

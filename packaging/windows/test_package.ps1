@@ -182,10 +182,15 @@ if (Test-Path $msiPath) {
     Assert-True ($serviceStart -match 'Start="install"') "the MSI starts the KikimoraCore service on install"
     Assert-True (Test-MsiRow $database "Directory" "Directory" "DATAROOTSTATE") "MSI creates the ProgramData state directory"
     Assert-True (Test-MsiRow $database "Directory" "Directory" "DATAROOTSTATECORE") "MSI creates the Phase E state\core directory"
+    # 09G-W3.1: the live role lifecycle roots exist in the MSI layout.
+    Assert-True (Test-MsiRow $database "Directory" "Directory" "DATAROOTSTATETOADS") "MSI creates the state\toads per-role state root"
+    Assert-True (Test-MsiRow $database "Directory" "Directory" "DATAROOTSECRETS") "MSI creates the core-owned secrets directory"
+    Assert-True (Test-MsiRow $database "Registry" "Name" "toads") "the state\toads root carries its provenance registry row"
+    Assert-True (Test-MsiRow $database "Registry" "Name" "path") "the secrets root carries its provenance registry row"
     # The hardening actions must be in the MSI even when the UI payload is not
     # staged (2026-11-11 win10 Phase E defect: they were inside UiPresented, so
     # the shipping MSI had no CustomAction table at all).
-    foreach ($action in @("HardenStateDir", "HardenStateCoreDir", "HardenToadsDir", "HardenLogsDir", "HardenLeshyDir")) {
+    foreach ($action in @("HardenStateDir", "HardenStateCoreDir", "HardenStateToadsDir", "HardenSecretsDir", "HardenToadsDir", "HardenLogsDir", "HardenLeshyDir")) {
         Assert-True (Test-MsiRow $database "CustomAction" "Action" $action) "MSI carries the $action custom action"
         Assert-True (Test-MsiRow $database "InstallExecuteSequence" "Action" $action) "the $action action is scheduled"
     }

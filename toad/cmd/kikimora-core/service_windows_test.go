@@ -177,6 +177,15 @@ func TestServiceOptionsToleratesMissingConfigDir(t *testing.T) {
 	if opts.configDir != "" {
 		t.Fatalf("configDir = %q, want empty for an absent directory", opts.configDir)
 	}
+	// 09G-W3.1: the live role lifecycle roots sit below the hardened data
+	// root (state\toads and secrets), exactly the paths the installer
+	// creates and hardens.
+	if opts.roleStateDir != filepath.Join(dir, "state", "toads") {
+		t.Fatalf("roleStateDir = %q, want state\\toads below the data root", opts.roleStateDir)
+	}
+	if opts.secretsDir != filepath.Join(dir, "secrets") {
+		t.Fatalf("secretsDir = %q, want secrets below the data root", opts.secretsDir)
+	}
 }
 
 // TestEnsureOwnershipFileDefaultsAndPreservesCutover verifies the install-time

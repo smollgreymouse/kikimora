@@ -23,6 +23,12 @@ type RuntimePaths struct {
 	// LeshyPublication is the publication root shared by the generated zone
 	// route_target paths and the leshy.FileBridge.
 	LeshyPublication string
+	// RoleStateRoot is the mutable per-role state root (09G-W3.1). Empty
+	// keeps the platform default.
+	RoleStateRoot string
+	// SecretsDir is where core-owned per-role secret files live (09G-W3.1).
+	// Empty keeps the platform default.
+	SecretsDir string
 }
 
 // ErrRuntimePathsClosed is returned when a caller tries to reconfigure the
@@ -62,7 +68,43 @@ func (m *Manager) SetRuntimePaths(paths RuntimePaths) error {
 	if paths.LeshyPublication != "" {
 		m.leshyPublicationDir = filepath.Clean(paths.LeshyPublication)
 	}
+	if paths.RoleStateRoot != "" {
+		m.roleStateRoot = filepath.Clean(paths.RoleStateRoot)
+	}
+	if paths.SecretsDir != "" {
+		m.secretsDir = filepath.Clean(paths.SecretsDir)
+	}
 	return nil
+}
+
+// roleStateDirectory is the mutable per-role state directory of one role
+// (09G-W3.1): recovery journals, validation artifacts and everything the
+// role runtime owns outside its configuration file.
+func (m *Manager) roleStateDirectory(name string) string {
+	return filepath.Join(m.roleStateRootPath(), name)
+}
+
+// secretsDirectory is the core-owned directory of per-role secret files
+// (09G-W3.1): 0700 on Linux, SYSTEM+Administrators on Windows.
+func (m *Manager) secretsDirectory() string {
+	return m.secretsDirPath()
+}
+
+// roleStateRootPath resolves the override or the platform default. The
+// defaults are derived in platform-specific build files, never by embedding
+// Unix paths in shared logic.
+func (m *Manager) roleStateRootPath() string {
+	if m.roleStateRoot != "" {
+		return m.roleStateRoot
+	}
+	return defaultRoleStateRoot()
+}
+
+func (m *Manager) secretsDirPath() string {
+	if m.secretsDir != "" {
+		return m.secretsDir
+	}
+	return defaultSecretsDir()
 }
 
 // leshyPublicationDirectory is the one publication root for generated zone

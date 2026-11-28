@@ -8,7 +8,7 @@ After=network-pre.target
 Type=simple
 User=root
 Group=kikimora
-ExecStart=/usr/local/bin/kikimora-core serve --config-dir /etc/kikimora/toads --ownership-config /etc/kikimora/leshy/orchestration-ownership.conf --endpoint-provider-dir /usr/local/libexec/kikimora/endpoint-providers --leshy-publication-dir /run/kikimora/leshy/vpn --state-dir /var/lib/kikimora/core
+ExecStart=/usr/local/bin/kikimora-core serve --config-dir /etc/kikimora/toads --ownership-config /etc/kikimora/leshy/orchestration-ownership.conf --endpoint-provider-dir /usr/local/libexec/kikimora/endpoint-providers --leshy-publication-dir /run/kikimora/leshy/vpn --state-dir /var/lib/kikimora/core --role-state-dir /var/lib/kikimora/toads --secrets-dir /etc/kikimora/secrets
 
 # 09G-W1.3: re-establish the per-uid operator reachability ACL on every
 # start; a failure is a start failure (no - prefix: fail visible).
@@ -23,7 +23,7 @@ Restart=on-failure
 RestartSec=2s
 RuntimeDirectory=kikimora
 RuntimeDirectoryMode=0750
-StateDirectory=kikimora/core
+StateDirectory=kikimora/core kikimora/toads
 StateDirectoryMode=0750
 UMask=0007
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW

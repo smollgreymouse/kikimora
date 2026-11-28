@@ -272,6 +272,13 @@ type Manager struct {
 	// means config.DefaultLeshyVPNDir(). The same root must reach the
 	// leshy.FileBridge (runServe passes opts.leshyPublicationDir to both).
 	leshyPublicationDir string
+	// roleStateRoot overrides the mutable per-role state root (09G-W3.1);
+	// empty means the platform default (Linux /var/lib/kikimora/toads).
+	roleStateRoot string
+	// secretsDir overrides the core-owned per-role secret directory
+	// (09G-W3.1); empty means the platform default
+	// (Linux /etc/kikimora/secrets).
+	secretsDir string
 	// runtimePathsClosed freezes the path overrides once StartupManagedAuthority
 	// begins: transition recovery reads the generated config from them.
 	runtimePathsClosed bool

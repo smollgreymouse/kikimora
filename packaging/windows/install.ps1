@@ -336,6 +336,8 @@ foreach ($dir in @(
     $DataRoot,
     (Join-Path $DataRoot "state"),
     (Join-Path $DataRoot "state\core"),
+    (Join-Path $DataRoot "state\toads"),
+    (Join-Path $DataRoot "secrets"),
     (Join-Path $DataRoot "toads"),
     (Join-Path $DataRoot "logs"),
     (Join-Path $DataRoot "leshy"),
@@ -351,6 +353,8 @@ foreach ($dir in @(
 foreach ($hardened in @(
     (Join-Path $DataRoot "state"),
     (Join-Path $DataRoot "state\core"),
+    (Join-Path $DataRoot "state\toads"),
+    (Join-Path $DataRoot "secrets"),
     (Join-Path $DataRoot "toads"),
     (Join-Path $DataRoot "logs"),
     (Join-Path $DataRoot "leshy")
@@ -361,7 +365,7 @@ foreach ($hardened in @(
     & icacls $hardened /inheritance:r /grant "*S-1-5-18:(OI)(CI)F" /grant "*S-1-5-32-544:(OI)(CI)F" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls failed to harden $hardened" }
 }
-Write-Host "  ProgramData layout ready (state/state-core/toads/logs/leshy ACLs hardened)"
+Write-Host "  ProgramData layout ready (state/state-core/state-toads/secrets/toads/logs/leshy ACLs hardened)"
 
 # Step 3: install KikimoraCore first. The service registers itself with
 # automatic start and staged restart recovery, and starts immediately; roles

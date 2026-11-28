@@ -73,6 +73,13 @@ manual, explicit step.
          The privileged credential lives here (08D1 11.3). -->
     <CustomAction Id="HardenStateCoreDir" Directory="DATAROOT" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="icacls.exe &quot;[DATAROOT]state\core&quot; /inheritance:r /grant &quot;*S-1-5-18:(OI)(CI)F&quot; /grant &quot;*S-1-5-32-544:(OI)(CI)F&quot;" />
+    <!-- 09G-W3.1: the mutable per-role state root lives below the hardened
+         state root and the core-owned per-role secret directory below the
+         data root; both are SYSTEM + Administrators only. -->
+    <CustomAction Id="HardenStateToadsDir" Directory="DATAROOT" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="icacls.exe &quot;[DATAROOT]state\toads&quot; /inheritance:r /grant &quot;*S-1-5-18:(OI)(CI)F&quot; /grant &quot;*S-1-5-32-544:(OI)(CI)F&quot;" />
+    <CustomAction Id="HardenSecretsDir" Directory="DATAROOT" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="icacls.exe &quot;[DATAROOT]secrets&quot; /inheritance:r /grant &quot;*S-1-5-18:(OI)(CI)F&quot; /grant &quot;*S-1-5-32-544:(OI)(CI)F&quot;" />
     <CustomAction Id="HardenToadsDir" Directory="DATAROOT" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="icacls.exe &quot;[DATAROOT]toads&quot; /inheritance:r /grant &quot;*S-1-5-18:(OI)(CI)F&quot; /grant &quot;*S-1-5-32-544:(OI)(CI)F&quot;" />
     <CustomAction Id="HardenLogsDir" Directory="DATAROOT" Execute="deferred" Impersonate="no" Return="check"
@@ -92,6 +99,8 @@ manual, explicit step.
     <InstallExecuteSequence>
       <Custom Action="HardenStateDir" After="InstallFiles">NOT Installed</Custom>
       <Custom Action="HardenStateCoreDir" After="HardenStateDir">NOT Installed</Custom>
+      <Custom Action="HardenStateToadsDir" After="HardenStateCoreDir">NOT Installed</Custom>
+      <Custom Action="HardenSecretsDir" After="HardenStateToadsDir">NOT Installed</Custom>
       <Custom Action="HardenToadsDir" After="InstallFiles">NOT Installed</Custom>
       <Custom Action="HardenLogsDir" After="InstallFiles">NOT Installed</Custom>
       <Custom Action="HardenLeshyDir" After="InstallFiles">NOT Installed</Custom>
@@ -252,6 +261,17 @@ manual, explicit step.
           <Component Id="OwnershipConf" Guid="{5D3E8A27-9C41-4B6F-B2D8-1E7A4C9F5B63}" Permanent="yes" NeverOverwrite="yes">
             <File Id="OwnershipConfFile" Name="ownership.conf" Source="$(var.PackageDir)\ownership.conf" KeyPath="yes" Checksum="yes" />
           </Component>
+          <!-- 09G-W3.1: the core-owned per-role secret directory. -->
+          <Directory Id="DATAROOTSECRETS" Name="secrets">
+            <Component Id="DataSecretsDir" Guid="{B7E2D951-8A44-4F31-B0D8-77C6A9E21F58}">
+              <CreateFolder />
+              <!-- Like the role TOMLs: PermissionEx only adds ACEs, the
+                   deferred HardenSecretsDir action re-hardens to
+                   SYSTEM/Administrators only. -->
+              <RegistryValue Root="HKLM" Key="Software\Kikimora\secrets"
+                             Name="path" Type="string" Value="[DATAROOT]secrets" KeyPath="yes" />
+            </Component>
+          </Directory>
           <Directory Id="DATAROOTSTATE" Name="state">
             <Component Id="DataStateDir" Guid="{C63F52B9-9E85-4F47-B075-2F9A3E85D505}">
               <CreateFolder>
@@ -278,6 +298,18 @@ manual, explicit step.
                                Name="core" Type="string" Value="[DATAROOT]state\core" KeyPath="yes" />
               </Component>
             </Directory>
+          </Directory>
+          <!-- 09G-W3.1: the mutable per-role state root below the hardened
+               state directory. -->
+          <Directory Id="DATAROOTSTATETOADS" Name="toads">
+            <Component Id="DataStateToadsDir" Guid="{D9F4A7C2-31B8-4E0A-9C6D-52E1B8F30A44}">
+              <CreateFolder>
+                <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+                <util:PermissionEx User="Administrators" GenericAll="yes" />
+              </CreateFolder>
+              <RegistryValue Root="HKLM" Key="Software\Kikimora\state"
+                             Name="toads" Type="string" Value="[DATAROOT]state\toads" KeyPath="yes" />
+            </Component>
           </Directory>
           <Directory Id="DATAROOTTOADS" Name="toads">
             <Component Id="DataToadsDir" Guid="{E84B63CA-AF96-4508-8186-3FAB4F96E606}">
@@ -332,6 +364,8 @@ manual, explicit step.
       <ComponentRef Id="OwnershipConf" />
       <ComponentRef Id="DataStateDir" />
       <ComponentRef Id="DataStateCoreDir" />
+      <ComponentRef Id="DataStateToadsDir" />
+      <ComponentRef Id="DataSecretsDir" />
       <ComponentRef Id="DataToadsDir" />
       <ComponentRef Id="DataLogsDir" />
       <ComponentRef Id="DataLeshyDir" />
