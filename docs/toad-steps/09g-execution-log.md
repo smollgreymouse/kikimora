@@ -767,7 +767,91 @@ remaining blockers: none for W2.2
 
 ### W2.3 — request-scoped command completion
 
-Status: NOT STARTED
+Status: DONE — 2026-11-28
+
+~~~text
+step: W2.3
+source SHA before: 2dfd8bf (W2.2 closure)
+commits:
+    8304964 feat(09g-w2.3): request-scoped command completion
+files:
+    desktop/src/core/CoreBackend.h (mutating invokables return the request
+        id; commandFinished(requestId, method, ok, message, fieldErrors);
+        emitCommandFinishedQueued helper; profileCreationFinished removed)
+    desktop/src/core/RealCoreClient.h/.cpp (PendingCommand map,
+        sendMutation/sendReadRequest/sendRequestFrame/blockedMutation;
+        processIncomingMessage refactored to the fixed ordering — id,
+        handshake, snapshot BEFORE completion, exactly one completion per
+        pending id, read/subscribe replies never complete; a disconnect
+        fails every pending command queued with "core disconnected before
+        command completed"; fixed ids stay reserved for protocol/read)
+    desktop/src/core/FakeCoreBackend.h/.cpp (fake-N request ids, every
+        mutation applies state synchronously then schedules exactly one
+        queued commandFinished; refuse helpers return the reason so the
+        blocked completion matches the real client's message)
+    desktop/qml/Main.qml (the create-profile sheet holds pendingRequestId
+        and resolves through onCommandFinished)
+    desktop/tests/RealCoreClientTest.cpp (mutationReturnsRequestIdAnd
+        CompletesMatched — success-path id matching incl. the
+        snapshot-before-completion ordering; disconnectFailsPendingCommands
+        — held reply + socket drop fails the id exactly once; blocked/
+        rejected completion rows assert the id, method, ok=false and the
+        message; holdReplies fixture control)
+    desktop/tests/CoreSemanticContractTest.cpp (rejection row asserts a
+        non-empty request id, exactly one failed completion and the
+        diagnostics-scoped error on both lanes; fixed a malformed .arg
+        format string that warned on every run)
+    desktop/tests/RealCoreMatrixTest.cpp (CreateProfile spy migrated to
+        CoreBackend::commandFinished with id/method asserts)
+    toad/internal/control/api.go (subscriptionFingerprint covers ID, Label,
+        Profiles, State, Reason, AvailableActions, DesiredEnabled,
+        Endpoint.State, Publication.Published, Parking.Active, LeshyIPv6;
+        rx/tx and handshake age stay excluded; Response.FieldErrors added,
+        no command populates it yet)
+    toad/internal/control/api_test.go (fingerprint table test with a
+        subtest per material field)
+recovery note (state reconciliation):
+    The previous executor's session died with W2.3 implemented but never
+    committed: the work was found as the uncommitted diff of the lab VM
+    tree ~/w1-accept (host 192.168.1.51 — the VM moved to the current LAN,
+    the documented 192.168.3.x fallback is unreachable), reconstructed on
+    the host through a temp git index against 2dfd8bf, reviewed against
+    the packet, and ADOPTED as the continuation point. Two gate rows the
+    packet requires were missing from it and were added on top
+    (success-path matching, disconnect-fails-pending). An independent
+    re-implementation made earlier in this session was discarded in favor
+    of the executor's version; the adopted version already carries the
+    RealCore side of W2.4 (no optimistic profile switch, no optimistic
+    membership — the authoritative snapshot is the only writer), marked
+    09G-W2.4 inside its tests; W2.4 execution verifies the remaining
+    surface and closes the sub-step.
+JRN findings advanced:
+    JRN-08/JRN-15/JRN-16/JRN-23 groundwork: one generic request-scoped
+        completion replaces profileCreationFinished and normal use of the
+        global last-command strings; no fixed ids on mutations
+S-01..S-06 contracts rerun: PRESERVED — the safety-gate refusals are
+        unchanged (programmaticBlockedMutationSendsNoFrame and the
+        authority-loss rows stayed green); fresh-install/no-auto-connect
+        untouched
+commands:
+    host: go test -C toad ./internal/control/ -run TestSubscriptionFingerprint
+        -count=1 -v (GREEN, 5 subtests); go build/vet ./...
+    VM (w1-accept @ 8304964 content): full ninja build GREEN;
+        desktop/tests/run-required-suites.sh build/desktop-live:
+        real-core-client 35/0 (after the QTRY fix below),
+        role-list-model 12/0, system-theme 5/0, ui-behavior 39/0,
+        ui-accessibility 10/0 + DPR2 lane PASS, tray-menu 12/0,
+        real-core-e2e 4/0, real-core-ui 6/0, real-core-matrix 14/0,
+        tray-live 4/0, core-semantic-contract 3 passed / 1 failed — the
+        standing designed RealCore red gate, unchanged (import-role-visible-
+        immediately, remove-loaded-stopped-role-live; W3 turns them green)
+results: all suites green except the standing designed red gate; zero skips
+QML warnings: none (the QmlWarningGuard lanes held; a QString::arg
+        format-string warn in the contract row was fixed, not masked)
+failpoint/crash rows: n/a
+artifact/package identity: n/a
+remaining blockers: none for W2.3
+
 
 ### W2.4 — remove optimistic profile/membership state
 
