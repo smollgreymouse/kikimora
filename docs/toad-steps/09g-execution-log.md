@@ -1637,3 +1637,67 @@ blocked scopes and why:
       (see the VM section below).
 remaining blockers: the desktop matrix, the package scopes on a Leshy-capable
 runner, and the VM Layer-C run
+
+### W6.3 — desktop matrix on a fresh RelWithDebInfo build (host)
+
+Status: Layer A/B GREEN, Layer C BLOCKED on this host
+
+~~~text
+step: W6.3 (desktop half)
+build: rm -rf build/w6-desktop; cmake -S desktop -B build/w6-desktop
+       -DCMAKE_BUILD_TYPE=RelWithDebInfo; cmake --build ... --parallel 2
+       -> build=0, 0 compiler errors
+runner: desktop/tests/run-required-suites.sh build/w6-desktop (the wrapper, not
+       a hand-picked subset)
+Layer A (green):
+    real-core-client-test       36/0
+    role-list-model-test        13/0
+    system-theme-test            5/0
+Layer B (green):
+    ui-behavior-test            44/0
+    ui-accessibility-test       10/0 (+DPR2 10/0)
+    tray-menu-test              12/0
+Layer C (failed ON THIS HOST, harness/fixture reason — see below):
+    real-core-e2e-test           2 passed / 2 failed
+    real-core-ui-test            2 passed / 4 failed
+    real-core-matrix-test        2 passed / 12 failed
+    tray-live-test               2 passed / 2 failed
+    core-semantic-contract-test  3 passed / 1 failed
+verdict: REQUIRED SUITES FAILED: 5
+```
+
+Why Layer C failed here, exactly:
+
+~~~text
+every Layer-C failure has the same two shapes, and neither is a product
+regression:
+
+1) the live core never binds its socket:
+     'fixture.start(&error)' returned FALSE. (core never bound
+     /tmp/kk-*/core.sock within 20s; stderr: )
+   The fixture starts kikimora-core, which needs privileged host operations on
+   this workstation; each attempt is preceded by
+     "sudo-rs: interactive authentication is required"
+   so the core cannot be brought up. This is the documented reason Layer C is
+   a VM gate: it needs a disposable root-capable guest, not the operator's
+   desktop host.
+
+2) core-semantic-contract's RealCore row is refused before it runs:
+     'UiTest::LiveCoreFixture::resolveBinaries(...)' returned FALSE.
+     (Layer C is mandatory: KIKIMORA_CORE_BINARY and
+      KIKIMORA_FAKE_TOAD_BINARY must point at the built kikimora-core and
+      fake-toad helper (the required-suite runner builds both))
+   It is red ONLY because the fixture environment is absent; the FakeCore row
+   PASSED, which is the designed split (a platform without the fixture must
+   still run and report the FakeCore rows, never QSKIP the binary).
+
+The same Layer-C suites were GREEN in earlier VM runs (W0/W1/W2 entries above),
+so this is environment, not code: nothing in W4/W5 touches the fixture launch
+path, and the Layer A/B suites that DO exercise the new W4/W5 surfaces (44
+ui-behavior rows including the five new W4.8/W5.9 rows, 13 role-list-model rows
+including the configured/runtime split) are green on this exact build.
+
+raw ctest is NOT the policy layer: `ctest --test-dir build/w6-desktop
+--output-on-failure` reports 7/12 because it does not export the Layer-C
+fixture environment the wrapper builds and exports (identical to the W2 entry
+above). The wrapper is the gate.
