@@ -1,4 +1,4 @@
-﻿#include "DesktopIntegration.h"
+#include "DesktopIntegration.h"
 #include "support/UiTestFixture.h"
 #include "support/QmlWarningGuard.h"
 #include "core/FakeCoreBackend.h"
@@ -287,7 +287,7 @@ private slots:
         QCOMPARE(combo->property("currentText").toString(), activeBefore);
 
         // The profile is an explicit set: the ticked role is in it, the other one is not.
-        QVERIFY(fixture.core.profilesForRole(QStringLiteral("Primary")).contains(QStringLiteral("office")));
+        QVERIFY(fixture.core.profilesForRole(QStringLiteral("primary")).contains(QStringLiteral("office")));
         QVERIFY(!fixture.core.profilesForRole(QStringLiteral("Secondary")).contains(QStringLiteral("office")));
 
         // Switching to it shows only its roles.
@@ -447,7 +447,7 @@ private slots:
         fixture.core.setActiveProfile(QStringLiteral("work"));
         QTRY_COMPARE_WITH_TIMEOUT(combo->property("currentIndex").toInt(), 2, 1000);
 
-        fixture.core.setTunnelProfiles(QStringLiteral("Primary"), {QStringLiteral("work")});
+        fixture.core.setTunnelProfiles(QStringLiteral("primary"), {QStringLiteral("work")});
         fixture.core.setActiveProfile(QStringLiteral("home"));
         const auto visibleRole = [&fixture](const QString &name) {
             const auto rows = visualItemsByName(fixture.window->contentItem(), "roleRow");
@@ -495,7 +495,7 @@ private slots:
         }
         QTRY_VERIFY_WITH_TIMEOUT(saveMembership->property("enabled").toBool(), 1000);
         QMetaObject::invokeMethod(saveMembership, "clicked");
-        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.profilesForRole(QStringLiteral("Primary")),
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.profilesForRole(QStringLiteral("primary")),
                                   QStringList({QStringLiteral("work")}), 1000);
 
         // Ticking home again keeps work: the second profile is added, not substituted.
@@ -505,15 +505,15 @@ private slots:
         }
         QTRY_VERIFY_WITH_TIMEOUT(saveMembership->property("enabled").toBool(), 1000);
         QMetaObject::invokeMethod(saveMembership, "clicked");
-        QTRY_VERIFY_WITH_TIMEOUT(fixture.core.profilesForRole(QStringLiteral("Primary")).contains(
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.core.profilesForRole(QStringLiteral("primary")).contains(
                                      QStringLiteral("home")), 1000);
-        QVERIFY(fixture.core.profilesForRole(QStringLiteral("Primary")).contains(
+        QVERIFY(fixture.core.profilesForRole(QStringLiteral("primary")).contains(
                     QStringLiteral("work")));
 
         editor->setProperty("text", QStringLiteral("example.org\n# a comment\n10.0.0.0/8"));
         QTRY_VERIFY_WITH_TIMEOUT(saveRoutes->property("enabled").toBool(), 1000);
         QMetaObject::invokeMethod(saveRoutes, "clicked");
-        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.routingLists().value(QStringLiteral("Primary")).toString(),
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.routingLists().value(QStringLiteral("primary")).toString(),
                                   QStringLiteral("example.org\n10.0.0.0/8"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(!saveRoutes->property("enabled").toBool(), 1000);
 
@@ -920,8 +920,10 @@ private slots:
         QVERIFY(fixture.root);
         QVERIFY(fixture.window);
 
+        // 09G-W2.5: membership is keyed by the stable role id ("secondary");
+        // the combo still shows the display label.
         fixture.core.setBypassMode(QStringLiteral("Secondary"));
-        fixture.core.setTunnelProfiles(QStringLiteral("Secondary"), {QStringLiteral("work")});
+        fixture.core.setTunnelProfiles(QStringLiteral("secondary"), {QStringLiteral("work")});
 
         QTRY_VERIFY_WITH_TIMEOUT(!visualItemsByName(fixture.window->contentItem(), "defaultRouteCombo").isEmpty(), 1500);
         QQuickItem *combo = nullptr;

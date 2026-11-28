@@ -142,10 +142,13 @@ void AccessibilityUiTest::safetyBannerIsAnAlertWithText()
     UiTest::UiTestFixture<FakeCoreBackend> fixture;
     QVERIFY(fixture.root);
 
-    // Priority one of the fail-closed banner: an incompatible API.
+    // Priority one of the fail-closed banner: an incompatible API (09G-W1.4
+    // moved the incompatibility wording onto its own banner keyed by the
+    // core state).
     fixture.core.setApiCompatible(false);
+    fixture.core.setCoreState(QStringLiteral("Incompatible"));
     QQuickItem *banner = visualByName(fixture.window->contentItem(),
-                                      QStringLiteral("routeAuthorityBanner"));
+                                      QStringLiteral("coreIncompatibleBanner"));
     QVERIFY(banner);
     QTRY_VERIFY_WITH_TIMEOUT(banner->isVisible(), 3000);
     QVERIFY2(hasAccessibleIdentity(banner, QAccessible::AlertMessage),
