@@ -1550,6 +1550,147 @@ work is exactly the W6 packet.
 
 ## W6
 
+### W0-W5 defect-repair ledger (everything fixed in passing, with its trigger)
+
+This run executed the W3 audit and the whole of W4/W5. The following defects were
+NOT part of a sub-step's happy path: each was found by a gate, a test, or a
+reading of the previous executor's claim against the code. Each is listed with
+what found it, because that is the evidence that the gates work.
+
+~~~text
+#1  W4.1 startup reconciliation was never CALLED
+    found by: reading the startup path after the W4.1 commit claimed it
+    files:   toad/cmd/kikimora-core/main.go
+    fix:     ReconcileActiveProfileDefault runs in BOTH desired branches
+             (existing desired.json and the missing-file all-off branch) before
+             ValidateStartupDesiredPolicy
+    evidence: TestProfileSwitch... plus the config-package store tests
+
+#2  W4.3 SetProfileDefault was never DISPATCHED
+    found by: grep of api.go after the commit message claimed the dispatch
+    files:   toad/internal/control/api.go
+    fix:     the Handle case, the per-profile message and the handshake
+             capability profile-defaults-v1/profile-crud-v1
+    evidence: TestW4APIDispatch (wire-level, all four W4 methods)
+
+#3  W4.2 CreateProfile did not commit the new profile's default preference
+    found by: tracing the plan the composition transaction received
+    files:   toad/internal/control/config_api.go
+    fix:     the plan carries name->direct, the undo journal carries the
+             defaults image, and the map is published/rolled back in memory
+    evidence: TestRenameProfileMovesEveryReference,
+              TestRemoveProfileDropsItsDefaultPreference
+
+#4  W4.4 previousDesiredLocked resurrected a role the operator disconnected
+    found by: TestProfileSwitchStagesAndRollsBackUnreadyTarget (durable state
+              kept the failed target enabled)
+    files:   toad/internal/control/profile_switch.go
+    why:     the state was derived from the PROFILE MEMBERSHIP; the implicit
+             "default" profile contains every role, so a rolled-back switch
+             re-enabled a role that was legitimately off
+    fix:     it now renders the live role flags, and a staged role's temporary
+             Desired=true is never treated as durable intent
+    evidence: the same test asserts the durable desired state after rollback
+
+#5  W4.4 the switch wrote bypass.conf even when both defaults were equal
+    found by: the pre-existing bypass/handover tests failing with a permission
+              error on the real /etc path the tests never inject
+    fix:     no effective-owner change means NO protected handover; the switch
+             is a pure composition change then
+    evidence: TestRapidProfileSwitchABA, TestConcurrentSetActiveProfile...
+
+#6  W4.4/W5.7 ConnectRole and ConnectAll had NO policy-transaction gate
+    found by: auditing the mutation inventory against the plan's "every
+              profile/default/membership/... mutation rejects"
+    files:   toad/internal/control/control.go
+    why:     a connect during a switch could start a role the staged target does
+             not own; a connect during a config replacement would race the
+             process being proven
+    fix:     both now reject with the designed transition/config-update errors
+    evidence: TestProfileSwitchRejectsConcurrentPolicyMutations and
+              TestRoleConfigUpdateGateBlocksOtherPolicyMutations
+
+#7  W4.5/W4.6 did not exist as crash-atomic operations
+    found by: executing the plan (they were simply not implemented)
+    files:   toad/internal/control/profile_lifecycle.go (+ tests)
+    fix:     one composition transaction for every reference (role TOMLs,
+             registry, defaults); an ACTIVE profile is switched through
+             SetActiveProfile BEFORE the delete
+
+#8  W5.5 display_name was trimmed before validation
+    found by: TestApplyRolePatchFieldErrorsAreStable (the " bad " case reported
+              no display_name error)
+    fix:     the RAW value is validated, so " label" is a reported field error
+             instead of being silently accepted
+
+#9  W5.5 auth_method was written into token_mode as a free string
+    found by: TestApplyRolePatchOpenConnectSecretStaysOutOfTheToml
+              ("token_mode password is not supported yet")
+    fix:     the operator-facing auth_method maps onto the closed vocabulary
+             (""/password/none -> none, token/totp -> totp)
+
+#10 W5.7 a STOPPED-role edit never reloaded the router
+    found by: TestUpdateRoleStoppedRoleCommitsDurably (reload count 0)
+    fix:     regenerate + reloadLeshy, and a reload failure restores the old
+             config, regenerates and reloads again
+
+#11 W5.7 the rollback re-encoded the TOML instead of restoring the bytes
+    found by: TestUpdateRoleStoppedRoleRestoresExactBytesOnReloadFailure
+    fix:     restorePolicyFile writes the captured image verbatim; a re-encode
+             would normalize formatting and could not claim an exact rollback
+
+#12 W5.7 the OpenConnect secret was written but never BOUND to the config
+    found by: TestUpdateRoleOpenConnectSecretRoundTripsTheCoreOwnedFile (the
+              snapshot reported SecretConfigured=false)
+    fix:     bindRoleSecretPath points the candidate at the core-owned file; the
+             TOML carries the PATH, never the value
+
+#13 W4.8/W5.9 a QML binding over an invokable never re-evaluates
+    found by: defaultRouteSelectionDrivesCore and the W5.9 baseline assertion
+    fix:     NOTIFY-backed activeProfileDefault/activeProfileRoleIds/
+             activeProfileConnectedRoleIds, and roleConfigUpdate as a property
+    why it matters: this is a general QML rule, not a one-off; a form binding to
+             a method silently freezes at the first evaluation
+
+#14 W5.9 a bound TextField never reported typing
+    found by: the W5.9 save button stayed disabled while the operator "typed"
+    fix:     KTextField gained a text alias and a per-keystroke textEdited
+             signal; a read-only field still mirrors its bound value
+
+#15 W4.8 the fake did not advertise the capabilities the UI gates on
+    found by: the configuration section and the canonical import controls were
+              invisible in tests
+    fix:     the fake advertises live-role-crud-v1, canonical-import-v1,
+             openconnect-create-v1, profile-defaults-v1, profile-crud-v1 and
+             role-edit-v1, and implements the same fail-closed validation
+
+#16 two REAL test-infrastructure races, not product bugs
+    a) TestStaleProfileTeardownDoesNotReleaseReenabledRoleResources waited a
+       wall-clock window and concluded from whichever goroutine won. With the
+       journaled switch the FIRST settlement may legitimately finish before the
+       second intent exists. It now proves the fence itself (a stale epoch may
+       neither stop nor release), and a new fenced helper
+       releaseRoleResourcesIfStale exists for it.
+    b) profileSwitchThroughThePopup raced the popup animation (2 failures in 5
+       runs). It now retries opening until the popup is visibly open; five
+       consecutive full-suite runs are green.
+
+#17 W6.2 asserted the WRONG autostart contract
+    found by: reading assert_ui_payload against the W1.6 decision
+    fix:     /etc/xdg/autostart/kikimora.desktop must be ABSENT; the payload
+             asserts the first-run helper, its real polkit file name and the
+             root-owned operator registry
+
+#18 the journey harness would have written a ROOT-OWNED journey log
+    found by: ShellCheck (SC2024) while wiring W6.1
+    fix:     the log is pre-created as the desktop user; the dead UI_SESSION
+             reassignment (SC2034) is gone
+~~~
+
+The lesson worth carrying forward: every one of #1, #2, #3 was a commit whose
+message described work the code did not do. The gates that caught the rest were
+tests written to fail, not tests written to pass.
+
 ### W6.1 — acceptance wiring and the authoritative roadmap contract
 
 Status: DONE — ac3ce32
