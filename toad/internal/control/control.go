@@ -765,6 +765,16 @@ func (m *Manager) RestoreDesiredState(ctx context.Context, desired PersistedDesi
 // Toad process starts — policyMu is never held while a process starts.
 func (m *Manager) ConnectAll(ctx context.Context) error {
 	m.policyMu.Lock()
+	// 09G-W4.4/W5.7: an aggregate connect is a policy transaction like any
+	// other and is refused while a switch or a role edit owns the composition.
+	if err := m.rejectSwitchLocked("connecting every role"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
+	if err := m.rejectConfigUpdateLocked("connecting every role"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
 	m.mu.Lock()
 	names := m.namesLocked()
 	previous := make(map[string]bool, len(names))
@@ -885,6 +895,17 @@ func (m *Manager) ConnectRole(ctx context.Context, name string) error {
 	// R8B 2.10: the desired-state commit shares the policy transaction with
 	// the profile/bypass mutations — one serialized composition truth.
 	m.policyMu.Lock()
+	// 09G-W4.4/W5.7: neither an in-flight profile switch nor a connected-role
+	// configuration replacement admits a new connect — both would have to reason
+	// about a second intent for the same composition.
+	if err := m.rejectSwitchLocked("connecting a role"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
+	if err := m.rejectConfigUpdateLocked("connecting a role"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
 	m.mu.Lock()
 	r, ok := m.roles[name]
 	if !ok {

@@ -392,6 +392,13 @@ func TestProfileSwitchRejectsConcurrentPolicyMutations(t *testing.T) {
 	if err := manager.DisconnectRole("one"); !isSwitchInProgress(err) {
 		t.Fatalf("DisconnectRole during a switch = %v, want the designed rejection", err)
 	}
+	// 09G-W4.4: the connect paths are policy transactions as well.
+	if err := manager.ConnectRole(context.Background(), "one"); !isSwitchInProgress(err) {
+		t.Fatalf("ConnectRole during a switch = %v, want the designed rejection", err)
+	}
+	if err := manager.ConnectAll(context.Background()); !isSwitchInProgress(err) {
+		t.Fatalf("ConnectAll during a switch = %v, want the designed rejection", err)
+	}
 	after := manager.Snapshot()
 	if after.ActiveProfile != before.ActiveProfile ||
 		after.ProfileDefaults["work"] != before.ProfileDefaults["work"] ||

@@ -285,6 +285,13 @@ func TestRoleConfigUpdateGateBlocksOtherPolicyMutations(t *testing.T) {
 	if _, err := manager.SetTunnelProfiles("two", []string{"default"}); err == nil {
 		t.Fatal("SetTunnelProfiles during a config update must be refused")
 	}
+	// 09G-W5.7: connect paths are policy transactions too.
+	if err := manager.ConnectRole(context.Background(), "one"); err == nil {
+		t.Fatal("ConnectRole during a config update must be refused")
+	}
+	if err := manager.ConnectAll(context.Background()); err == nil {
+		t.Fatal("ConnectAll during a config update must be refused")
+	}
 	after := manager.Snapshot()
 	if after.ProfileDefaults["work"] != before.ProfileDefaults["work"] || after.ActiveProfile != before.ActiveProfile {
 		t.Fatal("a refused mutation changed the composition")
