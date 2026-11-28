@@ -22,6 +22,22 @@ Item {
         return String(c[key])
     }
 
+    // 09G-W2.6: operation-local pending/error of the capture toggle; the
+    // switch keeps showing the core-reported capture state.
+    property string captureRequestId: ""
+    property string captureError: ""
+    readonly property bool capturePending: page.captureRequestId.length > 0
+
+    Connections {
+        target: Core
+        function onCommandFinished(requestId, method, ok, message, fieldErrors) {
+            if (requestId.length === 0 || requestId !== page.captureRequestId) return
+            page.captureRequestId = ""
+            page.captureError = ok ? "" : (message.length > 0
+                    ? message : "Ядро отклонило изменение захвата логов.")
+        }
+    }
+
     Component.onCompleted: Core.refreshDiagnostics()
 
     function summaryText() {
@@ -122,9 +138,20 @@ Item {
                     objectName: "diagCaptureSwitch"
                     Layout.fillWidth: true
                     label: "Collect the system journal and Kikimora, Leshy and UI logs (last 24 hours)"
-                    enabled: Core.diagnosticsMutable
+                    enabled: Core.diagnosticsMutable && !page.capturePending
                     checked: page.capture() ? !!page.capture().enabled : false
-                    onToggled: function(checked) { Core.setDiagnosticsCapture(checked) }
+                    onToggled: function(checked) {
+                        page.captureRequestId = Core.setDiagnosticsCapture(checked)
+                    }
+                }
+                Text {
+                    objectName: "diagCaptureError"
+                    Layout.fillWidth: true
+                    visible: page.captureError.length > 0
+                    text: page.captureError
+                    color: KikimoraTheme.error
+                    font.pixelSize: 12
+                    wrapMode: Text.WordWrap
                 }
                 KInfoRow { label: "Folder"; value: page.captureValue("directory", "not configured") }
                 KInfoRow { label: "Size"; value: page.captureValue("bytes", "0") + " bytes" }

@@ -13,10 +13,32 @@ KDrawer {
     property var roles: null
     property var profiles: []
 
+    // 09G-W2.6: operation-local result of the tunnel import. The global
+    // last-command strings stay diagnostics-only.
+    property string importRequestId: ""
+    property string importError: ""
+    property string importMessage: ""
+
     // 09G-W2.5: role identity is the stable id, and selecting a role opens
     // the one canonical RoleDrawer (Main owns that wiring); the dead
     // roleMoveRequested path is gone.
     signal roleSelected(string roleId)
+
+    Connections {
+        target: Core
+        function onCommandFinished(requestId, method, ok, message, fieldErrors) {
+            if (requestId.length === 0 || requestId !== root.importRequestId) return
+            root.importRequestId = ""
+            if (ok) {
+                root.importError = ""
+                root.importMessage = message
+                importField.text = ""
+            } else {
+                root.importError = message.length > 0
+                        ? message : "Ядро отклонило добавление туннеля."
+            }
+        }
+    }
 
     KSectionHeader { text: "Роли профиля " + root.profileName }
 
@@ -85,7 +107,20 @@ KDrawer {
             // Pasting stays local (readable while mutations are blocked);
             // actually adding the tunnel is a core mutation.
             enabled: Core.safeToMutate && importField.text.trim().length > 0
-            onClicked: Core.importTunnel(importField.text)
+                     && root.importRequestId.length === 0
+            onClicked: {
+                const requestId = Core.importTunnel(importField.text)
+                if (requestId.length === 0) {
+                    // Local classification refused the paste before any
+                    // request was raised: say so operation-locally.
+                    root.importMessage = ""
+                    root.importError = "Не удалось распознать конфиг туннеля."
+                } else {
+                    root.importRequestId = requestId
+                    root.importError = ""
+                    root.importMessage = ""
+                }
+            }
         }
     }
 
@@ -96,11 +131,9 @@ KDrawer {
     Text {
         objectName: "tunnelImportStatus"
         Layout.fillWidth: true
-        visible: Core.lastCommandMessage.length > 0 || Core.lastCommandError.length > 0
-        text: Core.lastCommandError.length > 0
-              ? Core.lastCommandError
-              : Core.lastCommandMessage
-        color: Core.lastCommandError.length > 0 ? KikimoraTheme.error : KikimoraTheme.textSecondary
+        visible: root.importMessage.length > 0 || root.importError.length > 0
+        text: root.importError.length > 0 ? root.importError : root.importMessage
+        color: root.importError.length > 0 ? KikimoraTheme.error : KikimoraTheme.textSecondary
         font.pixelSize: 12
         wrapMode: Text.WordWrap
     }

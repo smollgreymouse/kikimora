@@ -19,6 +19,11 @@ Item {
     // Default-route changes are core mutations: the row closes with the rest
     // of the mutating surface when Core.safeToMutate is false.
     property bool mutationAllowed: true
+    // 09G-W2.6: operation-local result state. Main starts the request and
+    // stores the returned id here; the row disables its combo until the
+    // completion arrives and shows a rejection under the rule text.
+    property string pendingRequestId: ""
+    property string commandError: ""
 
     readonly property string directLabel: "Напрямую"
     readonly property var options: [directLabel].concat(roleLabels)
@@ -31,7 +36,17 @@ Item {
         return options.indexOf(mode)
     }
 
-    implicitHeight: 64
+    implicitHeight: 64 + (errorText.visible ? errorText.height + 8 : 0)
+
+    Connections {
+        target: Core
+        function onCommandFinished(requestId, method, ok, message, fieldErrors) {
+            if (requestId.length === 0 || requestId !== root.pendingRequestId) return
+            root.pendingRequestId = ""
+            root.commandError = ok ? "" : (message.length > 0
+                    ? message : "Ядро отклонило изменение маршрута.")
+        }
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -74,7 +89,7 @@ Item {
                 accessibleName: "Маршрут по умолчанию"
                 Layout.preferredWidth: 132
                 model: root.options
-                enabled: root.mutationAllowed
+                enabled: root.mutationAllowed && root.pendingRequestId.length === 0
                 placeholderText: root.mode !== "direct" ? root.mode + " · другой профиль" : ""
                 onActivated: function(index) {
                     const chosen = String(root.options[index])
@@ -85,6 +100,20 @@ Item {
                 }
             }
         }
+    }
+
+    Text {
+        id: errorText
+        objectName: "defaultRouteError"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.topMargin: 62
+        visible: root.commandError.length > 0
+        text: root.commandError
+        color: KikimoraTheme.error
+        font.pixelSize: 11
+        wrapMode: Text.WordWrap
     }
 
     // The combo only ever shows the confirmed rule: a click snaps back until the

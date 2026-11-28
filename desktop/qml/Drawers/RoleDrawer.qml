@@ -29,7 +29,9 @@ KDrawer {
         roleDetails.diagnosticsExpanded = false
     }
 
-    closePolicy: roleDetails.routeDirty
+    // 09G-W2.8: the whole close path answers the composite dirty question —
+    // routes, profiles (and the W5 config draft later) — not one section.
+    closePolicy: roleDetails.dirty
                  ? Popup.NoAutoClose
                  : (Popup.CloseOnEscape | Popup.CloseOnPressOutside)
 
@@ -39,7 +41,7 @@ KDrawer {
             objectName: "closeRoleDrawerButton"
             text: "Закрыть"
             onClicked: {
-                if (roleDetails.routeDirty)
+                if (roleDetails.dirty)
                     discardRoutesDialog.open()
                 else
                     root.close()
@@ -50,7 +52,7 @@ KDrawer {
             horizontalAlignment: Text.AlignRight
             color: KikimoraTheme.warning
             font.pixelSize: 11
-            text: roleDetails.routeDirty ? "Есть несохранённые маршруты" : ""
+            text: roleDetails.dirty ? "Есть несохранённые изменения: " + roleDetails.dirtySectionsText : ""
         }
     }
 
@@ -61,12 +63,12 @@ KDrawer {
         anchors.centerIn: parent
         modal: true
         width: Math.min(320, root.width - 32)
-        title: "Несохранённые маршруты"
+        title: "Несохранённые изменения"
         contentItem: ColumnLayout {
             spacing: 12
             Text {
                 Layout.fillWidth: true
-                text: "Изменения в списке маршрутов будут потеряны. Закрыть роль?"
+                text: "Изменения (" + roleDetails.dirtySectionsText + ") будут потеряны. Закрыть роль?"
                 color: KikimoraTheme.textPrimary
                 wrapMode: Text.WordWrap
             }
@@ -83,7 +85,9 @@ KDrawer {
                     Layout.fillWidth: true
                     text: "Не сохранять"
                     onClicked: {
-                        roleDetails.discardRoutes()
+                        // 09G-W2.8: discard restores every draft from the
+                        // authoritative role data.
+                        roleDetails.discardAllDrafts()
                         discardRoutesDialog.close()
                         root.close()
                     }

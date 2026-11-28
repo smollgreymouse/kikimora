@@ -17,6 +17,62 @@ ColumnLayout {
     property var actions: (roleData && roleData.availableActions) ? roleData.availableActions : []
     signal roleActionRequested(string roleId, string action)
 
+    // 09G-W2.6: operation-local result state. The global last-command strings
+    // stay diagnostics-only; each form here shows its own pending/error and
+    // keeps its controls disabled until the request completes.
+    property string pendingRequestId: ""
+    property string commandError: ""
+    property string commandMessage: ""
+    readonly property bool commandPending: root.pendingRequestId.length > 0
+    // Draft snapshots taken when the request left: a successful completion
+    // reloads the baseline only if the operator has not changed the draft
+    // while the request was in flight (W2.5 draft separation).
+    property var draftAtRequestStart: []
+    property string routeAtRequestStart: ""
+
+    function startRequest(id) {
+        root.pendingRequestId = String(id || "")
+        root.commandError = ""
+        root.commandMessage = ""
+        root.draftAtRequestStart = root.draftProfiles.slice()
+        root.routeAtRequestStart = routeListEditor.text
+    }
+
+    // 09G-W2.7: one safety gate for every role action, primary and secondary
+    // alike — a disconnect stays available while it reduces exposure
+    // (safeToDisconnect), every other action is a mutation and closes with
+    // the channel (safeToMutate). No special-casing of actions[0].
+    function actionAllowed(action) {
+        return action === "disconnect" ? Core.safeToDisconnect : Core.safeToMutate
+    }
+
+    Connections {
+        target: Core
+        function onCommandFinished(requestId, method, ok, message, fieldErrors) {
+            if (requestId.length === 0 || requestId !== root.pendingRequestId) return
+            root.pendingRequestId = ""
+            if (ok) {
+                root.commandMessage = message
+                // The save landed and the authoritative snapshot of the same
+                // frame already applied. The baseline reloads only when the
+                // operator left the draft untouched mid-flight; an edit made
+                // while the request travelled stays dirty for a re-save.
+                if (method === "SetTunnelProfiles"
+                        && JSON.stringify(root.draftProfiles)
+                           === JSON.stringify(root.draftAtRequestStart))
+                    root.resetProfileDraft()
+                if (method === "SetRoutingList"
+                        && routeListEditor.text === root.routeAtRequestStart)
+                    root.resetRouteDraft()
+                if (method === "RemoveTunnel" && roleRemoveDialog.opened)
+                    roleRemoveDialog.accept()
+            } else {
+                root.commandError = message.length > 0
+                        ? message : "Ядро отклонило действие."
+            }
+        }
+    }
+
     // Membership draft for this role. Profiles are an explicit set, so the drawer edits a
     // list: one role may serve several profiles. "default" always contains every role and
     // is therefore not offered as a choice.
@@ -110,6 +166,25 @@ ColumnLayout {
     }
     readonly property bool routeDirty: normalizedRoutes(routeListEditor.text) !==
                                        normalizedRoutes(Core.routingLists[String(root.roleId || "")] || "")
+
+    // 09G-W2.8: one composite dirty answer for the close policy, the close
+    // button and the discard dialog. W5 adds configDirty to this expression.
+    readonly property bool dirty: root.routeDirty || root.profilesDirty
+
+    // Human-readable list of the sections the operator changed.
+    readonly property string dirtySectionsText: {
+        const parts = []
+        if (root.routeDirty) parts.push("маршруты")
+        if (root.profilesDirty) parts.push("профили роли")
+        return parts.join(" и ")
+    }
+
+    // 09G-W2.8: discarding restores every draft from the authoritative role
+    // data, not only the routes.
+    function discardAllDrafts() {
+        resetProfileDraft()
+        resetRouteDraft()
+    }
     function routePlural(n, one, few, many) {
         const n10 = n % 10
         const n100 = n % 100
@@ -209,12 +284,11 @@ ColumnLayout {
         primary: true
         text: root.actions.length > 0 ? root.actionLabel(root.actions[0]) : ""
         accessibleText: text
-        // Role actions follow their safety class (roadmap §10): a disconnect
-        // stays available while it reduces exposure, every other action is a
-        // mutation and closes with the channel.
+        // Role actions follow their safety class (roadmap §10) through the
+        // one shared gate, plus the operation-local pending state.
         enabled: root.actions.length > 0
-                 && (root.actions[0] === "disconnect" ? Core.safeToDisconnect
-                                                      : Core.safeToMutate)
+                 && root.actionAllowed(root.actions[0])
+                 && root.pendingRequestId === ""
         onClicked: {
             root.roleActionRequested(root.roleId, root.actions[0])
         }
@@ -228,6 +302,9 @@ ColumnLayout {
             Layout.fillWidth: true
             text: root.actionLabel(modelData)
             accessibleText: text
+            // 09G-W2.7: secondary actions are gated like the primary —
+            // previously this Repeater had no safety gate at all.
+            enabled: root.actionAllowed(modelData) && root.pendingRequestId === ""
             onClicked: root.roleActionRequested(root.roleId, modelData)
         }
     }
@@ -270,6 +347,8 @@ ColumnLayout {
             id: roleProfileChoices
             Layout.fillWidth: true
             spacing: 2
+            // 09G-W2.6: pending controls are disabled until completion.
+            enabled: !root.commandPending
             Repeater {
                 model: root.editableProfiles()
                 delegate: KCheckRow {
@@ -293,10 +372,20 @@ ColumnLayout {
             objectName: "roleProfileSaveButton"
             Layout.fillWidth: true
             text: "Сохранить профили"
-            enabled: root.profilesDirty && Core.safeToMutate
-            onClicked: Core.setTunnelProfiles(String(root.roleId || ""),
+            enabled: root.profilesDirty && Core.safeToMutate && !root.commandPending
+            onClicked: root.startRequest(Core.setTunnelProfiles(String(root.roleId || ""),
                                               root.draftProfiles.length > 0
-                                                  ? root.draftProfiles : ["default"])
+                                                  ? root.draftProfiles : ["default"]))
+        }
+
+        Text {
+            objectName: "roleCommandError"
+            Layout.fillWidth: true
+            visible: root.commandError.length > 0
+            text: root.commandError
+            color: KikimoraTheme.error
+            font.pixelSize: 12
+            wrapMode: Text.WordWrap
         }
 
         Text {
@@ -327,6 +416,7 @@ ColumnLayout {
         modal: true
         title: "Удалить роль"
         standardButtons: Dialog.Cancel
+        closePolicy: root.commandPending ? Popup.NoAutoClose : Popup.CloseOnEscape
         contentItem: ColumnLayout {
             spacing: 8
             Label {
@@ -335,19 +425,33 @@ ColumnLayout {
                 color: KikimoraTheme.textPrimary
                 text: "Конфиг туннеля «" + (root.roleData.label || "") + "» будет удалён с диска. Роль исчезнет из списка после рестарта ядра — перезапустите его, чтобы изменение применилось."
             }
+            // 09G-W2.6: the dialog closes only after the command succeeds;
+            // a rejection stays visible until the operator moves on.
+            Text {
+                objectName: "roleRemoveError"
+                Layout.fillWidth: true
+                visible: root.commandError.length > 0 && roleRemoveDialog.opened
+                text: root.commandError
+                color: KikimoraTheme.error
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+            }
         }
         footer: DialogButtonBox {
             KButton {
                 text: "Отмена"
+                enabled: !root.commandPending
                 onClicked: roleRemoveDialog.reject()
             }
             KButton {
                 objectName: "roleRemoveConfirmButton"
                 text: "Удалить"
+                enabled: !root.commandPending
                 onClicked: {
                     // 09G-W2.3: the removal addresses the stable role id.
-                    Core.removeTunnel(String(root.roleId || ""))
-                    roleRemoveDialog.accept()
+                    // 09G-W2.6: the completion, not the click, closes the
+                    // dialog.
+                    root.startRequest(Core.removeTunnel(String(root.roleId || "")))
                 }
             }
         }
@@ -383,6 +487,8 @@ ColumnLayout {
                 TextArea {
                     id: routeListEditor
                     objectName: "routeListEditor"
+                    // 09G-W2.6: pending controls are disabled until completion.
+                    enabled: !root.commandPending
                     wrapMode: TextArea.Wrap
                     background: null
                     color: KikimoraTheme.textPrimary
@@ -426,16 +532,19 @@ ColumnLayout {
                 text: "\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c"
                 primary: true
                 enabled: root.routeDirty && root.routeInvalid() === 0 && Core.safeToMutate
-                onClicked: Core.saveRoutingList(String(root.roleId || ""), routeListEditor.text)
+                         && !root.commandPending
+                onClicked: root.startRequest(Core.saveRoutingList(String(root.roleId || ""), routeListEditor.text))
             }
 
             Text {
                 objectName: "routeListHint"
                 Layout.fillWidth: true
                 Layout.preferredWidth: 0
-                visible: text.length > 0
-                text: Core.lastCommandMessage
-                color: text.indexOf("saved") >= 0 ? KikimoraTheme.success : KikimoraTheme.error
+                // 09G-W2.6: the save result is operation-local; the global
+                // last-command strings stay diagnostics-only.
+                visible: root.commandMessage.length > 0 || root.commandError.length > 0
+                text: root.commandError.length > 0 ? root.commandError : root.commandMessage
+                color: root.commandError.length > 0 ? KikimoraTheme.error : KikimoraTheme.success
                 font.pixelSize: 12
                 wrapMode: Text.WordWrap
             }
@@ -584,11 +693,13 @@ ColumnLayout {
             objectName: "roleIpv6Switch"
             Layout.fillWidth: true
             label: "IPv6 (AAAA) через туннель роли"
-            enabled: Core.safeToMutate
+            // 09G-W2.6: the switch keeps showing the core-reported policy
+            // while the request is in flight; a rejection surfaces below.
+            enabled: Core.safeToMutate && !root.commandPending
             checked: root.roleData.leshyIpv6 !== undefined ? !!root.roleData.leshyIpv6 : true
             onToggled: function(checked) {
                 if (typeof Core !== "undefined" && Core.setRoleIpv6) {
-                    Core.setRoleIpv6(root.roleId, checked)
+                    root.startRequest(Core.setRoleIpv6(root.roleId, checked))
                 }
             }
         }

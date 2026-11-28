@@ -618,6 +618,38 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(profileDrawer->property("opened").toBool(), 1000);
     }
 
+    // 09G-W2.7: every role action — primary and secondary alike — is gated by
+    // its safety class. A disconnect stays available during authority loss
+    // (it reduces exposure); the secondary retry is a mutation and closes.
+    void everySecondaryActionIsGatedByItsSafetyClass()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.root);
+        QVERIFY(fixture.window);
+        fixture.core.connectAll();
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.roles()->roleAt(0).state, QStringLiteral("Ready"), 2000);
+
+        fixture.core.setManagedAuthority(true, false);
+        fixture.core.setRouteAuthorityError(QStringLiteral("observer lost"));
+        QTRY_VERIFY_WITH_TIMEOUT(!fixture.core.safeToMutate(), 1000);
+        QCOMPARE(fixture.core.safeToDisconnect(), true);
+
+        const auto rows = visualItemsByName(fixture.window->contentItem(), "roleRow");
+        auto *drawer = objectByName(fixture.root, "roleDrawer");
+        QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
+                          settledClickPoint(rows.first(), fixture.window));
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->property("opened").toBool(), 1000);
+
+        auto *primary = itemByName(fixture.root, "roleActionButton");
+        QVERIFY(primary);
+        QCOMPARE(primary->property("text").toString(), QStringLiteral("Disconnect this role"));
+        QTRY_VERIFY_WITH_TIMEOUT(primary->property("enabled").toBool(), 1000);
+        const auto secondary = visualItemsByName(fixture.window->contentItem(), "roleSecondaryActionButton");
+        QCOMPARE(secondary.size(), 1);
+        QCOMPARE(secondary.first()->property("text").toString(), QStringLiteral("Retry this role"));
+        QTRY_VERIFY_WITH_TIMEOUT(!secondary.first()->property("enabled").toBool(), 1000);
+    }
+
     void drawerOpensAndControlsOneRole()   {
         Fixture fixture;
         QVERIFY(fixture.root);
@@ -1007,6 +1039,52 @@ private slots:
     }
 
     // --- U3: fail-closed safety presentation (docs/roadmap.md §10) ---
+
+    // 09G-W2.6: a rejected mutation shows its operation-local error directly
+    // under the surface that issued it — the global last-command strings stay
+    // diagnostics-only and never feed normal forms.
+    void rejectedDefaultRouteShowsLocalError()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.root);
+        QVERIFY(fixture.window);
+        QTRY_VERIFY_WITH_TIMEOUT(!visualItemsByName(fixture.window->contentItem(), "defaultRouteCombo").isEmpty(),
+                                 1500);
+
+        // Core-reported authority loss: the fake refuses the bypass edit
+        // locally with a queued failed completion — the exact shape a real
+        // core's rejection takes.
+        fixture.core.setManagedAuthority(true, false);
+        fixture.core.setRouteAuthorityError(QStringLiteral("observer lost"));
+        QTRY_VERIFY_WITH_TIMEOUT(!fixture.core.safeToMutate(), 1000);
+
+        // The list renders the row inside delegates whose QObject parents do
+        // not chain back to the window, so the row is located visually (the
+        // visible instance among the per-role placeholders) and everything
+        // else is found from within it.
+        QQuickItem *row = nullptr;
+        for (int i = 0; i < 20 && !row; ++i) {
+            QTest::qWait(100);
+            for (QQuickItem *candidate :
+                 visualItemsByName(fixture.window->contentItem(), "defaultRouteRow")) {
+                if (candidate->isVisible()) { row = candidate; break; }
+            }
+        }
+        QVERIFY(row);
+        auto *combo = row->findChild<QQuickItem *>(QStringLiteral("defaultRouteCombo"));
+        QVERIFY(combo);
+        QTRY_VERIFY_WITH_TIMEOUT(combo->property("count").toInt() >= 2, 1000);
+        QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, 1));
+
+        auto *error = row->findChild<QQuickItem *>(QStringLiteral("defaultRouteError"));
+        QVERIFY(error);
+        QTRY_VERIFY_WITH_TIMEOUT(error->isVisible(), 2000);
+        QVERIFY2(error->property("text").toString().contains(QStringLiteral("routing authority")),
+                 qPrintable(error->property("text").toString()));
+        // The displayed rule stays the core-confirmed one ("direct").
+        QCOMPARE(combo->property("currentIndex").toInt(), 0);
+    }
+
 
     QObject *authorityBanner(const Fixture &fixture) const
     {

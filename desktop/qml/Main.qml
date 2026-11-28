@@ -17,6 +17,22 @@ ApplicationWindow {
     title: "Kikimora"
     color: KikimoraTheme.background
 
+    // 09G-W2.6: operation-local feedback of the profile switch. The global
+    // last-command strings stay diagnostics-only.
+    property string profileSwitchRequestId: ""
+    property string profileSwitchError: ""
+
+    Connections {
+        target: Core
+        function onCommandFinished(requestId, method, ok, message, fieldErrors) {
+            if (window.profileSwitchRequestId.length === 0
+                    || requestId !== window.profileSwitchRequestId) return
+            window.profileSwitchRequestId = ""
+            window.profileSwitchError = ok ? "" : (message.length > 0
+                    ? message : "Ядро отклонило смену профиля.")
+        }
+    }
+
     onClosing: function(close) {
         if (Desktop.trayAvailable && !Desktop.quitting) {
             close.accepted = false
@@ -240,10 +256,16 @@ ApplicationWindow {
                                     titleMode: true
                                     label: "Профиль"
                                     model: Core.profiles
+                                    // 09G-W2.6: the selector stays on the
+                                    // core-confirmed value until the switch
+                                    // completes; it is disabled while the
+                                    // request is in flight.
                                     enabled: Core.safeToMutate
+                                             && window.profileSwitchRequestId.length === 0
                                     currentIndex: Math.max(0, Core.profiles.indexOf(Core.activeProfile))
                                     onActivated: function(index) {
-                                        Core.setActiveProfile(String(Core.profiles[index]))
+                                        window.profileSwitchRequestId =
+                                                Core.setActiveProfile(String(Core.profiles[index]))
                                     }
                                 }
                                 KButton {
@@ -255,6 +277,15 @@ ApplicationWindow {
                                     enabled: Core.safeToMutate
                                     onClicked: createProfileDialog.open()
                                 }
+                            }
+                            Text {
+                                objectName: "profileSwitchError"
+                                Layout.fillWidth: true
+                                visible: window.profileSwitchError.length > 0
+                                text: window.profileSwitchError
+                                color: KikimoraTheme.error
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
                             }
                             Text {
                                 Layout.fillWidth: true
@@ -356,12 +387,20 @@ ApplicationWindow {
                                     // Closes the list: where traffic no role claims goes,
                                     // chosen from this profile's real roles only.
                                     KDefaultRouteRow {
+                                        id: defaultRouteRow
                                         anchors.fill: parent
                                         visible: roleDelegate.sourceIndex < 0
                                         roleLabels: roleList.visibleRoleLabels()
                                         mode: Core.bypassMode
                                         mutationAllowed: Core.safeToMutate
-                                        onModeSelected: function(mode) { Core.setBypassMode(mode) }
+                                        onModeSelected: function(mode) {
+                                            // 09G-W2.6: the row owns its
+                                            // pending/error state and the
+                                            // displayed rule stays the
+                                            // core-confirmed bypass mode.
+                                            defaultRouteRow.pendingRequestId =
+                                                    Core.setBypassMode(mode)
+                                        }
                                     }
                                 }
                             }
