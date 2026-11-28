@@ -448,23 +448,28 @@ void RealCoreMatrixTest::mutationMatrixDrivesTheCore()
     QTRY_COMPARE_WITH_TIMEOUT(core.roles()->roleAt(alphaRow).desiredEnabled, true, 20000);
     QTRY_COMPARE_WITH_TIMEOUT(core.roles()->roleAt(betaRow).desiredEnabled, true, 20000);
 
-    // Import -> CreateTunnel through the real core; RemoveTunnel deletes it.
-    const QString secret = QDir::tempPath() + QStringLiteral("/kikimora-matrix-secret.txt");
-    {
-        QFile file(secret);
-        QVERIFY(file.open(QIODevice::WriteOnly));
-        file.write("matrix-secret\n");
-    }
+    // Create -> live role -> RemoveTunnel deletes it (09G-W3.10: the matrix
+    // create/remove rows are live and the role is visible immediately).
     const QString importedName = QStringLiteral("imported-matrix");
-    const QString importText = QStringLiteral(
-        "{\"name\":\"%1\",\"protocol\":\"openconnect\",\"gateway\":\"vpn.example.test\","
-        "\"username\":\"tester\",\"password_file\":\"%2\"}")
-        .arg(importedName, secret);
-    core.importTunnel(importText);
-    QTRY_VERIFY_WITH_TIMEOUT(core.lastCommandMessage().contains(QStringLiteral("created")), 20000);
+    QSignalSpy imported(&core, &RealCoreClient::commandFinished);
+    QVERIFY(imported.isValid());
+    const QString importRequest = core.createTunnel(
+        {{QStringLiteral("name"), importedName},
+         {QStringLiteral("protocol"), QStringLiteral("openconnect")},
+         {QStringLiteral("gateway"), QStringLiteral("vpn.example.test")},
+         {QStringLiteral("username"), QStringLiteral("tester")},
+         {QStringLiteral("password_file"), QDir::tempPath() + QStringLiteral("/oc.password")}});
+    QTRY_VERIFY_WITH_TIMEOUT(imported.count() >= 1, 20000);
+    bool importOk = false;
+    for (const QList<QVariant> &row : imported) {
+        if (row.at(0).toString() == importRequest
+            && row.at(1).toString() == QStringLiteral("CreateTunnel"))
+            importOk = row.at(2).toBool();
+    }
+    QVERIFY2(importOk, qPrintable(core.lastCommandError()));
+    QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowForId(importedName) >= 0, 20000);
     core.removeTunnel(importedName);
-    QTRY_VERIFY_WITH_TIMEOUT(core.lastCommandMessage().contains(QStringLiteral("removed")), 20000);
-    QFile::remove(secret);
+    QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowForId(importedName) < 0, 20000);
 
     // A Ready role on the current epoch is either validated (empty error) or
     // reports the typed ineligibility; both are real core answers, and either
