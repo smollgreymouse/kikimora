@@ -667,6 +667,73 @@ func (m *SelectedRouteManager) Unfreeze(role string) uint64 {
 	return state.routeGeneration
 }
 
+// RegisterRole indexes one dynamically created role (09G-W3.3). An empty
+// zone is legal and simply not indexed; a nonempty zone must not already
+// belong to another role — a zone maps to exactly one owner.
+func (m *SelectedRouteManager) RegisterRole(role, zone string) error {
+	if role == "" {
+		return fmt.Errorf("registering a selected-route role needs a role id")
+	}
+	if zone == "" {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if owners, exists := m.zoneRoles[zone]; exists {
+		for _, owner := range owners {
+			if owner != role {
+				return fmt.Errorf("zone %q already belongs to role %q", zone, owner)
+			}
+		}
+		return nil
+	}
+	m.zoneRoles[zone] = append(m.zoneRoles[zone], role)
+	return nil
+}
+
+// UnregisterRole drops one dynamically removed role (09G-W3.3). The caller
+// must prove route/publication cleanup first: the role is required to have
+// zero in-flight work, no pending startup restore and no integrity
+// quarantine. The mapping and the per-role selected state are removed
+// together so a recreated role cannot inherit stale ownership.
+func (m *SelectedRouteManager) UnregisterRole(role, zone string) error {
+	if role == "" {
+		return fmt.Errorf("unregistering a selected-route role needs a role id")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// A zone-indexed role without per-role selected state is legal (nothing
+	// ever touched its routes): the mapping still goes, the state checks are
+	// trivially satisfied.
+	if state, exists := m.roles[role]; exists {
+		if state.inFlight != 0 {
+			return fmt.Errorf("role %q has %d selected-route operations in flight", role, state.inFlight)
+		}
+		if state.restorePending {
+			return fmt.Errorf("role %q still has a pending startup restore", role)
+		}
+		if state.integrityQuarantined {
+			return fmt.Errorf("role %q is in integrity quarantine: %s", role, state.integrityReason)
+		}
+		delete(m.roles, role)
+	}
+	if zone != "" {
+		owners := m.zoneRoles[zone]
+		kept := owners[:0]
+		for _, owner := range owners {
+			if owner != role {
+				kept = append(kept, owner)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.zoneRoles, zone)
+		} else {
+			m.zoneRoles[zone] = kept
+		}
+	}
+	return nil
+}
+
 // Restore re-applies the registered routes of the role's Ready families to
 // the current Toad interface. Parks stay in place until the exact
 // restoration is verified.

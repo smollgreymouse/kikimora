@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,6 +51,44 @@ func (c *Controller) Submit(ctx context.Context, e Event) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// AddRole registers one dynamically created role (09G-W3.2). A new role is
+// always Stopped and desired=false: adding configuration never silently
+// connects a VPN. The Controller is not recreated and Run is not restarted —
+// the event loop simply gains one more role.
+func (c *Controller) AddRole(spec RoleSpec) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := strings.TrimSpace(spec.ID)
+	if id == "" {
+		return fmt.Errorf("role id is empty")
+	}
+	if _, exists := c.roles[id]; exists {
+		return fmt.Errorf("role %q is already loaded", id)
+	}
+	c.specs[id] = spec
+	c.roles[id] = RoleRuntime{State: RoleStopped, Desired: false}
+	c.bump()
+	return nil
+}
+
+// RemoveRole drops one dynamically removed role (09G-W3.2). An unknown role
+// and a desired=true role are rejected: the caller must prove desired=false
+// before the delete linearization point.
+func (c *Controller) RemoveRole(id string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.roles[id]; !exists {
+		return fmt.Errorf("unknown role %q", id)
+	}
+	if c.roles[id].Desired {
+		return fmt.Errorf("role %q is desired=true", id)
+	}
+	delete(c.roles, id)
+	delete(c.specs, id)
+	c.bump()
+	return nil
 }
 func (c *Controller) Run(ctx context.Context) error {
 	for {
