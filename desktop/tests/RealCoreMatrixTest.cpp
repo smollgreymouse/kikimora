@@ -126,6 +126,9 @@ private slots:
     void settingsShowLiveState();
     void profileSwitchDrivesTheCore();
     void rapidProfileSwitchKeepsNewestIntent();
+    // 09G-W4.4: the switch is now one atomic operation, so the row asserts the
+    // committed pair instead of the old rejection. The name is kept so the CTest
+    // history stays comparable.
     void incompatibleProfileIsRejectedAndResynced();
     void mutationMatrixDrivesTheCore();
     void createTunnelIsLive();
@@ -370,7 +373,7 @@ void RealCoreMatrixTest::incompatibleProfileIsRejectedAndResynced()
 
     // The fixture gives each non-default profile one role. Make the excluded
     // role the global default route while it is still enabled by the active
-    // profile, then try to switch to the profile that disables it.
+    // profile, then switch to the profile that disables it.
     QString excluded;
     for (int row = 0; row < core.roles()->rowCount(); ++row) {
         const RoleSnapshot role = core.roles()->roleAt(row);
@@ -378,17 +381,29 @@ void RealCoreMatrixTest::incompatibleProfileIsRejectedAndResynced()
     }
     QVERIFY2(!excluded.isEmpty(), "no role is excluded by the target profile");
 
-    // R8B 2.7: the bypass target role must be desired/connected.
+    // 09G-W4.4 replaced the old fail-closed rejection of this switch with one
+    // ATOMIC operation: the target profile's configured default takes ownership
+    // through the protected handover, so the effective owner never points at a
+    // role the active profile disables. The surviving invariant is the pair:
+    // the switch COMMITS, and the committed default route belongs to the new
+    // profile (here: direct, because `target` configured no role default).
     core.connectAll();
     QTRY_VERIFY_WITH_TIMEOUT(core.aggregateState() != QStringLiteral("Stopped"), 20000);
     core.setBypassMode(excluded);
     QTRY_COMPARE_WITH_TIMEOUT(core.bypassMode(), excluded, 10000);
 
     core.setActiveProfile(target);
-    // The core's rejection must roll the optimistic value back and surface
-    // the reason (PROD2B, 2026-11-16 audit §4).
-    QTRY_COMPARE_WITH_TIMEOUT(core.activeProfile(), original, 10000);
-    QTRY_VERIFY_WITH_TIMEOUT(core.lastCommandError().contains(QStringLiteral("default route")), 10000);
+    QTRY_COMPARE_WITH_TIMEOUT(core.activeProfile(), target, 20000);
+    // No committed state may leave the effective owner outside the active
+    // profile (AUD1 §2.5) — that is what the old rejection was protecting.
+    const QString committedDefault = core.bypassMode();
+    if (committedDefault != QStringLiteral("direct")) {
+        QVERIFY2(core.profilesForRole(committedDefault).contains(target),
+                 qPrintable(QStringLiteral("active profile %1 does not contain the committed "
+                                           "default route %2")
+                                .arg(target, committedDefault)));
+    }
+    QVERIFY2(core.lastCommandError().isEmpty(), qPrintable(core.lastCommandError()));
 }
 
 // PROD5 (2026-11-16 audit §7 UI2): every mutation the window exposes must

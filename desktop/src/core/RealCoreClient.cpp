@@ -523,16 +523,26 @@ QString RealCoreClient::importTunnel(const QString &raw, const QString &name, co
 {
     // 09G-W3.9: the core is the only import authority — the raw share text
     // travels verbatim and the client never parses it.
+    //
+    // The wire contract is the NESTED object `import` (api.go: Request.Import,
+    // *ImportTunnelRequest). Flat raw/name/profile fields decode into nothing and
+    // the core rejects the command with "import tunnel requires the import
+    // payload" — which is exactly what the Layer-C semantic contract caught.
+    const QJsonObject payload{
+        {QStringLiteral("raw"), raw},
+        {QStringLiteral("name"), name},
+        {QStringLiteral("profile"), profile},
+    };
     return sendMutation(QStringLiteral("ImportTunnel"),
-                        {{QStringLiteral("raw"), raw},
-                         {QStringLiteral("name"), name},
-                         {QStringLiteral("profile"), profile}});
+                        {{QStringLiteral("import"), payload}});
 }
 
 QString RealCoreClient::createOpenConnectTunnel(const QVariantMap &form)
 {
+    // Same nested contract as the import: api.go reads Request.OpenConnect
+    // (*OpenConnectTunnelRequest), not flat form fields.
     return sendMutation(QStringLiteral("CreateOpenConnectTunnel"),
-                        QJsonObject::fromVariantMap(form));
+                        {{QStringLiteral("openconnect"), QJsonObject::fromVariantMap(form)}});
 }
 
 QString RealCoreClient::setActiveProfile(const QString &name)
