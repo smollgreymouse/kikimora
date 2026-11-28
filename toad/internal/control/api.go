@@ -48,8 +48,16 @@ type Request struct {
 	List    string `json:"list,omitempty"`
 	Content string `json:"content,omitempty"`
 
-	// Mode carries the bypass mode for SetBypassMode.
+	// Mode carries the bypass mode for SetBypassMode and the target mode of
+	// SetProfileDefault (09G-W4.3).
 	Mode string `json:"mode,omitempty"`
+
+	// NewProfile carries the destination name of RenameProfile (09G-W4.5).
+	NewProfile string `json:"new_profile,omitempty"`
+
+	// FallbackProfile carries the profile the core switches to before
+	// RemoveProfile deletes the ACTIVE profile (09G-W4.6).
+	FallbackProfile string `json:"fallback_profile,omitempty"`
 
 	// Enabled carries the operator switch for SetDiagnosticsCapture.
 	Enabled *bool `json:"enabled,omitempty"`
@@ -479,6 +487,31 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 		response.Snapshot = &respSnap
 	case "SetActiveProfile":
 		err = m.SetActiveProfile(request.Profile)
+	case "SetProfileDefault":
+		// 09G-W4.3/W4.8: the per-profile default preference. An inactive
+		// profile commits pure metadata; the active profile commits the
+		// preference and the protected effective handover together.
+		err = m.SetProfileDefault(ctx, request.Profile, request.Mode)
+		if err == nil {
+			response.Message = fmt.Sprintf("profile %q default route: %s", request.Profile, request.Mode)
+		}
+	case "RenameProfile":
+		err = m.RenameProfile(ctx, request.Profile, request.NewProfile)
+		if err == nil {
+			response.Message = fmt.Sprintf("profile %q renamed to %q", request.Profile, request.NewProfile)
+		}
+	case "RemoveProfile":
+		err = m.RemoveProfile(ctx, request.Profile, request.FallbackProfile)
+		if err == nil {
+			response.Message = fmt.Sprintf("profile %q removed", request.Profile)
+		}
+	case "DisconnectDefaultRole":
+		// 09G-W4.7: the valid action for the current default owner — the
+		// protected handover to direct, then the ordinary disconnect.
+		err = m.DisconnectDefaultRole(ctx, request.Role)
+		if err == nil {
+			response.Message = fmt.Sprintf("%s disconnected; the default route is direct", request.Role)
+		}
 	case "RediscoverEndpoints":
 		err = m.RediscoverEndpoints(request.Role)
 	case "ValidateRole":
@@ -718,6 +751,13 @@ func (m *Manager) handshakeCapabilities() []string {
 		CapabilityLiveRoleCRUDV1, CapabilityCanonicalImportV1,
 		CapabilityOpenConnectCreateV1,
 		"ImportTunnel", "CreateOpenConnectTunnel")
+	// 09G-W4: the complete profile lifecycle and the per-profile default
+	// policy. The desktop shows these controls only when the exact strings
+	// are advertised; an older core keeps the compatibility surfaces.
+	capabilities = append(capabilities,
+		CapabilityProfileDefaultsV1, CapabilityProfileCRUDV1,
+		"SetProfileDefault", "RenameProfile", "RemoveProfile",
+		"DisconnectDefaultRole")
 	return capabilities
 }
 
@@ -726,6 +766,9 @@ const (
 	CapabilityLiveRoleCRUDV1      = "live-role-crud-v1"
 	CapabilityCanonicalImportV1   = "canonical-import-v1"
 	CapabilityOpenConnectCreateV1 = "openconnect-create-v1"
+	// 09G-W4 capability strings.
+	CapabilityProfileDefaultsV1 = "profile-defaults-v1"
+	CapabilityProfileCRUDV1     = "profile-crud-v1"
 )
 
 // authorizeLeshyRouteIntent is the D8 §8.4 strict validation order, steps 2-6

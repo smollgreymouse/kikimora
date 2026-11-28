@@ -73,6 +73,15 @@ type RoleSnapshot struct {
 	Validation       toadctl.ValidationResult `json:"validation"`
 }
 
+// CompositionTransitionSnapshot is the UI-facing view of an in-flight profile
+// switch. It carries no transition id and no token.
+type CompositionTransitionSnapshot struct {
+	Active bool   `json:"active"`
+	Kind   string `json:"kind,omitempty"`
+	From   string `json:"from,omitempty"`
+	To     string `json:"to,omitempty"`
+}
+
 type ObserverState struct {
 	NetlinkHealthy           bool   `json:"netlink_healthy"`
 	UnderlayConvergerHealthy bool   `json:"underlay_converger_healthy"`
@@ -97,10 +106,14 @@ type Snapshot struct {
 	// ProfileDefaults carries the durable per-profile default preference
 	// (09G-W4.3). bypass_mode stays the effective ACTIVE owner.
 	ProfileDefaults map[string]string `json:"profile_defaults"`
-	Observers       ObserverState     `json:"observers"`
-	Roles           []RoleSnapshot    `json:"roles"`
-	BackendKind     string            `json:"backend_kind,omitempty"`
-	Diagnostics     *Diagnostics      `json:"diagnostics,omitempty"`
+	// CompositionTransition publishes a non-secret view of an in-flight
+	// profile switch (09G-W4.4): the random transition id never reaches the
+	// UI, only the phase and the two profile names.
+	CompositionTransition CompositionTransitionSnapshot `json:"composition_transition"`
+	Observers             ObserverState                 `json:"observers"`
+	Roles                 []RoleSnapshot                `json:"roles"`
+	BackendKind           string                        `json:"backend_kind,omitempty"`
+	Diagnostics           *Diagnostics                  `json:"diagnostics,omitempty"`
 	// StartupReady is true only after ServeWithReady bound the control
 	// socket (08D1 §31.22). It is false/default in partial startup state
 	// and in tests that never serve.
@@ -287,6 +300,13 @@ type Manager struct {
 	// in bypass.conf; this map is profile metadata loaded once and updated
 	// through the policy transactions.
 	profileDefaults map[string]string
+	// compositionTransition is the live switch token (09G-W4.4). While it is
+	// Active, every other policy transaction is rejected instead of
+	// interleaving with the staged target role.
+	compositionTransition compositionTransition
+	// profileSwitchDeadline overrides the target-readiness window of a profile
+	// switch; zero means profileSwitchReadinessDeadline (tests only).
+	profileSwitchDeadline time.Duration
 	// runtimePathsClosed freezes the path overrides once StartupManagedAuthority
 	// begins: transition recovery reads the generated config from them.
 	runtimePathsClosed bool
@@ -378,6 +398,28 @@ type role struct {
 	// TOML is being removed and the role must not be re-enabled or made
 	// the default route during that window.
 	removalPending bool
+	// profileWarmupID/profileWarmupReady mark the target default role staged
+	// by an in-flight profile switch (09G-W4.4). The warmup exists only while
+	// compositionTransition is active: the process may run and validate, but
+	// its ordinary Leshy zone is never published until promotion. The state is
+	// never written to desired.json, so a crash falls back to the durable
+	// profile/desired state through the switch journal.
+	profileWarmupID    string
+	profileWarmupReady bool
+}
+
+// compositionTransition is the in-memory token of one in-flight profile
+// switch (09G-W4.4). It is what lets SetActiveProfile release policyMu while
+// waiting for a target Toad without admitting another policy transaction: every
+// profile/membership/default/role-config mutation checks Active under m.mu and
+// rejects. ID never reaches the UI snapshot; From/To are diagnostics.
+type compositionTransition struct {
+	Active     bool
+	Kind       string // "profile-switch"
+	ID         string
+	From       string
+	To         string
+	StagedRole string
 }
 
 // bypassTransition describes one in-flight global default-route owner switch
@@ -766,6 +808,10 @@ func (m *Manager) ConnectAll(ctx context.Context) error {
 func (m *Manager) DisconnectAll() error {
 	ctx := context.Background()
 	m.policyMu.Lock()
+	if err := m.rejectSwitchLocked("disconnecting every role"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
 	m.mu.Lock()
 	names := m.namesLocked()
 	previous := make(map[string]bool, len(names))
@@ -1044,6 +1090,10 @@ func (m *Manager) DisconnectRole(name string) error {
 	ctx := context.Background()
 	// R8B 2.10: the desired-state commit shares the policy transaction.
 	m.policyMu.Lock()
+	if err := m.rejectSwitchLocked("disconnecting a role"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
 	m.mu.Lock()
 	r, ok := m.roles[name]
 	if !ok {
@@ -1363,6 +1413,13 @@ func (m *Manager) scheduleRouteTargetRecovery(name string, p Process) {
 		m.mu.Unlock()
 		return
 	}
+	// 09G-W4.4: a role staged for a profile switch owns no ordinary route
+	// target yet, so there is no managed target to recover. The switch
+	// deadline owns its failure path.
+	if r.profileWarmupID != "" {
+		m.mu.Unlock()
+		return
+	}
 	autoRecovery, driver := m.autoRecovery, m.recoveryDriver
 	epoch := m.underlay.Epoch
 	underlayAvailable := m.underlay.IPv4 != nil || m.underlay.IPv6 != nil
@@ -1476,19 +1533,44 @@ func (m *Manager) scheduleValidation(name string, p Process) {
 			// recovery-retry backoff from a previous outage must not delay
 			// the next escalation.
 			delete(m.recoveryBackoffs, name)
+			// 09G-W4.4: a role staged for a profile switch becomes READY but
+			// stays unpublished. Promotion after the switch commit performs
+			// the ordinary activation exactly once.
+			warmed, warmupID := false, ""
+			if current, exists := m.roles[name]; exists && current.process == p && current.profileWarmupID != "" {
+				current.profileWarmupReady = true
+				warmupID = current.profileWarmupID
+				m.roles[name] = current
+				m.bumpLocked()
+				warmed = true
+			}
 			m.mu.Unlock()
+			if warmed {
+				Debugf("role %q is warm-ready for the profile switch %s", name, warmupID)
+				m.finishValidationSchedule(name, p)
+				return
+			}
 			err = m.activateReadyRole(ctx, name)
 		}
 		m.finishValidationSchedule(name, p)
 		if err != nil {
 			if errors.Is(err, core.ErrValidationPending) {
 				m.mu.Lock()
+				warmup := false
 				if current, exists := m.roles[name]; exists && current.process == p {
 					current.validationPendingEpoch = underlay.Epoch
+					warmup = current.profileWarmupID != ""
 					m.roles[name] = current
 				}
 				autoRecovery, driver := m.autoRecovery, m.recoveryDriver
 				m.mu.Unlock()
+				if warmup {
+					// 09G-W4.4: the profile-switch deadline owns a staged
+					// role's failure path; a core-driven transport restart
+					// would publish state the switch has not committed.
+					m.product.MarkRecovering(name, err.Error())
+					return
+				}
 				// A live, structurally ready Toad may need time for its
 				// protocol session to become healthy. Keep the role
 				// recoverable and let a later snapshot hand back into the
@@ -1522,6 +1604,13 @@ func (m *Manager) scheduleValidation(name string, p Process) {
 
 func (m *Manager) activateReadyRole(ctx context.Context, name string) error {
 	m.mu.Lock()
+	// 09G-W4.4: a warmup role must never publish its ordinary Leshy zone — the
+	// staged tunnel becomes the active profile's default only through
+	// promoteProfileWarmup after the switch commit.
+	if current, exists := m.roles[name]; exists && current.profileWarmupID != "" {
+		m.mu.Unlock()
+		return fmt.Errorf("role %q is prepared for a profile switch and cannot publish yet", name)
+	}
 	autoRecovery, driver := m.autoRecovery, m.recoveryDriver
 	epoch := m.underlay.Epoch
 	m.mu.Unlock()
@@ -1763,51 +1852,6 @@ func (m *Manager) convergeEnabledRoles(epoch uint64) {
 			Debugf("profile settlement could not converge role %q: %v", name, err)
 		}
 	}
-}
-
-func (m *Manager) SetActiveProfile(name string) error {
-	ctx := context.Background()
-	// One policy transaction with the membership edits: a concurrent profile
-	// switch must not interleave with a membership commit that validates the
-	// bypass invariant against a stale active profile (AUD1 §2.4).
-	m.policyMu.Lock()
-	defer m.policyMu.Unlock()
-	m.mu.Lock()
-	if _, ok := m.profileToRoles[name]; !ok {
-		m.mu.Unlock()
-		return fmt.Errorf("unknown profile %q", name)
-	}
-	if m.activeProfile == name {
-		m.mu.Unlock()
-		return nil
-	}
-
-	previous := m.activeProfile
-	// A profile that does not contain the current global default-route role
-	// would disable that role while the catch-all still points at it: reject
-	// before any desired-state mutation (PROD2B).
-	if err := m.validateProfileBypassLocked(name); err != nil {
-		m.mu.Unlock()
-		return err
-	}
-	m.activeProfile = name
-	changed, want, epoch, err := m.applyActiveProfileIntentLocked(ctx)
-	if err != nil {
-		m.activeProfile = previous
-		m.mu.Unlock()
-		return fmt.Errorf("persist active profile: %w", err)
-	}
-	m.bumpLocked()
-	m.mu.Unlock()
-
-	// Start/stop processes outside the lock and outside the caller's critical
-	// path. A profile switch is a context change: the API answers as soon as
-	// the desired state is committed, and the role processes settle in the
-	// background through the normal snapshot stream. The settlement is fenced
-	// by the epoch captured above, so an older switch can never stop a process
-	// that a newer switch has just started.
-	m.scheduleProfileSettlement(epoch, changed, want)
-	return nil
 }
 
 // RediscoverEndpoints re-reads observed state on the next snapshot.
@@ -2979,6 +3023,7 @@ func (m *Manager) snapshotLocked() Snapshot {
 		Underlay:                    m.underlay,
 		LeshySupported:              leshyPlatformSupported(),
 		ProfileDefaults:             m.profileDefaultsSnapshotLocked(),
+		CompositionTransition:       m.compositionTransitionSnapshotLocked(),
 		Observers:                   obs,
 		Roles:                       rows,
 		StartupReady:                m.startupReady,
@@ -3247,6 +3292,18 @@ func (m *Manager) snapshotRoleLocked(name string, r *role) RoleSnapshot {
 			actions = []string{"disconnect", "retry"}
 		}
 	}
+	// 09G-W4.7: the effective default owner cannot be disconnected through the
+	// bare action — DisconnectRole rejects it fail-closed. Advertise the VALID
+	// composite action instead of an impossible one; the rejection itself stays.
+	if owner, hasOwner := m.bypassOwnerLocked(); hasOwner && owner == name && r.enabled {
+		actions = replaceRoleAction(actions, "disconnect", actionDisconnectAndDirect)
+	}
+	// 09G-W4.4: while a profile switch holds the composition, per-role
+	// mutations are refused; publish no mutating action rather than one the
+	// core is guaranteed to reject.
+	if m.compositionTransition.Active {
+		actions = []string{}
+	}
 	configured := make([]string, 0)
 	for _, spec := range r.cfg.ConfiguredTransportEndpoints() {
 		if spec.Address.IsValid() {
@@ -3358,6 +3415,70 @@ func (m *Manager) Profiles() []string {
 
 // profileDefaultsSnapshotLocked copies the durable preference map for the
 // snapshot. Callers hold m.mu.
+// actionDisconnectAndDirect is the W4.7 composite action: move the effective
+// default route to direct through the protected handover, then disconnect.
+const actionDisconnectAndDirect = "disconnect-and-direct"
+
+// replaceRoleAction swaps one advertised action for another in place, keeping
+// the display order of the surface.
+func replaceRoleAction(actions []string, from, to string) []string {
+	out := make([]string, 0, len(actions)+1)
+	replaced := false
+	for _, action := range actions {
+		if action == from {
+			out = append(out, to)
+			replaced = true
+			continue
+		}
+		out = append(out, action)
+	}
+	if !replaced {
+		out = append(out, to)
+	}
+	return out
+}
+
+// compositionTransitionSnapshotLocked is the non-secret UI view of the live
+// switch token (09G-W4.4): no id, no staged role, only the phase.
+func (m *Manager) compositionTransitionSnapshotLocked() CompositionTransitionSnapshot {
+	if !m.compositionTransition.Active {
+		return CompositionTransitionSnapshot{}
+	}
+	return CompositionTransitionSnapshot{
+		Active: true,
+		Kind:   m.compositionTransition.Kind,
+		From:   m.compositionTransition.From,
+		To:     m.compositionTransition.To,
+	}
+}
+
+// compositionTransitionActiveLocked reports whether some profile switch owns
+// the policy right now. Callers hold m.mu.
+func (m *Manager) compositionTransitionActiveLocked() bool {
+	return m.compositionTransition.Active
+}
+
+// rejectDuringCompositionTransitionLocked is the single gate every other
+// policy mutation calls before touching policy (09G-W4.4). While a switch is
+// active, a second transaction must never interleave with the staged target.
+func (m *Manager) rejectDuringCompositionTransitionLocked(action string) error {
+	if !m.compositionTransition.Active {
+		return nil
+	}
+	return fmt.Errorf(
+		"%s is not available while the profile switch %s -> %s is in progress",
+		action, m.compositionTransition.From, m.compositionTransition.To)
+}
+
+// rejectSwitchLocked is the policyMu-held variant of the same gate: it takes
+// m.mu briefly to read the token (09G-W4.4).
+func (m *Manager) rejectSwitchLocked(action string) error {
+	m.mu.Lock()
+	err := m.rejectDuringCompositionTransitionLocked(action)
+	m.mu.Unlock()
+	return err
+}
+
 func (m *Manager) profileDefaultsSnapshotLocked() map[string]string {
 	out := make(map[string]string, len(m.profileDefaults))
 	for profile, mode := range m.profileDefaults {

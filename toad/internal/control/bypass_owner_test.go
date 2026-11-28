@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -215,33 +216,74 @@ func TestSetBypassModeRejectsRoleOutsideActiveProfile(t *testing.T) {
 	}
 }
 
-func TestSetActiveProfileRejectsProfileWithoutBypassRole(t *testing.T) {
+// 09G-W4.4 replaced the old "a profile that disables the current default
+// owner must be rejected" rule: a switch to a profile whose own configured
+// default is direct is now a legal one-action operation that retires the
+// previous owner through the protected handover. What must still hold is the
+// invariant the old rejection protected: at no point does the active profile
+// exclude the effective default owner, and the previous owner's traffic
+// ownership is released, never silently dropped.
+func TestSetActiveProfileToDirectProfileRetiresPreviousOwner(t *testing.T) {
 	manager := newProfileTestManager(t, &fakeLauncher{}, "one", "two")
 	createWorkProfile(t, manager, "one")
 	connectBypassRoles(t, manager, "two")
 	manager.bypassConfigPath = filepath.Join(t.TempDir(), "bypass.conf")
 	manager.leshyConfigPath = filepath.Join(t.TempDir(), "config.toml")
+	manager.routingDir = filepath.Join(t.TempDir(), "domains")
 	manager.reloadHook = func(context.Context) error { return nil }
 
 	if err := manager.SetBypassMode("two"); err != nil {
 		t.Fatalf("SetBypassMode(two): %v", err)
 	}
-	before := manager.activeProfile
-	manager.mu.Lock()
-	twoBefore := manager.roles["two"].enabled
-	manager.mu.Unlock()
-	if err := manager.SetActiveProfile("work"); err == nil {
-		t.Fatal("a profile that disables the default-route role must be rejected")
+	if err := manager.SetActiveProfile("work"); err != nil {
+		t.Fatalf("a switch to a profile whose own default is direct must succeed: %v", err)
 	}
+	// The committed pair must never contradict: the effective owner belongs to
+	// the active profile (direct here), and the previous owner is no longer the
+	// default route.
 	manager.mu.Lock()
 	active := manager.activeProfile
-	twoEnabled := manager.roles["two"].enabled
+	owner, hasOwner := manager.bypassOwnerLocked()
+	members := append([]string(nil), manager.profileToRoles[active]...)
 	manager.mu.Unlock()
-	if active != before {
-		t.Fatalf("active profile moved to %q despite the rejection", active)
+	if active != "work" {
+		t.Fatalf("active profile = %q, want work", active)
 	}
-	if twoEnabled != twoBefore {
-		t.Fatal("the rejected switch changed the default-route role's desired state")
+	if hasOwner && !slices.Contains(members, owner) {
+		t.Fatalf("active profile %q (%v) excludes the effective default owner %q", active, members, owner)
+	}
+	if got := manager.BypassMode(); got != config.BypassDirect {
+		t.Fatalf("effective default = %q, want %q", got, config.BypassDirect)
+	}
+	if got := manager.ProfileDefault("work"); got != config.BypassDirect {
+		t.Fatalf("work profile default = %q, want %q", got, config.BypassDirect)
+	}
+	// The departing owner must not stay desired: the new profile's composition
+	// is the only live intent.
+	if enabled, _ := roleFlags(manager, "two"); enabled {
+		t.Fatal("the departing default owner stayed desired after the switch")
+	}
+}
+
+// The fail-closed rule that DID survive W4.4: an explicit default-route role
+// outside the active profile is still rejected, because the effective owner
+// must always be reachable from the active composition.
+func TestSetBypassModeStillRejectsRoleOutsideActiveProfile(t *testing.T) {
+	manager := newProfileTestManager(t, &fakeLauncher{}, "one", "two")
+	createWorkProfile(t, manager, "one")
+	connectBypassRoles(t, manager, "one", "two")
+	manager.bypassConfigPath = filepath.Join(t.TempDir(), "bypass.conf")
+	manager.leshyConfigPath = filepath.Join(t.TempDir(), "config.toml")
+	manager.reloadHook = func(context.Context) error { return nil }
+
+	if err := manager.SetActiveProfile("work"); err != nil {
+		t.Fatalf("SetActiveProfile(work): %v", err)
+	}
+	if err := manager.SetBypassMode("two"); err == nil {
+		t.Fatal("a role outside the active profile must stay rejected as the default route")
+	}
+	if got := manager.BypassMode(); got != config.BypassDirect {
+		t.Fatalf("a rejected default-route change mutated the effective owner to %q", got)
 	}
 }
 

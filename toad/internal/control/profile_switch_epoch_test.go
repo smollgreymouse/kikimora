@@ -232,6 +232,14 @@ func (l *blockingLauncher) liveProcesses(role string) int {
 	return live
 }
 
+// isSwitchInProgress reports the designed 09G-W4.4 rejection: while one
+// profile switch holds the composition transition token, every other policy
+// mutation is refused instead of interleaving with the staged target.
+func isSwitchInProgress(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "profile switch") &&
+		strings.Contains(err.Error(), "in progress")
+}
+
 func waitFor(t *testing.T, what string, condition func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(testWaitBudget)
@@ -492,14 +500,18 @@ func TestConcurrentSetActiveProfileAndSetTunnelProfilesSerialize(t *testing.T) {
 	errs := make(chan error, 64)
 	for i := 0; i < 25; i++ {
 		wg.Add(2)
+		// 09G-W4.4: a switch holds the composition transition token, so a
+		// concurrent profile/membership mutation is REJECTED rather than
+		// interleaved. Only that designed rejection is acceptable here; any
+		// other error is a real failure.
 		go func(i int) {
 			defer wg.Done()
 			if i%2 == 0 {
-				if err := manager.SetActiveProfile("work"); err != nil {
+				if err := manager.SetActiveProfile("work"); err != nil && !isSwitchInProgress(err) {
 					errs <- fmt.Errorf("SetActiveProfile(work): %w", err)
 				}
 			} else {
-				if err := manager.SetActiveProfile("default"); err != nil {
+				if err := manager.SetActiveProfile("default"); err != nil && !isSwitchInProgress(err) {
 					errs <- fmt.Errorf("SetActiveProfile(default): %w", err)
 				}
 			}
@@ -507,11 +519,11 @@ func TestConcurrentSetActiveProfileAndSetTunnelProfilesSerialize(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			if i%2 == 0 {
-				if _, err := manager.SetTunnelProfiles("two", []string{"default", "work"}); err != nil {
+				if _, err := manager.SetTunnelProfiles("two", []string{"default", "work"}); err != nil && !isSwitchInProgress(err) {
 					errs <- fmt.Errorf("SetTunnelProfiles(two, [default work]): %w", err)
 				}
 			} else {
-				if _, err := manager.SetTunnelProfiles("two", []string{"default"}); err != nil {
+				if _, err := manager.SetTunnelProfiles("two", []string{"default"}); err != nil && !isSwitchInProgress(err) {
 					errs <- fmt.Errorf("SetTunnelProfiles(two, [default]): %w", err)
 				}
 			}
@@ -587,13 +599,17 @@ func TestConcurrentSetProfileRolesAndSetBypassModeStayConsistent(t *testing.T) {
 			defer wg.Done()
 			if i%2 == 0 {
 				// Selecting two is rejected whenever a concurrently committed
-				// membership edit left it outside the active profile: the
-				// invariant holds fail-closed, so that rejection is expected.
-				if err := manager.SetBypassMode("two"); err != nil && !strings.Contains(err.Error(), "not enabled by the active profile") {
+				// membership edit left it outside the active profile, or while
+				// a profile switch owns the composition token (09G-W4.4): the
+				// invariant holds fail-closed, so those rejections are expected.
+				if err := manager.SetBypassMode("two"); err != nil &&
+					!strings.Contains(err.Error(), "not enabled by the active profile") &&
+					!strings.Contains(err.Error(), "does not belong to the profile") &&
+					!isSwitchInProgress(err) {
 					errs <- fmt.Errorf("SetBypassMode(two): %w", err)
 				}
 			} else {
-				if err := manager.SetBypassMode(config.BypassDirect); err != nil {
+				if err := manager.SetBypassMode(config.BypassDirect); err != nil && !isSwitchInProgress(err) {
 					errs <- fmt.Errorf("SetBypassMode(direct): %w", err)
 				}
 			}
@@ -604,11 +620,12 @@ func TestConcurrentSetProfileRolesAndSetBypassModeStayConsistent(t *testing.T) {
 				// Dropping two from the active profile is rejected while two
 				// owns the default route; the error must be exactly that
 				// validation, never a half-applied composition.
-				if err := manager.SetProfileRoles("work", []string{"one"}); err != nil && !strings.Contains(err.Error(), "default route") {
+				if err := manager.SetProfileRoles("work", []string{"one"}); err != nil &&
+					!strings.Contains(err.Error(), "default route") && !isSwitchInProgress(err) {
 					errs <- fmt.Errorf("SetProfileRoles(work, [one]): %w", err)
 				}
 			} else {
-				if err := manager.SetProfileRoles("work", []string{"one", "two"}); err != nil {
+				if err := manager.SetProfileRoles("work", []string{"one", "two"}); err != nil && !isSwitchInProgress(err) {
 					errs <- fmt.Errorf("SetProfileRoles(work, [one two]): %w", err)
 				}
 			}

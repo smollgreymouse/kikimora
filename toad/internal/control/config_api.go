@@ -89,6 +89,10 @@ func (s profileSettlement) schedule(m *Manager) {
 // started) keeps its disk-only move and loads with it on the next start.
 func (m *Manager) SetTunnelProfiles(name string, profiles []string) (string, error) {
 	m.policyMu.Lock()
+	if err := m.rejectSwitchLocked("moving a role between profiles"); err != nil {
+		m.policyMu.Unlock()
+		return "", err
+	}
 	path, settlement, err := m.setTunnelProfilesPolicyLocked(name, profiles)
 	m.policyMu.Unlock()
 	if err == nil {
@@ -248,6 +252,10 @@ func (m *Manager) CreateProfile(profile string, roles []string) (int, error) {
 		return 0, fmt.Errorf("the core has no configuration directory")
 	}
 	m.policyMu.Lock()
+	if err := m.rejectSwitchLocked("creating a profile"); err != nil {
+		m.policyMu.Unlock()
+		return 0, err
+	}
 	added, settlement, err := m.setProfileRolesPolicyLocked(context.Background(), profile, roles, true)
 	m.policyMu.Unlock()
 	// R8A §1.5: a failed call must never start/stop roles per the rejected
@@ -265,6 +273,10 @@ func (m *Manager) CreateProfile(profile string, roles []string) (int, error) {
 // composition untouched (AUD1 §2.4).
 func (m *Manager) SetProfileRoles(profile string, roles []string) error {
 	m.policyMu.Lock()
+	if err := m.rejectSwitchLocked("editing the profile roles"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
 	_, settlement, err := m.setProfileRolesPolicyLocked(context.Background(), profile, roles, false)
 	m.policyMu.Unlock()
 	if err == nil {
@@ -366,6 +378,18 @@ func (m *Manager) setProfileRolesPolicyLocked(ctx context.Context, profile strin
 			added = true
 		}
 		plan.DeclaredProfiles = &declared
+		// 09G-W4.2: a new profile commits its own default-route preference in
+		// the SAME transaction. The explicit "direct" entry is what makes the
+		// preference list complete for the UI; the accessor already resolves
+		// an absent entry to direct.
+		defaults := make(map[string]string, len(m.profileDefaults)+1)
+		for entry, value := range m.profileDefaults {
+			defaults[entry] = value
+		}
+		if _, exists := defaults[name]; !exists {
+			defaults[name] = config.BypassDirect
+		}
+		plan.ProfileDefaults = &defaults
 	}
 	m.mu.Unlock()
 
@@ -378,7 +402,7 @@ func (m *Manager) setProfileRolesPolicyLocked(ctx context.Context, profile strin
 	// start always means "roll back".
 	var undoFiles []config.ProfileUndoFile
 	undoActive := false
-	if m.configDir != "" && (len(plan.Memberships) > 0 || plan.DeclaredProfiles != nil) {
+	if m.configDir != "" && (len(plan.Memberships) > 0 || plan.DeclaredProfiles != nil || plan.ProfileDefaults != nil) {
 		prepared, err := config.PrepareProfileComposition(m.configDir, plan)
 		if err != nil {
 			return false, profileSettlement{}, err
@@ -403,6 +427,14 @@ func (m *Manager) setProfileRolesPolicyLocked(ctx context.Context, profile strin
 					Existed: prepared.Registry().Existed,
 					Mode:    uint32(prepared.Registry().Mode),
 					Data:    prepared.Registry().Data,
+				})
+			}
+			if prepared.Defaults() != nil {
+				undoFiles = append(undoFiles, config.ProfileUndoFile{
+					Kind:    "defaults",
+					Existed: prepared.Defaults().Existed,
+					Mode:    uint32(prepared.Defaults().Mode),
+					Data:    prepared.Defaults().Data,
 				})
 			}
 			desiredPath := filepath.Join(m.stateDir, "desired.json")
@@ -448,6 +480,13 @@ func (m *Manager) setProfileRolesPolicyLocked(ctx context.Context, profile strin
 			r.cfg.Profiles = change.profiles
 		}
 	}
+	// 09G-W4.2: publish the committed defaults map in memory together with the
+	// membership. The plan's map is the complete new content.
+	var oldDefaults map[string]string
+	if plan.ProfileDefaults != nil {
+		oldDefaults = m.profileDefaults
+		m.profileDefaults = *plan.ProfileDefaults
+	}
 	m.rebuildProfileMapLocked()
 	if name == m.activeProfile {
 		// Editing the live profile is the same latest-intent operation as a
@@ -470,6 +509,9 @@ func (m *Manager) setProfileRolesPolicyLocked(ctx context.Context, profile strin
 		}
 		if added {
 			m.declaredProfiles = slices.DeleteFunc(m.declaredProfiles, func(p string) bool { return p == name })
+		}
+		if plan.ProfileDefaults != nil {
+			m.profileDefaults = oldDefaults
 		}
 		m.rebuildProfileMapLocked()
 		m.bumpLocked()
@@ -508,6 +550,93 @@ func (m *Manager) setProfileRolesPolicyLocked(ctx context.Context, profile strin
 		}
 	}
 	return added, settlement, nil
+}
+
+// prepareProfileCompositionPlan prepares one multi-file profile composition
+// transaction and, when the core owns a hardened state root, its crash-atomic
+// undo journal (PC8A §1.4, 09G-W4.2 defaults image, 09G-W4.5/W4.6 rename and
+// remove). The exact ORIGINAL images of every touched file are journalled
+// before the first write, so a crash at any point rolls back to a coherent
+// composition. The caller holds policyMu.
+func (m *Manager) prepareProfileCompositionPlan(plan config.ProfileCompositionPlan) (*config.ProfileCompositionTxn, bool, error) {
+	if m.configDir == "" {
+		return nil, false, fmt.Errorf("the core has no configuration directory")
+	}
+	prepared, err := config.PrepareProfileComposition(m.configDir, plan)
+	if err != nil {
+		return nil, false, err
+	}
+	if m.stateDir == "" {
+		// A development/test manager keeps the in-process rollback and durable
+		// single-file writes: there is no cross-directory desired authority to
+		// capture.
+		return prepared, false, nil
+	}
+	undoFiles := make([]config.ProfileUndoFile, 0, len(plan.Memberships)+3)
+	for _, snap := range prepared.Snapshots() {
+		undoFiles = append(undoFiles, config.ProfileUndoFile{
+			Kind:    "role",
+			Name:    snap.Role,
+			Existed: snap.Existed,
+			Mode:    uint32(snap.Mode),
+			Data:    snap.Data,
+		})
+	}
+	if prepared.Registry() != nil {
+		undoFiles = append(undoFiles, config.ProfileUndoFile{
+			Kind:    "registry",
+			Existed: prepared.Registry().Existed,
+			Mode:    uint32(prepared.Registry().Mode),
+			Data:    prepared.Registry().Data,
+		})
+	}
+	if prepared.Defaults() != nil {
+		undoFiles = append(undoFiles, config.ProfileUndoFile{
+			Kind:    "defaults",
+			Existed: prepared.Defaults().Existed,
+			Mode:    uint32(prepared.Defaults().Mode),
+			Data:    prepared.Defaults().Data,
+		})
+	}
+	snap, err := snapshotPolicyFile(filepath.Join(m.stateDir, "desired.json"))
+	if err != nil {
+		// desired.json unreadable: fail before any mutation (PC8A §1.2).
+		return nil, false, err
+	}
+	undoFiles = append(undoFiles, config.ProfileUndoFile{
+		Kind:    "desired",
+		Existed: snap.Existed,
+		Mode:    uint32(snap.Mode),
+		Data:    snap.Data,
+	})
+	if err := config.WriteProfileCompositionUndo(m.stateDir, config.ProfileCompositionUndo{Files: undoFiles}); err != nil {
+		return nil, false, fmt.Errorf("write the profile composition undo journal: %w", err)
+	}
+	return prepared, true, nil
+}
+
+// failProfileComposition is the single rollback path of a composition
+// transaction that already committed its files but whose in-memory or desired
+// commit failed. A proven rollback consumes the journal; an unproved one keeps
+// it for startup recovery and quarantines the policy authority, so the core
+// never reports Ready over a half-applied composition.
+func (m *Manager) failProfileComposition(tx *config.ProfileCompositionTxn, undoActive bool, cause error) error {
+	var rollbackErr error
+	if tx != nil {
+		rollbackErr = tx.Rollback()
+	}
+	if rollbackErr != nil {
+		m.mu.Lock()
+		m.quarantinePolicyAuthorityLocked("the profile composition rollback is unproved: " + rollbackErr.Error())
+		m.mu.Unlock()
+		return errors.Join(cause, rollbackErr)
+	}
+	if undoActive {
+		if err := config.RemoveProfileCompositionUndo(m.stateDir); err != nil {
+			return errors.Join(cause, fmt.Errorf("consume the profile composition undo journal: %w", err))
+		}
+	}
+	return cause
 }
 
 func boolToInt(value bool) int {
@@ -1027,6 +1156,9 @@ func (m *Manager) SetProfileDefault(ctx context.Context, profile, mode string) e
 	}
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
+	if err := m.rejectSwitchLocked("changing the profile default route"); err != nil {
+		return err
+	}
 
 	m.mu.Lock()
 	active := m.activeProfile
@@ -1337,6 +1469,9 @@ func (m *Manager) SetBypassMode(mode string) error {
 	ctx := context.Background()
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
+	if err := m.rejectSwitchLocked("changing the default route"); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	active := m.activeProfile
 	m.mu.Unlock()

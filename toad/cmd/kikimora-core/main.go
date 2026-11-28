@@ -358,6 +358,10 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	// lock is taken before any transition/marker/checkpoint state is read. A
 	// development core without a state dir starts unlocked; managed selected
 	// routing stays unavailable in that mode by contract.
+	// 09G-W4.4: the desired-state store is constructed before the manager so
+	// the profile-switch journal can be recovered while no manager exists yet
+	// (its recovery validates profile/role identity straight from disk).
+	var desiredStore control.DesiredStateStore
 	if opts.stateDir != "" {
 		coreLock, err := lockfile.Acquire(filepath.Join(opts.stateDir, "core.lock"))
 		if err != nil {
@@ -370,6 +374,24 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		// loaded, so the manager reads one coherent old-or-committed set.
 		if err := config.RecoverProfileCompositionUndo(opts.stateDir, opts.configDir); err != nil {
 			return fmt.Errorf("recover the profile composition undo journal: %w", err)
+		}
+		desiredStore = control.FileDesiredStateStore{Path: filepath.Join(opts.stateDir, "desired.json")}
+		// 09G-W4.4: a surviving profile-switch journal means an A->B switch
+		// was interrupted. Finish or roll it back BEFORE any role/profile
+		// state is loaded; the route repair itself stays with the existing
+		// selected-route checkpoint startup recovery.
+		bypassPath := opts.bypassConfig
+		if bypassPath == "" {
+			bypassPath = config.DefaultBypassPath()
+		}
+		if err := control.RecoverProfileSwitchJournal(
+			ctx,
+			opts.stateDir,
+			opts.configDir,
+			bypassPath,
+			desiredStore,
+		); err != nil {
+			return fmt.Errorf("recover profile switch: %w", err)
 		}
 	}
 	launcher := control.ExecLauncher{Binary: opts.toadBinary, LegacyVPNConfig: opts.legacyVPNConfig, ProviderDir: opts.endpointProviderDir}
@@ -436,9 +458,7 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		}
 	}
 
-	var desiredStore control.DesiredStateStore
 	if opts.stateDir != "" {
-		desiredStore = control.FileDesiredStateStore{Path: filepath.Join(opts.stateDir, "desired.json")}
 		manager.SetDesiredStateStore(desiredStore)
 		if diagErr := manager.SetDiagnosticsDir(filepath.Join(opts.stateDir, "diagnostics")); diagErr != nil {
 			fmt.Fprintln(os.Stderr, "kikimora-core: diagnostics:", diagErr)
@@ -498,6 +518,13 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		case loadErr == nil:
 			desiredExisted = true
 			pendingDesired = &desired
+			// 09G-W4.1: whatever strict bypass.conf recovery proved as the
+			// effective owner becomes the ACTIVE profile's preference before
+			// the desired/default policy is validated. Inactive profile
+			// preferences are untouched.
+			if err := manager.ReconcileActiveProfileDefault(desired); err != nil {
+				return fmt.Errorf("reconcile active profile default: %w", err)
+			}
 			if err := manager.ValidateStartupDesiredPolicy(desired); err != nil {
 				return fmt.Errorf("validate the persisted desired/default policy: %w", err)
 			}
@@ -511,7 +538,11 @@ func runServe(ctx context.Context, opts serveOptions) error {
 			// Missing desired.json: every role disabled — the safe all-off.
 			// A non-direct bypass owner stays dormant and its synthetic
 			// evidence drains; nothing activates it (R8B 2.8).
-			if err := manager.ValidateStartupDesiredPolicy(control.PersistedDesiredState{ActiveProfile: "default"}); err != nil {
+			missing := control.PersistedDesiredState{ActiveProfile: "default"}
+			if err := manager.ReconcileActiveProfileDefault(missing); err != nil {
+				return fmt.Errorf("reconcile active profile default (missing desired.json): %w", err)
+			}
+			if err := manager.ValidateStartupDesiredPolicy(missing); err != nil {
 				return fmt.Errorf("validate the persisted desired/default policy (missing desired.json): %w", err)
 			}
 			if err := manager.PrepareStartupRoutingIntent(control.PersistedDesiredState{ActiveProfile: "default"}); err != nil {
