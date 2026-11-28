@@ -169,9 +169,10 @@ private slots:
         SemanticBackend backend;
         backend.lane = QStringLiteral("FakeCore");
         backend.core = &fake;
-        // The fake's role ids ARE its labels today; removeTunnel matches the
-        // id ("Primary"), verified by id ("primary" below) — W2's stable-id
-        // work owns that distinction.
+        // 09G-W2.1/W2.2 landed the stable-id distinction: a role is addressed by
+        // its technical id ("primary"), and its label ("Primary") is only a
+        // display string. The fake keeps both, so a row that confused them would
+        // fail here for BOTH lanes.
         backend.loadedStoppedRole = QStringLiteral("Primary");
         backend.loadedStoppedRoleId = QStringLiteral("primary");
         backend.loadedRoleProfile = QStringLiteral("default");
@@ -187,8 +188,10 @@ private slots:
     }
 
     // The real core runs the SAME rows against a hermetic live core. The
-    // create/remove rows are the designed W0 red gate: they fail until W3
-    // makes the lifecycle live.
+    // create/remove rows were the designed W0 red gate until 09G-W3 made the
+    // role lifecycle live; they are a required GREEN row now, and this binary
+    // must never QSKIP the whole lane on a platform that cannot host the fixture
+    // — it must still run and report the FakeCore rows.
     void realCoreMatchesTargetContract()
     {
         QString coreBinary, toadBinary, error;
