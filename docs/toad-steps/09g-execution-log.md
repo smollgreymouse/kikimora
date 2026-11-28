@@ -975,15 +975,134 @@ remaining blockers: none for W2.5; the executor's w25-wip stash on
 
 ### W2.6 — operation-local UI feedback
 
-Status: NOT STARTED
+Status: DONE — 2026-11-28 (commit shared with W2.7/W2.8: the three
+sub-steps' hunks interleave inside KRoleDetailDrawer.qml; each carries its
+own entry here, per the W2.4 precedent of recording a folded sub-step)
+
+~~~text
+step: W2.6
+source SHA before: 08f842b (W2.5 closure)
+commits:
+    33a8850 feat(09g-w2.6-w2.8): operation-local feedback, uniform action
+        gating, composite dirty close
+files:
+    desktop/qml/Main.qml (profile selector: pendingRequestId/error
+        properties on the window, selector disabled while pending, the
+        failure text directly below the selector, no local active-profile
+        assignment)
+    desktop/qml/Controls/KDefaultRouteRow.qml (pending/commandError state,
+        combo disabled while pending, rejection rendered under the row, the
+        displayed rule stays Core.bypassMode; Main stores the returned id)
+    desktop/qml/Controls/KRoleDetailDrawer.qml (operation-local
+        pending/error/message for the IPv6 toggle, membership save and
+        routing save; the remove dialog closes only after a successful
+        command and shows the failure; pending controls — profile
+        checkboxes, route editor, save buttons — disable until completion;
+        routeListHint migrated off lastCommandMessage)
+    desktop/qml/Pages/DiagnosticsPage.qml (capture toggle: local
+        pending/error)
+    desktop/qml/Drawers/ProfileDrawer.qml (tunnel import: operation-local
+        status; classification refusal reported locally, no request raised)
+    desktop/qml/Controls/... create-profile dialog was already request-
+        scoped from W2.3
+    desktop/tests/UiBehaviorTest.cpp (rejectedDefaultRouteShowsLocalError —
+        the rejection renders under the row, the displayed rule stays
+        "direct"; found the delegates' QObject tree does not chain to the
+        window, so the row is located visually and the rest via row->
+        findChild)
+JRN findings advanced:
+    JRN-08/JRN-15/JRN-16 closure: no normal form reads
+        lastCommandError/lastCommandMessage any more — the globals remain
+        only in diagnostics contexts (DiagnosticsPage rows, banners,
+        settings info rows)
+S-01..S-06 contracts rerun: PRESERVED — the fail-closed refusals are
+        unchanged; the gating itself is W2.7's surface
+commands/results: see the W2 closure entry below (full required-suite
+        matrix on the committed tree)
+QML warnings: none
+remaining blockers: none
 
 ### W2.7 — role-action safety gate
 
-Status: NOT STARTED
+Status: DONE — 2026-11-28 (commit shared with W2.6/W2.8, see W2.6)
+
+~~~text
+step: W2.7
+files:
+    desktop/qml/Controls/KRoleDetailDrawer.qml (actionAllowed(action):
+        disconnect → safeToDisconnect, everything else → safeToMutate;
+        applied to the primary button AND the secondary Repeater — the
+        secondary actions had no safety gate at all before this sub-step;
+        both additionally disable while a request is pending)
+    desktop/tests/UiBehaviorTest.cpp (everySecondaryActionIsGatedByIts
+        SafetyClass — during authority loss the primary Disconnect stays
+        enabled while the secondary Retry disables)
+JRN findings advanced: the fail-closed gate is uniform across every
+    advertised action, not just actions[0]
+commands/results: see the W2 closure entry
+remaining blockers: none
 
 ### W2.8 — composite dirty close guard
 
-Status: NOT STARTED
+Status: DONE — 2026-11-28 (commit shared with W2.6/W2.7, see W2.6)
+
+~~~text
+step: W2.8
+files:
+    desktop/qml/Controls/KRoleDetailDrawer.qml (readonly dirty =
+        routeDirty || profilesDirty; W5 adds configDirty to this
+        expression; discardAllDrafts restores every draft from the
+        authoritative role data)
+    desktop/qml/Drawers/RoleDrawer.qml (closePolicy, the close button and
+        the discard dialog answer dirty, not routeDirty; the discard text
+        names the changed sections — routes / profiles / both)
+    (dirtyRouteDraftRequiresConfirmation stayed green unchanged)
+commands/results: see the W2 closure entry
+remaining blockers: none
+
+### W2 closure
+
+Status: DONE — 2026-11-28
+
+~~~text
+step: W2 (packet-wide gate + done criteria)
+source SHA after: 33a8850 (code) + the docs commit carrying this entry
+done criteria verified:
+    - no QML mutation addresses a role by row index (W2.1/W2.2) and no
+      normal form depends on the global lastCommandError/lastCommandMessage
+      (W2.6) — verified by grep over desktop/qml: the globals remain only
+      in DiagnosticsPage info rows, the transport banners and the settings
+      info row, all diagnostics contexts
+commands:
+    VM (w1-accept @ 33a8850 content): full ninja build GREEN;
+        desktop/tests/run-required-suites.sh build/desktop-live:
+        real-core-client 35/0, role-list-model 12/0, system-theme 5/0,
+        ui-behavior 43/0 (four new rows of this stage: drawer follows the
+        role across live snapshots, profile-sheet path opens the same
+        drawer, secondary actions gated by class, rejected default-route
+        shows the local error), ui-accessibility 10/0, tray-menu 12/0,
+        real-core-e2e 4/0, real-core-ui 6/0, real-core-matrix 14/0,
+        tray-live 4/0, core-semantic-contract 3 passed / 1 failed — the
+        standing designed RealCore red gate, unchanged (W3 turns it green)
+    ctest --test-dir ... (raw): 6 of 12 failed — all Layer-C suites
+        (real-core-e2e/ui/matrix, tray-live, core-semantic-contract) fail
+        immediately because raw ctest does not export the Layer-C fixture
+        environment the wrapper builds and exports, and ui-visual-state is
+        not a required suite; this is pre-existing harness shape on this
+        VM, not a W2 regression — the policy layer is
+        run-required-suites.sh by design (its header documents why ctest
+        alone cannot enforce the release policy). The same raw-ctest
+        failures exist without this stage's changes.
+notes:
+    - a mid-flight-edit defect found by the W2.6 gate was fixed: a draft
+      edited while the request travelled used to be clobbered by the
+      completion's baseline reset; the completion now reloads the baseline
+      only when the draft is unchanged since startRequest, and the pending
+      controls disable until completion
+    - the executor's w25-wip stash on ~/w1-accept is fully superseded by
+      W2.5+W2.6-W2.8 commits and was dropped during the VM sync
+remaining blockers: none for W2; next sub-step W3.1
+
 
 ---
 
