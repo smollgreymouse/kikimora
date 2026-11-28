@@ -730,9 +730,8 @@ QString FakeCoreBackend::importTunnel(const QString &raw, const QString &name,
         return {};
     }
     const QString id = nextRequestId();
-    const QString blocked = mutationBlockedReason(QStringLiteral("ImportTunnel"));
-    if (!blocked.isEmpty()) {
-        emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), false, blocked);
+    if (refuseIfMutationBlocked(QStringLiteral("ImportTunnel"))) {
+        emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), false, m_lastCommandError);
         return id;
     }
     QString protocol = QStringLiteral("vless-reality");
@@ -765,9 +764,8 @@ QString FakeCoreBackend::createOpenConnectTunnel(const QVariantMap &form)
         return {};
     }
     const QString id = nextRequestId();
-    const QString blocked = mutationBlockedReason(QStringLiteral("CreateOpenConnectTunnel"));
-    if (!blocked.isEmpty()) {
-        emitCommandFinishedQueued(id, QStringLiteral("CreateOpenConnectTunnel"), false, blocked);
+    if (refuseIfMutationBlocked(QStringLiteral("CreateOpenConnectTunnel"))) {
+        emitCommandFinishedQueued(id, QStringLiteral("CreateOpenConnectTunnel"), false, m_lastCommandError);
         return id;
     }
     RoleSnapshot role;
