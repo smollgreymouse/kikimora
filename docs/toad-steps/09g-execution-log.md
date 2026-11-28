@@ -774,6 +774,10 @@ step: W2.3
 source SHA before: 2dfd8bf (W2.2 closure)
 commits:
     8304964 feat(09g-w2.3): request-scoped command completion
+    af8c686 fix(09g-w2.3): address the fake's membership and routes by the
+        stable role id
+    b64cd20 fix(09g-w2.3): keep the drawer live until W2.5 and finish the
+        id addressing
 files:
     desktop/src/core/CoreBackend.h (mutating invokables return the request
         id; commandFinished(requestId, method, ok, message, fieldErrors);
@@ -830,6 +834,19 @@ recovery note (state reconciliation):
     ProfileDrawer.qml, AccessibilityUiTest.cpp, UiBehaviorTest.cpp), kept
     intact as stash@{0} "w25-wip" in ~/w1-accept after the W2.3 gate ran on
     the clean committed tree; W2.5 execution resumes from that stash.
+    Reconciliation follow-ups (af8c686 + b64cd20): the adopted state mixed
+    in two half-done pieces that left the COMMITTED tree red where the
+    executor's stale VM binary had been green. (1) Two committed UI test
+    files still addressed the fake's membership/routes and the fail-closed
+    banner by display label; aligned with the W2.3 id-keyed fake and the
+    committed W1.4 banner split. (2) The adopted Main.qml had already
+    dropped the drawer's roleData binding (W2.5 start) while the drawer
+    still resolves through it — eight drawer rows were red on the committed
+    tree; the binding is restored until W2.5 replaces it with the drawer's
+    own live re-resolution, and the drawer's data addressing plus the
+    fake's routingLists keys are id-based now. The W2.5 stash hunks that
+    overlap af8c686/b64cd20 are already-committed addressing; W2.5 applies
+    only the draft-lifecycle remainder on top.
 JRN findings advanced:
     JRN-08/JRN-15/JRN-16/JRN-23 groundwork: one generic request-scoped
         completion replaces profileCreationFinished and normal use of the
@@ -841,15 +858,17 @@ S-01..S-06 contracts rerun: PRESERVED — the safety-gate refusals are
 commands:
     host: go test -C toad ./internal/control/ -run TestSubscriptionFingerprint
         -count=1 -v (GREEN, 5 subtests); go build/vet ./...
-    VM (w1-accept @ 8304964 content): full ninja build GREEN;
-        desktop/tests/run-required-suites.sh build/desktop-live:
-        real-core-client 35/0 (after the QTRY fix below),
-        role-list-model 12/0, system-theme 5/0, ui-behavior 39/0,
-        ui-accessibility 10/0 + DPR2 lane PASS, tray-menu 12/0,
-        real-core-e2e 4/0, real-core-ui 6/0, real-core-matrix 14/0,
-        tray-live 4/0, core-semantic-contract 3 passed / 1 failed — the
-        standing designed RealCore red gate, unchanged (import-role-visible-
-        immediately, remove-loaded-stopped-role-live; W3 turns them green)
+    VM (w1-accept, final committed state @ b64cd20 content): full ninja
+        build GREEN; every required suite rerun on the aligned committed
+        tree: real-core-client 35/0 (incl. the two new gate rows after a
+        QTRY fix — the held reply arrives on the event loop, not
+        synchronously), role-list-model 12/0, system-theme 5/0,
+        ui-behavior 39/0, ui-accessibility 10/0 + DPR2 lane PASS
+        (highDpiKeepsGeometrySemantics), tray-menu 12/0, real-core-e2e
+        4/0, real-core-ui 6/0, real-core-matrix 14/0, tray-live 4/0,
+        core-semantic-contract 3 passed / 1 failed — the standing designed
+        RealCore red gate, unchanged (import-role-visible-immediately,
+        remove-loaded-stopped-role-live; W3 turns them green)
 results: all suites green except the standing designed red gate; zero skips
 QML warnings: none (the QmlWarningGuard lanes held; a QString::arg
         format-string warn in the contract row was fixed, not masked)
