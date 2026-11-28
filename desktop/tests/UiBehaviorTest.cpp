@@ -553,8 +553,72 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!drawer->property("opened").toBool(), 1000);
     }
 
-    void drawerOpensAndControlsOneRole()
+    // 09G-W2.5: the drawer resolves its live data from the model on every
+    // core revision, so a snapshot that churns the role list while the drawer
+    // is open updates the same role in place — the drawer follows its stable
+    // id, not a captured row snapshot.
+    void drawerFollowsTheRoleAcrossLiveSnapshots()
     {
+        Fixture fixture;
+        QVERIFY(fixture.root);
+        QVERIFY(fixture.window);
+        QTRY_VERIFY_WITH_TIMEOUT(visualItemsByName(fixture.window->contentItem(), "roleRow").size() == 2, 1500);
+        auto *drawer = objectByName(fixture.root, "roleDrawer");
+        auto *title = itemByName(fixture.root, "drawerRoleTitle");
+        auto *action = itemByName(fixture.root, "roleActionButton");
+        QVERIFY(drawer);
+        QVERIFY(title);
+        QVERIFY(action);
+
+        const auto rows = visualItemsByName(fixture.window->contentItem(), "roleRow");
+        QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
+                          settledClickPoint(rows.first(), fixture.window));
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->property("opened").toBool(), 1000);
+        QCOMPARE(title->property("text").toString(), QStringLiteral("Primary"));
+        QCOMPARE(action->property("text").toString(), QStringLiteral("Connect this role"));
+
+        // A live snapshot replaces the role list (fixture 1: Primary Ready,
+        // Secondary Recovering). The drawer keeps following Primary by id and
+        // renders its new authoritative state and actions.
+        fixture.core.nextDemoScenario();
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->property("opened").toBool(), 1000);
+        QCOMPARE(title->property("text").toString(), QStringLiteral("Primary"));
+        QTRY_COMPARE_WITH_TIMEOUT(action->property("text").toString(),
+                                  QStringLiteral("Disconnect this role"), 2000);
+    }
+
+    // 09G-W2.5: the profile sheet's role click opens the same canonical
+    // RoleDrawer — one action path for every surface (JRN-23).
+    void profileDrawerPathOpensTheSameRoleDrawer()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.root);
+        QVERIFY(fixture.window);
+        auto *openArea = itemByName(fixture.root, "openProfileDrawerArea");
+        auto *profileDrawer = objectByName(fixture.root, "profileDrawer");
+        auto *roleDrawer = objectByName(fixture.root, "roleDrawer");
+        QVERIFY(openArea);
+        QVERIFY(profileDrawer);
+        QVERIFY(roleDrawer);
+
+        auto *area = qobject_cast<QQuickItem *>(openArea);
+        QVERIFY(area);
+        QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
+                          settledClickPoint(area, fixture.window));
+        QTRY_VERIFY_WITH_TIMEOUT(profileDrawer->property("opened").toBool(), 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(!visualItemsByName(fixture.window->contentItem(), "profileRoleRow").isEmpty(),
+                                 1500);
+
+        const auto sheetRows = visualItemsByName(fixture.window->contentItem(), "profileRoleRow");
+        QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
+                          settledClickPoint(sheetRows.first(), fixture.window));
+        QTRY_VERIFY_WITH_TIMEOUT(roleDrawer->property("opened").toBool(), 1000);
+        QCOMPARE(itemByName(fixture.root, "drawerRoleTitle")->property("text").toString(),
+                 QStringLiteral("Primary"));
+        QTRY_VERIFY_WITH_TIMEOUT(profileDrawer->property("opened").toBool(), 1000);
+    }
+
+    void drawerOpensAndControlsOneRole()   {
         Fixture fixture;
         QVERIFY(fixture.root);
         QVERIFY(fixture.window);

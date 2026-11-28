@@ -12,11 +12,19 @@ KDrawer {
     objectName: "roleDrawer"
 
     // 09G-W2.2: role identity is the stable core id, never a model row.
+    // 09G-W2.5: the drawer owns its live data — it re-resolves the role from
+    // the model on every core revision, so a snapshot that reorders or
+    // updates the role list never leaves the drawer showing stale content.
     property string roleId: ""
-    property var roleData: ({})
+    readonly property var liveRoleData: {
+        Core.revision
+        return Core.roles.getById(roleId)
+    }
     signal roleActionRequested(string roleId, string action)
 
-    onRoleDataChanged: {
+    // Section and draft state belong to the addressed role: reset them when
+    // the role changes, never on every live refresh of the same role.
+    onRoleIdChanged: {
         roleDetails.sectionIndex = 0
         roleDetails.diagnosticsExpanded = false
     }
@@ -91,7 +99,7 @@ KDrawer {
     KRoleDetailDrawer {
         id: roleDetails
         roleId: root.roleId
-        roleData: root.roleData
+        roleData: root.liveRoleData
         onRoleActionRequested: function(roleId, action) {
             root.roleActionRequested(roleId, action)
             root.close()

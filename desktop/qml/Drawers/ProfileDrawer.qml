@@ -13,8 +13,10 @@ KDrawer {
     property var roles: null
     property var profiles: []
 
-    signal roleMoveRequested(string role, string profile)
-    signal roleSelected(string role)
+    // 09G-W2.5: role identity is the stable id, and selecting a role opens
+    // the one canonical RoleDrawer (Main owns that wiring); the dead
+    // roleMoveRequested path is gone.
+    signal roleSelected(string roleId)
 
     KSectionHeader { text: "Роли профиля " + root.profileName }
 
@@ -24,9 +26,8 @@ KDrawer {
         implicitHeight: 240
         rowName: "profileRoleRow"
         profile: root.profileName
-        expandable: true
-        onRoleActivated: function(label) {
-            root.roleSelected(label)
+        onRoleActivated: function(roleId) {
+            root.roleSelected(roleId)
         }
     }
 

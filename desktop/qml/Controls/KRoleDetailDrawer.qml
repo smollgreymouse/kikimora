@@ -59,11 +59,27 @@ ColumnLayout {
         return draft !== saved
     }
 
-    Component.onCompleted: resetProfileDraft()
+    Component.onCompleted: {
+        resetProfileDraft()
+        resetRouteDraft()
+    }
+
+    // 09G-W2.5: drafts load from the authoritative state when the drawer
+    // opens or changes role (roleId changes), never on every live snapshot.
+    onRoleIdChanged: {
+        resetProfileDraft()
+        resetRouteDraft()
+    }
+
+    // The route draft is explicit local state: while it is clean, a snapshot
+    // refreshes its baseline; while it is dirty, the snapshot never
+    // overwrites the operator's text.
+    function resetRouteDraft() {
+        routeListEditor.text = Core.routingLists[String(root.roleId || "")] || ""
+    }
 
     function discardRoutes() {
-        // 09G-W2.3: the routing list is keyed by the stable role id.
-        routeListEditor.text = Core.routingLists[String(root.roleId || "")] || ""
+        resetRouteDraft()
     }
 
     function val(key, fallback) {
@@ -372,7 +388,10 @@ ColumnLayout {
                     color: KikimoraTheme.textPrimary
                     placeholderTextColor: KikimoraTheme.textSecondary
                     selectionColor: KikimoraTheme.accent
-                    text: Core.routingLists[String(root.roleId || "")] || ""
+                    // 09G-W2.5: the draft is explicit local state (loaded on
+                    // roleId change and refreshed while clean), never a live
+                    // binding that would destroy the operator's text.
+                    text: ""
                 }
             }
         }
@@ -617,14 +636,11 @@ ColumnLayout {
 
     }
 
-    // The editor follows the panel: on a role switch it re-reads the stored list and the
-    // saved profile membership, and a late snapshot only fills them while the operator has
-    // not typed anything.
-    onRoleDataChanged: {
-        discardRoutes()
-        resetProfileDraft()
-    }
-
+    // 09G-W2.5: drafts reset only when the addressed role changes
+    // (onRoleIdChanged above). A live snapshot refresh of the same role
+    // updates the non-draft display fields immediately and refreshes a clean
+    // draft's baseline, but never touches a dirty draft — the onSnapshotChanged
+    // connection below is the only snapshot-side draft writer.
     Connections {
         target: Core
         function onSnapshotChanged() {

@@ -10,24 +10,18 @@ Item {
 
     // Profile whose roles are listed. Empty means every role.
     property string profile: ""
-    // Role that is currently open in a panel, selected in the list.
-    property string currentRole: ""
     // Optional height limit; the list scrolls inside it.
     property int maximumHeight: 0
-    // In a sheet a role expands in place: its panel slides in between the rows.
-    property bool expandable: false
-    property string expandedRole: ""
     // Name of the row objects: pages that render more than one such list keep them apart.
     property string rowName: "roleRow"
 
-    signal roleActivated(string label)
+    // 09G-W2.5: activation carries the stable role id, and the per-row inline
+    // detail panel is gone — one canonical RoleDrawer serves every path
+    // (JRN-23: a single action path instead of two drifting copies).
+    signal roleActivated(string roleId)
 
-    function activate(index, label) {
-        if (root.expandable) {
-            root.expandedRole = root.expandedRole === label ? "" : label
-            return
-        }
-        root.roleActivated(label)
+    function activate(roleId) {
+        root.roleActivated(roleId)
     }
 
     implicitHeight: list.contentHeight
@@ -36,18 +30,18 @@ Item {
     function rolesForProfile() {
         const revision = Core.revision
         const out = []
-        for (let i = 0; i < Core.roleLabels.length; ++i) {
-            const label = String(Core.roleLabels[i])
+        for (let i = 0; i < Core.roles.rowCount(); ++i) {
+            const role = Core.roles.get(i)
+            if (!role || role.label === undefined) continue
             if (root.profile.length > 0) {
-                const membership = Core.profilesForRole(label) || []
-                // A role without a recorded membership is shown everywhere: a fresh role must not
-                // disappear from the page that created it.
+                // 09G-W2.5: membership is keyed by the stable role id. A role
+                // without a recorded membership is shown everywhere: a fresh
+                // role must not disappear from the page that created it.
+                const membership = Core.profilesForRole(String(role.roleId || "")) || []
                 if (membership.length > 0 && membership.indexOf(root.profile) < 0)
                     continue
             }
-            const role = Core.roles.get(i)
-            if (role && role.label !== undefined)
-                out.push(role)
+            out.push(role)
         }
         return out
     }
@@ -66,37 +60,19 @@ Item {
             required property var modelData
 
             width: ListView.view.width
-            height: column.implicitHeight
+            height: row.implicitHeight
 
-            Column {
-                id: column
+            KRoleSummaryRow {
+                id: row
                 width: parent.width
-                spacing: 6
-
-                KRoleSummaryRow {
-                    id: row
-                    width: parent.width
-                    height: implicitHeight
-                    rowName: root.rowName
-                    label: String(modelData.label || "")
-                    protocol: String(modelData.protocol || "")
-                    server: String(modelData.server || "")
-                    state: String(modelData.state || "")
-                    stateText: String(modelData.stateText || "")
-                    selected: root.currentRole === label
-                             || (root.expandable && root.expandedRole === label)
-                    onOpenRequested: root.activate(rowItem.index, String(rowItem.modelData.label || ""))
-                }
-
-                KRoleDetailDrawer {
-                    objectName: "inlineRolePanel"
-                    width: parent.width
-                    visible: root.expandable && root.expandedRole === String(rowItem.modelData.label || "")
-                    // 09G-W2.2: the inline panel is addressed by the stable role id, not the
-                    // label-index row lookup (JRN-26).
-                    roleId: String(rowItem.modelData.roleId || "")
-                    roleData: rowItem.modelData
-                }
+                height: implicitHeight
+                rowName: root.rowName
+                label: String(modelData.label || "")
+                protocol: String(modelData.protocol || "")
+                server: String(modelData.server || "")
+                state: String(modelData.state || "")
+                stateText: String(modelData.stateText || "")
+                onOpenRequested: root.activate(String(rowItem.modelData.roleId || ""))
             }
         }
     }
