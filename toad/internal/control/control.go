@@ -667,7 +667,13 @@ func (m *Manager) RestoreDesiredState(ctx context.Context, desired PersistedDesi
 // in the active profile are disabled: the profile is the operator's intent
 // for which tunnels should be up. Without this guard, a ConnectAll after a
 // profile switch would re-enable roles from other profiles.
+//
+// 09G-W3.6: the desired-state mutation serializes on policyMu like every
+// other composition intent (create/remove/profile/membership/default). The
+// lock is released immediately after the durable desired commit, before any
+// Toad process starts — policyMu is never held while a process starts.
 func (m *Manager) ConnectAll(ctx context.Context) error {
+	m.policyMu.Lock()
 	m.mu.Lock()
 	names := m.namesLocked()
 	previous := make(map[string]bool, len(names))
@@ -698,10 +704,12 @@ func (m *Manager) ConnectAll(ctx context.Context) error {
 			_ = m.product.SetRoleDesired(ctx, name, previous[name])
 		}
 		m.mu.Unlock()
+		m.policyMu.Unlock()
 		return fmt.Errorf("persist desired state: %w", err)
 	}
 	m.bumpLocked()
 	m.mu.Unlock()
+	m.policyMu.Unlock()
 
 	var errs []error
 	for _, name := range names {
@@ -713,8 +721,14 @@ func (m *Manager) ConnectAll(ctx context.Context) error {
 }
 
 // DisconnectAll disables and stops every configured role.
+//
+// 09G-W3.6: the desired-state mutation serializes on policyMu like every
+// other composition intent. The lock is released immediately after the
+// durable desired commit, before any Toad process stops or releases
+// resources — policyMu is never held while a process stops.
 func (m *Manager) DisconnectAll() error {
 	ctx := context.Background()
+	m.policyMu.Lock()
 	m.mu.Lock()
 	names := m.namesLocked()
 	previous := make(map[string]bool, len(names))
@@ -741,10 +755,12 @@ func (m *Manager) DisconnectAll() error {
 			_ = m.product.SetRoleDesired(ctx, name, previous[name])
 		}
 		m.mu.Unlock()
+		m.policyMu.Unlock()
 		return fmt.Errorf("persist desired state: %w", err)
 	}
 	m.bumpLocked()
 	m.mu.Unlock()
+	m.policyMu.Unlock()
 
 	var errs []error
 	for _, name := range names {

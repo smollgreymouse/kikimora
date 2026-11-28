@@ -517,60 +517,9 @@ func boolToInt(value bool) int {
 	return 0
 }
 
-// RemoveTunnel deletes a toad configuration next to the loaded ones. Like CreateTunnel it
-// only changes files on disk; the running composition drops the role after a restart.
-func (m *Manager) RemoveTunnel(name string) error {
-	if m.configDir == "" {
-		return fmt.Errorf("the core has no configuration directory")
-	}
-	// R8A §1.7: the removal fence — a connected role or the live bypass
-	// owner must be disconnected/moved first. The fence prevents the crash
-	// sequence: disconnect + remove TOML + re-enable before the restart
-	// would leave resources released with no cleanup authority.
-	m.policyMu.Lock()
-	m.mu.Lock()
-	r, loaded := m.roles[name]
-	if !loaded {
-		// A disk-only tunnel (created after this core started) has no
-		// in-memory state to fence — the TOML removal is the whole story.
-		m.mu.Unlock()
-		tomlErr := config.RemoveTunnel(m.configDir, name)
-		m.policyMu.Unlock()
-		return tomlErr
-	}
-	if r.enabled {
-		m.mu.Unlock()
-		m.policyMu.Unlock()
-		return fmt.Errorf("role %q is connected; disconnect it before removal", name)
-	}
-	if owner, hasOwner := m.bypassOwnerLocked(); hasOwner && owner == name {
-		m.mu.Unlock()
-		m.policyMu.Unlock()
-		return fmt.Errorf("role %q owns the global default route; set the default route to %q first", name, config.BypassDirect)
-	}
-	r.removalPending = true
-	m.mu.Unlock()
-
-	tomlErr := config.RemoveTunnel(m.configDir, name)
-
-	m.mu.Lock()
-	if rr, rOK := m.roles[name]; rOK {
-		rr.removalPending = false
-	}
-	m.mu.Unlock()
-	m.policyMu.Unlock()
-
-	if tomlErr != nil {
-		return tomlErr
-	}
-	m.mu.Lock()
-	m.bumpLocked()
-	m.mu.Unlock()
-	return nil
-}
-
-// routingDir is where the Leshy lists live. Kept on the manager so tests can point it at
-// a temporary directory.
+// routingDirectory is the same generated-config path every other
+// routing-list read/write of this run uses (U5): a direct default-path call
+// would read past an injected runtime root.
 func (m *Manager) routingDirectory() string {
 	if m.routingDir != "" {
 		return m.routingDir
@@ -578,7 +527,6 @@ func (m *Manager) routingDirectory() string {
 	return config.DefaultRoutingDir()
 }
 
-// RoutingListNames returns the lists the UI can edit: one per role, plus the global bypass.
 func (m *Manager) RoutingListNames() []string {
 	names := make([]string, 0, len(m.roles)+1)
 	for name := range m.roles {

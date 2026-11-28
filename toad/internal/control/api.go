@@ -478,10 +478,12 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 	case "ValidateRole":
 		err = m.ValidateRole(ctx, request.Role)
 	case "CreateTunnel":
-		var path string
-		path, err = m.CreateTunnel(request.Tunnel)
+		// 09G-W3.8: the compatibility method runs the same live add
+		// transaction — the response never promises a restart.
+		var created string
+		created, err = m.CreateTunnelLive(ctx, request.Tunnel)
 		if err == nil {
-			response.Message = fmt.Sprintf("created %s; restart the core to load it", path)
+			response.Message = fmt.Sprintf("created %s; the role is live and stopped", created)
 		}
 	case "GetRoutingLists":
 		// The same generated-config path every other read/write of this run
@@ -520,9 +522,11 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 			response.Message = fmt.Sprintf("%s list saved; Leshy restarted", request.List)
 		}
 	case "RemoveTunnel":
-		err = m.RemoveTunnel(request.Role)
+		// 09G-W3.7: the live remove — no restart wording ever again.
+		var removeMessage string
+		removeMessage, err = m.RemoveTunnelCtx(ctx, request.Role)
 		if err == nil {
-			response.Message = fmt.Sprintf("removed %s; restart the core to unload it", request.Role)
+			response.Message = removeMessage
 		}
 	case "CreateProfile":
 		var added int

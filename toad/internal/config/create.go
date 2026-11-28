@@ -73,6 +73,26 @@ func CreateTunnel(dir string, spec TunnelSpec) (string, error) {
 	return WriteTunnelConfig(dir, cfg)
 }
 
+// ToLiveConfig builds the fully normalized live configuration of one spec
+// without persisting it (09G-W3.8): the compatibility CreateTunnel wire
+// method runs the same live add transaction as the canonical imports, so it
+// converts first and lets the transaction own the publication.
+func (s TunnelSpec) ToLiveConfig(dir string) (*Config, error) {
+	cfg, err := s.toConfig()
+	if err != nil {
+		return nil, err
+	}
+	cfg.Address = append([]string(nil), s.Address...)
+	if len(cfg.Address) == 0 {
+		cfg.Address = []string{AssignTunnelAddress(dir)}
+	}
+	cfg.Interface = TunnelInterface(cfg.Name)
+	cfg.MTU = 1380
+	cfg.StateDir = filepath.Join(filepath.Dir(dir), "state", cfg.Name)
+	cfg.LeshyZone = cfg.Name
+	return cfg, nil
+}
+
 // WriteTunnelConfig persists a fully constructed tunnel configuration
 // durably and returns its path (09G-W3.1). This is the create
 // linearization point of the live role lifecycle: when it returns nil

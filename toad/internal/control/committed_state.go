@@ -418,6 +418,19 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 func (m *Manager) extendManagedMarkerForCurrentRoles(
 	state committedManagedState,
 ) (committedManagedState, error) {
+	// 09G-W3.6: the public wrapper takes policyMu itself; the PolicyLocked
+	// variant assumes the caller already holds it, so the live add
+	// transaction can call it inside its own policyMu span.
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	return m.extendManagedMarkerForCurrentRolesPolicyLocked(state)
+}
+
+// extendManagedMarkerForCurrentRolesPolicyLocked is the extension body; the
+// caller holds policyMu.
+func (m *Manager) extendManagedMarkerForCurrentRolesPolicyLocked(
+	state committedManagedState,
+) (committedManagedState, error) {
 	m.mu.Lock()
 	// Collect the canonical zone set of current loaded roles that can own
 	// selected traffic.

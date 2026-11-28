@@ -20,6 +20,19 @@ func TestHandleCreateTunnelAndProfile(t *testing.T) {
 	}
 	manager.monitorCancel()
 	defer manager.Close()
+	// 09G-W3.8: CreateTunnel is now the live add transaction, so the test
+	// core needs its hermetic runtime roots (Leshy config, role state,
+	// secrets) — the disk-only path never touched them.
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:   filepath.Join(dir, "leshy", "config.toml"),
+		RoutingDir:    filepath.Join(dir, "routing"),
+		RoleStateRoot: filepath.Join(dir, "state", "toads"),
+		SecretsDir:    filepath.Join(dir, "secrets"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The hermetic core never restarts the host's real Leshy unit.
+	manager.SetLeshyReloadHook(func(context.Context) error { return nil })
 
 	response := manager.Handle(context.Background(), Request{
 		Version: 2,
@@ -328,6 +341,17 @@ func TestFreshInstallCanCreateProfiles(t *testing.T) {
 	}
 	manager.monitorCancel()
 	defer manager.Close()
+	// 09G-W3.8: CreateTunnel is the live add transaction, so the fresh
+	// install needs its hermetic runtime roots and a no-op reload hook.
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:   filepath.Join(dir, "leshy", "config.toml"),
+		RoutingDir:    filepath.Join(dir, "routing"),
+		RoleStateRoot: filepath.Join(dir, "state", "toads"),
+		SecretsDir:    filepath.Join(dir, "secrets"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetLeshyReloadHook(func(context.Context) error { return nil })
 
 	if roles := manager.Snapshot().Roles; len(roles) != 0 {
 		t.Fatalf("fresh install already has roles: %v", roles)
@@ -339,16 +363,35 @@ func TestFreshInstallCanCreateProfiles(t *testing.T) {
 	if !slices.Contains(manager.Snapshot().Profiles, "first") {
 		t.Fatal("created profile is not visible in the snapshot")
 	}
-	// The tunnel file lands on disk too (it loads on the next start).
-	staged := manager.Handle(context.Background(), Request{
+	// 09G-W3.10: the tunnel is LIVE immediately — the role appears in the
+	// next authoritative snapshot with desired=false, and the response
+	// never mentions a restart.
+	live := manager.Handle(context.Background(), Request{
 		Version: 2, Method: "CreateTunnel",
 		Tunnel: &config.TunnelSpec{
 			Name: "lab", Protocol: "openconnect", Gateway: "https://vpn.example",
 			Username: "lab", PasswordFile: filepath.Join(dir, "lab.password"),
 		},
 	})
-	if !staged.OK {
-		t.Fatalf("CreateTunnel on a fresh install failed: %s", staged.Error)
+	if !live.OK {
+		t.Fatalf("CreateTunnel on a fresh install failed: %s", live.Error)
+	}
+	if strings.Contains(strings.ToLower(live.Message), "restart") {
+		t.Fatalf("the live create still promises a restart: %q", live.Message)
+	}
+	snapshot := manager.Snapshot()
+	var role *RoleSnapshot
+	for i := range snapshot.Roles {
+		if snapshot.Roles[i].ID == "lab" {
+			role = &snapshot.Roles[i]
+			break
+		}
+	}
+	if role == nil {
+		t.Fatalf("the created role is not live in the snapshot: %v", snapshot.Roles)
+	}
+	if role.DesiredEnabled {
+		t.Fatal("a created role must always be desired=false")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "lab.toml")); err != nil {
 		t.Fatalf("tunnel file was not written: %v", err)

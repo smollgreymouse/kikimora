@@ -123,3 +123,30 @@ func (s FileDesiredStateStore) Save(ctx context.Context, state PersistedDesiredS
 func IsDesiredStateMissing(err error) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
+
+// saveDesiredSnapshot persists one exact desired view without holding any
+// Manager lock across the store write (09G-W3.6). The live add/remove
+// transactions capture the snapshot under m.mu, then call this helper with
+// no lock held: it copies the store reference under m.mu, saves with no
+// Manager lock, and reacquires m.mu only to update desiredStateStatus. The
+// helper never changes activeProfile or role flags — the caller owns the
+// exact desired view (an add explicitly overwrites any stale same-name
+// entry with false).
+func (m *Manager) saveDesiredSnapshot(ctx context.Context, desired PersistedDesiredState) error {
+	m.mu.Lock()
+	store := m.desiredStore
+	m.mu.Unlock()
+	if store == nil {
+		return nil
+	}
+	if err := store.Save(ctx, desired); err != nil {
+		m.mu.Lock()
+		m.desiredStateStatus = "save failed: " + err.Error()
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Lock()
+	m.desiredStateStatus = "persisted"
+	m.mu.Unlock()
+	return nil
+}
