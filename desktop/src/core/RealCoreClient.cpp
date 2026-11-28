@@ -1024,7 +1024,35 @@ void RealCoreClient::updateModelFromSnapshot(const QJsonObject &snapshot)
         const QJsonObject validation = object.value(QStringLiteral("validation")).toObject();
         role.validationState = validation.value(QStringLiteral("state")).toString();
         role.validationReason = validation.value(QStringLiteral("reason")).toString();
-        role.server = role.sessionEndpoint.isEmpty() ? QStringLiteral("—") : role.sessionEndpoint;
+        // 09G-W5.3: the configured projection. A stopped role still has a
+        // configured server/interface/address/MTU, so the sheet is populated
+        // before anything is connected; the runtime fields stay separate.
+        const QJsonObject configured = object.value(QStringLiteral("configured")).toObject();
+        role.displayName = configured.value(QStringLiteral("display_name")).toString(role.label);
+        role.configuredInterface = role.interfaceName;
+        for (const QJsonValue &value : configured.value(QStringLiteral("address")).toArray())
+            role.configuredAddresses.append(value.toString());
+        role.configuredMtu = configured.value(QStringLiteral("mtu")).toInt(-1);
+        if (configured.value(QStringLiteral("awg")).isObject()) {
+            role.configuredProtocol = configured.value(QStringLiteral("awg")).toObject().toVariantMap();
+        } else if (configured.value(QStringLiteral("vless")).isObject()) {
+            role.configuredProtocol = configured.value(QStringLiteral("vless")).toObject().toVariantMap();
+        } else if (configured.value(QStringLiteral("openconnect")).isObject()) {
+            role.configuredProtocol = configured.value(QStringLiteral("openconnect")).toObject().toVariantMap();
+        }
+        // The normal settings surface shows the CONFIGURED endpoint; the live
+        // session endpoint stays in sessionEndpoint for diagnostics.
+        const QString configuredServer =
+            role.configuredProtocol.value(QStringLiteral("endpoint")).toString();
+        const QString configuredGateway =
+            role.configuredProtocol.value(QStringLiteral("gateway")).toString();
+        if (!configuredServer.isEmpty()) {
+            role.server = configuredServer;
+        } else if (!configuredGateway.isEmpty()) {
+            role.server = configuredGateway;
+        } else {
+            role.server = role.sessionEndpoint.isEmpty() ? QStringLiteral("—") : role.sessionEndpoint;
+        }
         for (const QJsonValue &action : object.value(QStringLiteral("available_actions")).toArray())
             role.availableActions.append(action.toString());
         mapped.append(role);

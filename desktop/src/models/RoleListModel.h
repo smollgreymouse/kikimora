@@ -61,6 +61,16 @@ struct RoleSnapshot
     // roles[].selected_routes counters (managed selected routing), as the core
     // publishes them. Empty when the core reports none.
     QVariantMap selectedRoutes;
+    // 09G-W5.3: the CONFIGURED projection (roles[].configured). These are what
+    // the operator can edit and what a stopped role still shows; they never
+    // replace the runtime fields above.
+    QString displayName;
+    QString configuredInterface;
+    QStringList configuredAddresses;
+    int configuredMtu = -1;
+    // Protocol-specific configured fields as one map: the contract stays
+    // extensible per protocol without a parallel C++ struct per protocol.
+    QVariantMap configuredProtocol;
 };
 
 class RoleListModel final : public QAbstractListModel
@@ -117,7 +127,13 @@ public:
         Ipv6ConfiguredRole,
         Ipv6ReadyRole,
         Ipv6ReasonRole,
-        SelectedRoutesRole
+        SelectedRoutesRole,
+        // 09G-W5.3: the configured projection.
+        DisplayNameRole,
+        ConfiguredInterfaceRole,
+        ConfiguredAddressesRole,
+        ConfiguredMtuRole,
+        ConfiguredProtocolRole
     };
     Q_ENUM(Roles)
 

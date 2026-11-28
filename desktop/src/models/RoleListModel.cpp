@@ -65,6 +65,11 @@ QVariant RoleListModel::data(const QModelIndex &index, int role) const
     case Ipv6ReadyRole: return item.ipv6Ready;
     case Ipv6ReasonRole: return item.ipv6Reason;
     case SelectedRoutesRole: return item.selectedRoutes;
+    case DisplayNameRole: return item.displayName;
+    case ConfiguredInterfaceRole: return item.configuredInterface;
+    case ConfiguredAddressesRole: return item.configuredAddresses;
+    case ConfiguredMtuRole: return item.configuredMtu;
+    case ConfiguredProtocolRole: return item.configuredProtocol;
     default: return {};
     }
 }
@@ -121,6 +126,12 @@ QHash<int, QByteArray> RoleListModel::roleNames() const
     names.insert(Ipv6ReadyRole, "ipv6Ready");
     names.insert(Ipv6ReasonRole, "ipv6Reason");
     names.insert(SelectedRoutesRole, "selectedRoutes");
+    // 09G-W5.3: configured truth, separate from the runtime fields above.
+    names.insert(DisplayNameRole, "displayName");
+    names.insert(ConfiguredInterfaceRole, "configuredInterface");
+    names.insert(ConfiguredAddressesRole, "configuredAddresses");
+    names.insert(ConfiguredMtuRole, "configuredMtu");
+    names.insert(ConfiguredProtocolRole, "configuredProtocol");
     return names;
 }
 
@@ -173,6 +184,11 @@ QVariantMap RoleListModel::toVariantMap(const RoleSnapshot &item) const
         {"validationState", item.validationState},
         {"validationReason", item.validationReason},
         {"configuredEndpoints", item.configuredEndpoints},
+        {"displayName", item.displayName},
+        {"configuredInterface", item.configuredInterface},
+        {"configuredAddresses", item.configuredAddresses},
+        {"configuredMtu", item.configuredMtu},
+        {"configuredProtocol", item.configuredProtocol},
         {"liveEndpoints", item.liveEndpoints},
         {"leshyZone", item.leshyZone},
         {"parkingActive", item.parkingActive},

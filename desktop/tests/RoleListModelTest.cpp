@@ -323,6 +323,59 @@ private slots:
         QCOMPARE(names.value(RoleListModel::Ipv6ReasonRole), QByteArray("ipv6Reason"));
         QCOMPARE(names.value(RoleListModel::SelectedRoutesRole), QByteArray("selectedRoutes"));
     }
+
+    // 09G-W5.3: configured truth is separate from runtime truth — a STOPPED
+    // role still reports its configured server/interface/address/MTU, and the
+    // display label may differ from the stable role id.
+    void configuredProjectionIsIndependentOfRuntime()
+    {
+        RoleListModel model;
+        RoleSnapshot stopped = makeRole(QStringLiteral("one"), QStringLiteral("Stopped"));
+        stopped.label = QStringLiteral("Дом · Амстердам");
+        stopped.displayName = stopped.label;
+        stopped.configuredInterface = QStringLiteral("amn0");
+        stopped.configuredAddresses = {QStringLiteral("10.8.0.2/32")};
+        stopped.configuredMtu = 1380;
+        stopped.configuredProtocol = {
+            {QStringLiteral("endpoint"), QStringLiteral("vpn.example.com:51820")},
+            {QStringLiteral("private_key_set"), true},
+        };
+        stopped.interfaceName.clear();
+        stopped.interfaceMtu = -1;
+        stopped.sessionEndpoint.clear();
+        model.setRoles({stopped});
+
+        const QVariantMap row = model.get(0);
+        QCOMPARE(row.value("roleId").toString(), QStringLiteral("one"));
+        QCOMPARE(row.value("label").toString(), QStringLiteral("Дом · Амстердам"));
+        QCOMPARE(row.value("state").toString(), QStringLiteral("Stopped"));
+        QCOMPARE(row.value("interfaceName").toString(), QString());
+        QCOMPARE(row.value("configuredInterface").toString(), QStringLiteral("amn0"));
+        QCOMPARE(row.value("configuredMtu").toInt(), 1380);
+        QCOMPARE(row.value("configuredAddresses").toStringList(),
+                 QStringList{QStringLiteral("10.8.0.2/32")});
+        const QVariantMap protocol = row.value("configuredProtocol").toMap();
+        QCOMPARE(protocol.value("endpoint").toString(), QStringLiteral("vpn.example.com:51820"));
+        QCOMPARE(protocol.value("private_key_set").toBool(), true);
+
+        // A Ready role adds the live truth WITHOUT overwriting the configured one.
+        RoleSnapshot ready = stopped;
+        ready.state = QStringLiteral("Ready");
+        ready.stateText = QStringLiteral("Ready");
+        ready.interfaceName = QStringLiteral("amn0");
+        ready.interfaceMtu = 1280;
+        ready.sessionEndpoint = QStringLiteral("203.0.113.7:51820");
+        model.setRoles({ready});
+        const QVariantMap live = model.get(0);
+        QCOMPARE(live.value("interfaceName").toString(), QStringLiteral("amn0"));
+        QCOMPARE(live.value("interfaceMtu").toInt(), 1280);
+        QCOMPARE(live.value("sessionEndpoint").toString(),
+                 QStringLiteral("203.0.113.7:51820"));
+        QCOMPARE(live.value("configuredMtu").toInt(), 1380);
+        QCOMPARE(live.value("configuredAddresses").toStringList(),
+                 QStringList{QStringLiteral("10.8.0.2/32")});
+    }
+
 };
 
     // 09G-W2.1: the stable-id surface. Identity is RoleSnapshot::id, never a

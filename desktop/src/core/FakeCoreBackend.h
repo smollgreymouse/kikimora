@@ -158,6 +158,8 @@ private:
     // 09G-W4.7: publish the composite owner action on the effective default
     // owner after every scenario/state change.
     void syncDefaultOwnerActions();
+    // 09G-W5.3: the configured projection every fake role publishes.
+    void fillConfiguredProjection(RoleSnapshot &role) const;
     // 09G-W4.8: profile -> direct | role. The fake seeds the visible profiles so
     // a default-route row always has a configured value to render.
     QVariantMap m_profileDefaults;

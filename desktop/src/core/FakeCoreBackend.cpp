@@ -394,6 +394,13 @@ void FakeCoreBackend::finishDisconnectAll()
 // instead of the bare disconnect the core is guaranteed to reject.
 void FakeCoreBackend::syncDefaultOwnerActions()
 {
+    // 09G-W5.3: every fake role publishes its configured projection here, which
+    // runs after every scenario and every role action.
+    for (int row = 0; row < m_roles.rowCount(); ++row) {
+        auto role = m_roles.roleAt(row);
+        fillConfiguredProjection(role);
+        m_roles.updateRole(row, role);
+    }
     for (int row = 0; row < m_roles.rowCount(); ++row) {
         auto role = m_roles.roleAt(row);
         QStringList actions;
@@ -542,6 +549,24 @@ QStringList FakeCoreBackend::activeProfileConnectedRoleIds() const
         ids.append(role.id);
     }
     return ids;
+}
+
+// 09G-W5.3: the fake mirrors the core's configured projection so the UI can be
+// tested against a STOPPED role that still shows its server/interface/MTU.
+void FakeCoreBackend::fillConfiguredProjection(RoleSnapshot &role) const
+{
+    role.displayName = role.label;
+    role.configuredInterface = role.interfaceName;
+    role.configuredAddresses = {QStringLiteral("10.8.0.2/32")};
+    role.configuredMtu = 1380;
+    role.configuredProtocol = {
+        {QStringLiteral("endpoint"), role.server},
+        {QStringLiteral("peer_public_key"), QStringLiteral("peer-key")},
+        {QStringLiteral("private_key_set"), true},
+        {QStringLiteral("preshared_key_set"), false},
+        {QStringLiteral("allowed_ips"), QStringList{QStringLiteral("0.0.0.0/0")}},
+        {QStringLiteral("persistent_keepalive"), 25},
+    };
 }
 
 QString FakeCoreBackend::setProfileDefault(const QString &profile, const QString &mode)
