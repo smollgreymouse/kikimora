@@ -281,7 +281,8 @@ ApplicationWindow {
                                     for (let i = 0; i < Core.roles.rowCount(); ++i) {
                                         const role = Core.roles.get(i)
                                         if (!role || !role.label) continue
-                                        const membership = Core.profilesForRole(String(role.label)) || []
+                                        // 09G-W2.5: membership by stable id.
+                                        const membership = Core.profilesForRole(String(role.roleId)) || []
                                         // The core currently does not publish membership for
                                         // every role on startup. Unknown roles remain visible.
                                         if (membership.length > 0 &&
@@ -343,9 +344,9 @@ ApplicationWindow {
                                                 state: String(roleDelegate.snapshot.state || "")
                                                 stateText: String(roleDelegate.snapshot.stateText || "")
                                                 onOpenRequested: {
-                                                    // 09G-W2.2: the drawer is addressed by the stable role id.
+                                                    // 09G-W2.5: the drawer is addressed by the stable role id
+                                                    // and re-resolves its live data itself.
                                                     roleDrawer.roleId = String(roleDelegate.snapshot.roleId || "")
-                                                    roleDrawer.roleData = Core.roles.get(roleDelegate.sourceIndex)
                                                     roleDrawer.open()
                                                 }
                                             }
@@ -677,6 +678,16 @@ ApplicationWindow {
         property string errorText: ""
         property var selectedRoles: ({})
 
+        function roleIdLabels() {
+            const rev = Core.revision
+            const out = []
+            for (let i = 0; i < Core.roles.rowCount(); ++i) {
+                const role = Core.roles.get(i)
+                if (role && role.roleId) out.push({roleId: String(role.roleId), label: String(role.label)})
+            }
+            return out
+        }
+
         function validateName(name) {
             if (name.length === 0)
                 return "Введите название профиля."
@@ -715,10 +726,11 @@ ApplicationWindow {
                 profileNameInput.forceActiveFocus()
                 return
             }
-            // The answer arrives through profileCreationFinished; the sheet must not
-            // close before the core has actually registered the profile.
+            // 09G-W2.3: the answer arrives through commandFinished for THIS
+            // request id; the sheet must not close before the core has
+            // actually registered the profile.
             busy = true
-            Core.createProfile(name, selectedRoleNames())
+            pendingRequestId = Core.createProfile(name, selectedRoleNames())
         }
 
         onOpened: {
@@ -729,10 +741,14 @@ ApplicationWindow {
             profileNameInput.forceActiveFocus()
         }
 
+        // 09G-W2.3: operation-local completion — only THIS dialog's request id
+        // is handled here; the global last-command strings stay diagnostics-only.
+        property string pendingRequestId: ""
         Connections {
             target: Core
-            function onProfileCreationFinished(name, ok, message) {
-                if (!createProfileDialog.opened) return
+            function onCommandFinished(requestId, method, ok, message, fieldErrors) {
+                if (requestId.length === 0 || requestId !== createProfileDialog.pendingRequestId) return
+                createProfileDialog.pendingRequestId = ""
                 createProfileDialog.busy = false
                 if (ok) {
                     // No automatic switch: the profile exists, the current context stays.
@@ -818,13 +834,16 @@ ApplicationWindow {
                     width: parent.width
                     spacing: 2
                     Repeater {
-                        model: Core.roleLabels
+                        // 09G-W2.5: the options carry the stable role id (the
+                        // membership set is addressed by id); the label is the
+                        // display text.
+                        model: createProfileDialog.roleIdLabels()
                         delegate: KCheckRow {
                             objectName: "profileRoleOption"
                             width: roleChoices.width
-                            label: String(modelData)
-                            checked: createProfileDialog.isRoleSelected(String(modelData))
-                            onToggled: function(checked) { createProfileDialog.toggleRole(String(modelData)) }
+                            label: String(modelData.label)
+                            checked: createProfileDialog.isRoleSelected(String(modelData.roleId))
+                            onToggled: function(checked) { createProfileDialog.toggleRole(String(modelData.roleId)) }
                         }
                     }
                 }
@@ -886,7 +905,11 @@ ApplicationWindow {
 
         profiles: Core.profiles
 
-        onRoleMoveRequested: function(role, profile) { Core.setTunnelProfiles(role, [profile]) }
+        onRoleSelected: function(roleId) {
+            // 09G-W2.5: the sheet's role click opens the canonical drawer.
+            roleDrawer.roleId = String(roleId || "")
+            roleDrawer.open()
+        }
 
     }
 

@@ -78,7 +78,9 @@ QStringList runContractRows(const SemanticBackend &backend)
     // and mutates live ---
     const QString role = QStringLiteral("contract-role");
     {
-        QSignalSpy finished(core, SIGNAL(profileCreationFinished(QString, bool, QString)));
+        // 09G-W2.3: the import's completion is request-scoped; the contract
+        // asserts the request id comes back with ok=true.
+        QSignalSpy finished(core, SIGNAL(commandFinished(QString, QString, bool, QString, QVariantMap)));
         backend.seedImport(role, profile);
         backend.settle();
         const QString row = findRowById(core, role);
@@ -133,13 +135,19 @@ QStringList runContractRows(const SemanticBackend &backend)
 
     // --- row: command rejection produces a completion result ---
     {
-        QSignalSpy finished(core, SIGNAL(profileCreationFinished(QString, bool, QString)));
-        core->createProfile(QString(), {});
+        // 09G-W2.3: the rejection completes its own request id (commandFinished)
+        // with ok=false and a non-empty message.
+        QSignalSpy finished(core, SIGNAL(commandFinished(QString, QString, bool, QString, QVariantMap)));
+        const QString requestId = core->createProfile(QString(), {});
         backend.settle();
-        const bool completion = finished.count() > 0 && finished.constFirst().at(1).toBool() == false;
+        const bool completion = finished.count() > 0
+            && finished.constFirst().at(0).toString() == requestId
+            && finished.constFirst().at(2).toBool() == false
+            && !finished.constFirst().at(3).toString().isEmpty();
         const bool reported = !core->lastCommandError().isEmpty();
         record(QStringLiteral("command-rejection-produces-completion"), completion && reported,
-               QStringLiteral("empty createProfile: completion signal=%1 lastCommandError=%2 (lane %3)")
+               QStringLiteral("empty createProfile: requestId=%1 completions=%2 lastCommandError=%3 (lane %4)")
+                   .arg(requestId)
                    .arg(finished.count())
                    .arg(core->lastCommandError(), backend.lane));
     }

@@ -258,31 +258,99 @@ bool RealCoreClient::commandAllowed(CommandClass cls) const
     return true;
 }
 
+QString RealCoreClient::blockedReason(bool apiCompatible, bool authoritative,
+                                      bool startupReady, const QString &modeTransition,
+                                      bool managed, bool routeAuthorityReady)
+{
+    if (!apiCompatible)
+        return QStringLiteral("the core API is not compatible");
+    if (!authoritative || !startupReady)
+        return QStringLiteral("the core has not finished starting");
+    if (modeTransition != QStringLiteral("none"))
+        return QStringLiteral("a mode transition is in progress");
+    if (managed && !routeAuthorityReady)
+        return QStringLiteral("routing authority is unavailable");
+    return QStringLiteral("the core is unreachable");
+}
+
 void RealCoreClient::reportBlocked(const QString &method)
 {
-    QString reason;
-    if (!m_apiCompatible)
-        reason = QStringLiteral("the core API is not compatible");
-    else if (!m_authoritativeSnapshot || !m_startupReady)
-        reason = QStringLiteral("the core has not finished starting");
-    else if (m_modeTransition != QStringLiteral("none"))
-        reason = QStringLiteral("a mode transition is in progress");
-    else if (m_managedMode && !m_routeAuthorityReady)
-        reason = QStringLiteral("routing authority is unavailable");
-    else
-        reason = QStringLiteral("the core is unreachable");
+    const QString reason = blockedReason(m_apiCompatible, m_authoritativeSnapshot,
+                                         m_startupReady, m_modeTransition,
+                                         m_managedMode, m_routeAuthorityReady);
     m_lastCommandError = QStringLiteral("%1 blocked: %2").arg(method, reason);
     uiLog(QStringLiteral("blocked %1").arg(method));
     emit snapshotChanged();
 }
 
-void RealCoreClient::toggleAll()
+// 09G-W2.3: the request-scoped mutation path. A blocked class completes its
+// own request locally (queued, so QML owns the id first) and never sends a
+// frame; an allowed class registers the pending completion and sends.
+QString RealCoreClient::sendMutation(const QString &method, const QJsonObject &params)
 {
-    aggregateActionText() == QStringLiteral("DISCONNECT") ? disconnectAll() : connectAll();
+    const CommandClass cls = commandClass(method);
+    // sendMutation is only for the mutating classes; reads and channel traffic
+    // must go through sendReadRequest/sendRequestFrame.
+    Q_ASSERT(cls == CommandClass::Mutate || cls == CommandClass::Disconnect
+             || cls == CommandClass::DiagnosticsMutate);
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    if (!commandAllowed(cls)) {
+        return blockedMutation(
+            method, blockedReason(m_apiCompatible, m_authoritativeSnapshot,
+                                  m_startupReady, m_modeTransition, m_managedMode,
+                                  m_routeAuthorityReady));
+    }
+    // A new user command supersedes the previous command-scoped error; the
+    // reply below sets a fresh one when it fails.
+    m_lastCommandError.clear();
+    m_pendingCommands.insert(id, PendingCommand{method});
+    sendRequestFrame(method, params, id);
+    return id;
 }
 
-void RealCoreClient::connectAll() { sendCommand(QStringLiteral("ConnectAll")); }
-void RealCoreClient::disconnectAll() { sendCommand(QStringLiteral("DisconnectAll")); }
+QString RealCoreClient::blockedMutation(const QString &method, const QString &reason)
+{
+    const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_lastCommandError = QStringLiteral("%1 blocked: %2").arg(method, reason);
+    uiLog(QStringLiteral("blocked %1").arg(method));
+    emit snapshotChanged();
+    emitCommandFinishedQueued(id, method, false, m_lastCommandError);
+    return id;
+}
+
+void RealCoreClient::sendReadRequest(const QString &method, const QJsonObject &params,
+                                     const QString &id)
+{
+    // The read gate applies, but a blocked read never registers a pending
+    // completion and never emits commandFinished.
+    if (!commandAllowed(commandClass(method))) {
+        reportBlocked(method);
+        return;
+    }
+    // A successful interaction clears the stale command-scoped error; the
+    // reply below sets a fresh one when it fails. Streamed snapshots never
+    // touch this field, so an unrelated push cannot resurrect or clear it.
+    m_lastCommandError.clear();
+    sendRequestFrame(method, params, id);
+}
+
+void RealCoreClient::sendRequestFrame(const QString &method, const QJsonObject &params,
+                                      const QString &id)
+{
+    QJsonObject request{{QStringLiteral("version"), apiVersion},
+                        {QStringLiteral("id"), id},
+                        {QStringLiteral("method"), method}};
+    for (auto it = params.begin(); it != params.end(); ++it) request.insert(it.key(), it.value());
+    sendMessage(request);
+}
+
+QString RealCoreClient::toggleAll()
+{
+    return aggregateActionText() == QStringLiteral("DISCONNECT") ? disconnectAll() : connectAll();
+}
+
+QString RealCoreClient::connectAll() { return sendMutation(QStringLiteral("ConnectAll")); }
+QString RealCoreClient::disconnectAll() { return sendMutation(QStringLiteral("DisconnectAll")); }
 
 // 09G-W2.2: role mutations address the role by its stable id. The id is
 // resolved to the current snapshot ONLY to validate the requested action
@@ -312,8 +380,7 @@ QString RealCoreClient::roleActionByName(const QString &roleId, const QString &a
     };
     const QString method = methods.value(action);
     if (method.isEmpty()) return {};
-    sendCommand(method, {{QStringLiteral("role"), roleId}});
-    return roleId;
+    return sendMutation(method, {{QStringLiteral("role"), roleId}});
 }
 
 QString RealCoreClient::retryRole(const QString &roleId)
@@ -321,71 +388,67 @@ QString RealCoreClient::retryRole(const QString &roleId)
     const RoleSnapshot role = m_roles.roleAt(m_roles.rowForId(roleId));
     if (role.id != roleId || !role.availableActions.contains(QStringLiteral("retry")))
         return {};
-    sendCommand(QStringLiteral("RetryRole"), {{QStringLiteral("role"), roleId}});
-    return roleId;
+    return sendMutation(QStringLiteral("RetryRole"), {{QStringLiteral("role"), roleId}});
 }
 
 QString RealCoreClient::validateRole(const QString &roleId)
 {
     const RoleSnapshot role = m_roles.roleAt(m_roles.rowForId(roleId));
     if (role.id != roleId) return {};
-    sendCommand(QStringLiteral("ValidateRole"), {{QStringLiteral("role"), roleId}});
-    return roleId;
+    return sendMutation(QStringLiteral("ValidateRole"), {{QStringLiteral("role"), roleId}});
 }
 
 QString RealCoreClient::setRoleIpv6(const QString &roleId, bool enabled)
 {
     const RoleSnapshot role = m_roles.roleAt(m_roles.rowForId(roleId));
     if (role.id != roleId) return {};
-    sendCommand(QStringLiteral("SetRoleIPv6"),
-                {{QStringLiteral("role"), roleId}, {QStringLiteral("enabled"), enabled}});
-    return roleId;
+    return sendMutation(QStringLiteral("SetRoleIPv6"),
+                        {{QStringLiteral("role"), roleId}, {QStringLiteral("enabled"), enabled}});
 }
 
 QString RealCoreClient::rediscoverEndpoints(const QString &roleId)
 {
     const RoleSnapshot role = m_roles.roleAt(m_roles.rowForId(roleId));
     if (role.id != roleId) return {};
-    sendCommand(QStringLiteral("RediscoverEndpoints"), {{QStringLiteral("role"), roleId}});
-    return roleId;
+    return sendMutation(QStringLiteral("RediscoverEndpoints"), {{QStringLiteral("role"), roleId}});
 }
 
 void RealCoreClient::nextDemoScenario() {}
 
-void RealCoreClient::createTunnel(const QVariantMap &spec)
+QString RealCoreClient::createTunnel(const QVariantMap &spec)
 {
     m_commandMessage.clear();
-    sendCommand(QStringLiteral("CreateTunnel"),
-                {{QStringLiteral("tunnel"), QJsonObject::fromVariantMap(spec)}});
+    return sendMutation(QStringLiteral("CreateTunnel"),
+                        {{QStringLiteral("tunnel"), QJsonObject::fromVariantMap(spec)}});
 }
 
-void RealCoreClient::createProfile(const QString &name, const QStringList &roles)
+QString RealCoreClient::createProfile(const QString &name, const QStringList &roles)
 {
     m_commandMessage.clear();
-    m_pendingProfileName = name.trimmed();
-    sendCommand(QStringLiteral("CreateProfile"),
-                {{QStringLiteral("profile"), m_pendingProfileName},
-                 {QStringLiteral("roles"), QJsonArray::fromStringList(roles)}},
-                QStringLiteral("createprofile"));
+    // 09G-W2.3: the completion is request-scoped (commandFinished); the fixed
+    // createprofile id and profileCreationFinished are gone.
+    return sendMutation(QStringLiteral("CreateProfile"),
+                        {{QStringLiteral("profile"), name.trimmed()},
+                         {QStringLiteral("roles"), QJsonArray::fromStringList(roles)}});
 }
 
-void RealCoreClient::setTunnelProfiles(const QString &name, const QStringList &profiles)
+QString RealCoreClient::setTunnelProfiles(const QString &name, const QStringList &profiles)
 {
-    // Test the safety guard before touching the local membership cache: a
-    // blocked edit must leave the optimistic state exactly as it was.
+    // A blocked edit must leave the optimistic membership exactly as it was:
+    // complete the request locally before the local cache moves.
     if (!commandAllowed(commandClass(QStringLiteral("SetTunnelProfiles")))) {
-        reportBlocked(QStringLiteral("SetTunnelProfiles"));
-        return;
+        return blockedMutation(
+            QStringLiteral("SetTunnelProfiles"),
+            blockedReason(m_apiCompatible, m_authoritativeSnapshot, m_startupReady,
+                          m_modeTransition, m_managedMode, m_routeAuthorityReady));
     }
     m_commandMessage.clear();
-    // R8A: record the pre-edit membership as the rollback target — the
-    // rejection reply carries no snapshot, so nothing else restores the
-    // cache when the core refuses the edit.
-    m_pendingTunnelProfilesRole = name;
-    m_pendingTunnelProfilesFallback = m_roleProfiles.value(name);
-    m_roleProfiles[name] = profiles;
-    sendCommand(QStringLiteral("SetTunnelProfiles"),
-                {{QStringLiteral("role"), name}, {QStringLiteral("profiles"), QJsonArray::fromStringList(profiles)}});
+    // 09G-W2.4: no optimistic membership — the request carries the intent and
+    // the authoritative snapshot (reply or subscription) is the only writer
+    // of m_roleProfiles.
+    return sendMutation(QStringLiteral("SetTunnelProfiles"),
+                        {{QStringLiteral("role"), name},
+                         {QStringLiteral("profiles"), QJsonArray::fromStringList(profiles)}});
 }
 
 QStringList RealCoreClient::profilesForRole(const QString &name) const
@@ -413,76 +476,67 @@ QStringList RealCoreClient::roleLabels() const
     return m_roleLabels;
 }
 
-void RealCoreClient::setBypassMode(const QString &mode)
+QString RealCoreClient::setBypassMode(const QString &mode)
 {
-    if (!commandAllowed(CommandClass::Mutate)) {
-        reportBlocked(QStringLiteral("SetBypassMode"));
-        return;
-    }
     m_commandMessage.clear();
     // The reply carries a message, not the stored rule: read the lists back so
     // the row shows what the core actually saved.
     m_resyncRoutingLists = true;
-    sendCommand(QStringLiteral("SetBypassMode"), {{QStringLiteral("mode"), mode}});
+    return sendMutation(QStringLiteral("SetBypassMode"), {{QStringLiteral("mode"), mode}});
 }
 
 void RealCoreClient::refreshRoutingLists()
 {
-    sendCommand(QStringLiteral("GetRoutingLists"));
+    sendReadRequest(QStringLiteral("GetRoutingLists"));
 }
 
-void RealCoreClient::saveRoutingList(const QString &name, const QString &content)
+QString RealCoreClient::saveRoutingList(const QString &name, const QString &content)
 {
-    if (!commandAllowed(CommandClass::Mutate)) {
-        reportBlocked(QStringLiteral("SetRoutingList"));
-        return;
-    }
     m_commandMessage.clear();
     m_resyncRoutingLists = true;
-    sendCommand(QStringLiteral("SetRoutingList"),
-                {{QStringLiteral("list"), name}, {QStringLiteral("content"), content}});
+    return sendMutation(QStringLiteral("SetRoutingList"),
+                        {{QStringLiteral("list"), name}, {QStringLiteral("content"), content}});
 }
 
-void RealCoreClient::removeTunnel(const QString &name)
+QString RealCoreClient::removeTunnel(const QString &name)
 {
     m_commandMessage.clear();
-    sendCommand(QStringLiteral("RemoveTunnel"), {{QStringLiteral("role"), name}});
+    return sendMutation(QStringLiteral("RemoveTunnel"), {{QStringLiteral("role"), name}});
 }
 
-void RealCoreClient::importTunnel(const QString &text)
+QString RealCoreClient::importTunnel(const QString &text)
 {
     const TunnelImport parsed = ParseTunnelImport(text);
     if (parsed.spec.isEmpty()) {
+        // 09G-W2.3: a client-side validation failure completes its own request
+        // (queued, so QML owns the id first) with the parser error.
         m_commandMessage = parsed.error;
         emit snapshotChanged();
-        return;
+        const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), false, parsed.error);
+        return id;
     }
-    createTunnel(parsed.spec);
+    return createTunnel(parsed.spec);
 }
 
-void RealCoreClient::setActiveProfile(const QString &name)
+QString RealCoreClient::setActiveProfile(const QString &name)
 {
     if (name.isEmpty())
-        return;
-    // A blocked switch must not touch the optimistic profile value: test the
-    // guard before the local cache moves (roadmap §8.1).
+        return {};
+    // A blocked switch must not touch the optimistic profile value: complete
+    // the request locally before the local cache moves (roadmap §8.1).
     if (!commandAllowed(commandClass(QStringLiteral("SetActiveProfile")))) {
-        reportBlocked(QStringLiteral("SetActiveProfile"));
-        return;
+        return blockedMutation(
+            QStringLiteral("SetActiveProfile"),
+            blockedReason(m_apiCompatible, m_authoritativeSnapshot, m_startupReady,
+                          m_modeTransition, m_managedMode, m_routeAuthorityReady));
     }
-    // The switch is a context change: reflect it at once instead of freezing
-    // on the core's round-trip (the win10 VM measured a 5.6s SetActiveProfile
-    // while roles churned, and the operator re-clicked). The core's answer or
-    // the next streamed snapshot confirms the value; an error triggers a
-    // resync so a rejected switch cannot linger.
-    if (m_profiles.contains(name) && m_activeProfile != name) {
-        m_profileSwitchFallback = m_activeProfile;
-        m_pendingProfileSwitch = true;
-        m_activeProfile = name;
-        emit snapshotChanged();
-    }
-    sendCommand(QStringLiteral("SetActiveProfile"),
-                {{QStringLiteral("profile"), name}}, QStringLiteral("profileswitch"));
+    // 09G-W2.4: no optimistic switch — the request carries the intent and
+    // m_activeProfile changes only from the authoritative snapshot. The
+    // request-scoped completion keeps the selector honest while the core
+    // round-trips.
+    return sendMutation(QStringLiteral("SetActiveProfile"),
+                        {{QStringLiteral("profile"), name}});
 }
 
 void RealCoreClient::connectToCore()
@@ -498,6 +552,16 @@ void RealCoreClient::setDisconnected()
 {
     m_coreState = QStringLiteral("Unavailable");
     m_connectionProblem = connectionProblemText(socket->lastProblem());
+    // 09G-W2.3: a user-visible mutation that was in flight never completes on
+    // a dead connection — fail every pending request (queued, so the slots
+    // clear before the signals fire) and forget them.
+    if (!m_pendingCommands.isEmpty()) {
+        for (auto it = m_pendingCommands.constBegin(); it != m_pendingCommands.constEnd(); ++it) {
+            emitCommandFinishedQueued(it.key(), it.value().method, false,
+                                      QStringLiteral("core disconnected before command completed"));
+        }
+        m_pendingCommands.clear();
+    }
     // The manager's revision counter restarts at 1 in every core process.
     // Keeping the pre-restart value here dropped every reconnected snapshot
     // until the new process caught up - the UI froze on the dead core's last
@@ -522,16 +586,6 @@ void RealCoreClient::setDisconnected()
     // restarts at 1, and the gap detector requires m_revision != 0. Clear
     // the flag so the handshake GetSnapshot applies instead of being dropped.
     m_resyncPending = false;
-    // A profile creation waiting for the core's answer can never receive it
-    // now: resolve it, or the create sheet stays busy for ever.
-    if (!m_pendingProfileName.isEmpty()) {
-        emit profileCreationFinished(m_pendingProfileName, false, QStringLiteral("connection lost"));
-        m_pendingProfileName.clear();
-    }
-    m_pendingProfileSwitch = false;
-    // The optimistic membership edit's reply can never arrive now; the
-    // reconnect snapshot repopulates the cache authoritatively.
-    m_pendingTunnelProfilesRole.clear();
     emit snapshotChanged();
     scheduleReconnect();
 }
@@ -579,45 +633,25 @@ void RealCoreClient::sendSubscribe()
 
 void RealCoreClient::refreshDiagnostics()
 {
-    sendCommand(QStringLiteral("GetDiagnosticsSnapshot"));
+    sendReadRequest(QStringLiteral("GetDiagnosticsSnapshot"));
 }
 
-void RealCoreClient::setDiagnosticsCapture(bool enabled)
+QString RealCoreClient::setDiagnosticsCapture(bool enabled)
 {
     // Guard before the trailing refresh: a blocked toggle must not send any
     // frame, including the diagnostics refresh that normally follows it.
     if (!commandAllowed(CommandClass::DiagnosticsMutate)) {
-        reportBlocked(QStringLiteral("SetDiagnosticsCapture"));
-        return;
+        return blockedMutation(
+            QStringLiteral("SetDiagnosticsCapture"),
+            blockedReason(m_apiCompatible, m_authoritativeSnapshot, m_startupReady,
+                          m_modeTransition, m_managedMode, m_routeAuthorityReady));
     }
     // Set then refresh over the same connection: the core handles requests in
     // order, so the follow-up snapshot already reports the new switch.
-    sendCommand(QStringLiteral("SetDiagnosticsCapture"),
-                QJsonObject{{QStringLiteral("enabled"), enabled}});
+    const QString id = sendMutation(QStringLiteral("SetDiagnosticsCapture"),
+                                    QJsonObject{{QStringLiteral("enabled"), enabled}});
     refreshDiagnostics();
-}
-
-void RealCoreClient::sendCommand(const QString &method, const QJsonObject &params,
-                                 const QString &id)
-{
-    // The backend enforces the safety policy itself: disabled QML buttons are
-    // not the only guard, a programmatic call is rejected by class before any
-    // frame leaves the process (roadmap §8.1).
-    if (!commandAllowed(commandClass(method))) {
-        reportBlocked(method);
-        return;
-    }
-    // A new user command supersedes the previous command-scoped error; the
-    // reply below sets a fresh one when it fails. Streamed snapshots never
-    // touch this field, so an unrelated push cannot resurrect or clear it.
-    m_lastCommandError.clear();
-    QJsonObject request{{QStringLiteral("version"), apiVersion},
-                        {QStringLiteral("id"), id.isEmpty()
-                                                    ? QUuid::createUuid().toString(QUuid::WithoutBraces)
-                                                    : id},
-                        {QStringLiteral("method"), method}};
-    for (auto it = params.begin(); it != params.end(); ++it) request.insert(it.key(), it.value());
-    sendMessage(request);
+    return id;
 }
 
 void RealCoreClient::sendMessage(const QJsonObject &message)
@@ -670,7 +704,7 @@ void RealCoreClient::processIncomingMessage()
             // The save answered with a message only: ask for the lists so the page shows what
             // the core actually stored.
             m_resyncRoutingLists = false;
-            sendCommand(QStringLiteral("GetRoutingLists"));
+            sendReadRequest(QStringLiteral("GetRoutingLists"));
         }
         if (object.contains(QStringLiteral("observers"))) {
             m_observers = object.value(QStringLiteral("observers")).toObject().toVariantMap();
@@ -683,47 +717,6 @@ void RealCoreClient::processIncomingMessage()
         const int responseVersion = object.value(QStringLiteral("version")).toInt();
         if (responseVersion != 1 && responseVersion != apiVersion) continue;
         const QString id = object.value(QStringLiteral("id")).toString();
-        if (!object.value(QStringLiteral("ok")).toBool()) {
-            const QJsonObject detail = object.value(QStringLiteral("error_detail")).toObject();
-            const QJsonObject error = object.value(QStringLiteral("error")).toObject();
-            m_lastCommandError = detail.value(QStringLiteral("message")).toString(
-                error.value(QStringLiteral("message")).toString(object.value(QStringLiteral("error")).toString()));
-            emit snapshotChanged();
-            if (id == QStringLiteral("createprofile")) {
-                emit profileCreationFinished(m_pendingProfileName, false, m_lastCommandError);
-                m_pendingProfileName.clear();
-            }
-            if (id == QStringLiteral("profileswitch") && m_pendingProfileSwitch) {
-                // The core rejected the switch: roll the optimistic value back to
-                // the profile that was active when the switch was requested.
-                m_pendingProfileSwitch = false;
-                m_activeProfile = m_profileSwitchFallback;
-                emit snapshotChanged();
-            }
-            // R8A (2026-11-17 residual audit): the rejected SetTunnelProfiles
-            // must roll the optimistic membership back — the error response
-            // carries no snapshot, so without this the rejected value would
-            // survive in the client cache for ever.
-            if (!m_pendingTunnelProfilesRole.isEmpty()) {
-                m_roleProfiles[m_pendingTunnelProfilesRole] = m_pendingTunnelProfilesFallback;
-                m_pendingTunnelProfilesRole.clear();
-                emit snapshotChanged();
-            }
-            continue;
-        }
-        if (id == QStringLiteral("profileswitch"))
-            m_pendingProfileSwitch = false;
-        // R8A: an accepted edit keeps its optimistic membership — the
-        // authoritative value arrives in the reply snapshot or the next
-        // subscription frame, and the rollback slot must not fire on a
-        // later, unrelated error.
-        if (!m_pendingTunnelProfilesRole.isEmpty())
-            m_pendingTunnelProfilesRole.clear();
-        if (id == QStringLiteral("createprofile")) {
-            emit profileCreationFinished(m_pendingProfileName, true,
-                                         object.value(QStringLiteral("message")).toString());
-            m_pendingProfileName.clear();
-        }
         if (id == QStringLiteral("handshake")) {
             // Validate the offered protocol window before declaring Connected
             // (roadmap §8): an incompatible core becomes an explicit state,
@@ -759,8 +752,58 @@ void RealCoreClient::processIncomingMessage()
             // "direct" and claim a rule the core does not have.
             refreshRoutingLists();
         }
+        // 09G-W2.3: only registered pending mutations complete; subscribe and
+        // read responses never emit commandFinished.
+        const auto pending = m_pendingCommands.constFind(id);
+        const bool isPendingCompletion = pending != m_pendingCommands.constEnd();
+        QString method;
+        bool ok = false;
+        QString message;
+        QVariantMap fieldErrors;
+        if (isPendingCompletion) {
+            method = pending->method;
+            m_pendingCommands.erase(pending);
+            ok = object.value(QStringLiteral("ok")).toBool();
+            message = object.value(QStringLiteral("message")).toString();
+            const QJsonObject fields = object.value(QStringLiteral("field_errors")).toObject();
+            for (auto it = fields.begin(); it != fields.end(); ++it)
+                fieldErrors.insert(it.key(), it.value().toString());
+
+            // Global diagnostics stay secondary state; the request-scoped
+            // completion is the authority for the operation-local UI. The
+            // globals update BEFORE the snapshot applies so one snapshotChanged
+            // notification carries both (no duplicate revision for listeners).
+            if (ok) {
+                if (!message.isEmpty()) m_commandMessage = message;
+                m_lastCommandError.clear();
+            } else {
+                const QJsonObject detail = object.value(QStringLiteral("error_detail")).toObject();
+                const QJsonObject error = object.value(QStringLiteral("error")).toObject();
+                message = detail.value(QStringLiteral("message")).toString(
+                    error.value(QStringLiteral("message")).toString(
+                        object.value(QStringLiteral("error")).toString(message)));
+                m_lastCommandError = message;
+            }
+        } else if (!object.value(QStringLiteral("ok")).toBool()) {
+            m_lastCommandError = object.value(QStringLiteral("error_detail")).toObject()
+                                     .value(QStringLiteral("message"))
+                                     .toString(object.value(QStringLiteral("error")).toString());
+            emit snapshotChanged();
+            continue;
+        }
+
+        // 09G-W2.3: the authoritative snapshot of this frame applies BEFORE
+        // the mutation completion signal, so a form that receives a
+        // successful completion can already resolve the new authoritative
+        // state from Core.
         if (object.value(QStringLiteral("snapshot")).isObject())
             handleSnapshot(object.value(QStringLiteral("snapshot")).toObject(), id == QStringLiteral("subscribe"), id);
+        else if (isPendingCompletion)
+            emit snapshotChanged();
+
+        if (isPendingCompletion)
+            emit commandFinished(id, method, ok,
+                                 ok ? message : m_lastCommandError, fieldErrors);
     }
 }
 
@@ -828,9 +871,6 @@ void RealCoreClient::handleSnapshot(const QJsonObject &snapshot, bool streamed, 
     if (requestId == QStringLiteral("getsnapshot"))
         m_lastCommandError.clear();
     m_revision = nextRevision;
-    // An applied snapshot is authoritative membership: a rollback slot from
-    // before it is obsolete (the edit was accepted or the state moved on).
-    m_pendingTunnelProfilesRole.clear();
     updateModelFromSnapshot(snapshot);
     emit snapshotChanged();
 }
@@ -923,7 +963,9 @@ void RealCoreClient::updateModelFromSnapshot(const QJsonObject &snapshot)
         QStringList memberships;
         for (const QJsonValue &profile : role.value(QStringLiteral("profiles")).toArray())
             memberships.append(profile.toString());
-        snapshotMembership.insert(role.value(QStringLiteral("label")).toString(), memberships);
+        // 09G-W2.5: the membership map is keyed by the stable role id (the
+        // UI looks membership up by id, never by the display label).
+        snapshotMembership.insert(role.value(QStringLiteral("id")).toString(), memberships);
     }
     if (hasMembership) {
         // The snapshot carries the membership of the running composition

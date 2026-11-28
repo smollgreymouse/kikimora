@@ -33,10 +33,12 @@ public:
 
     static constexpr int fixtureCount = 11;
 
-    void toggleAll() override;
-    void connectAll() override;
-    void disconnectAll() override;
+    QString toggleAll() override;
+    QString connectAll() override;
+    QString disconnectAll() override;
     QString roleAction(const QString &roleId) override;
+    // 09G-W2.3: the fake's request ids are monotonically increasing.
+    QString nextRequestId();
     QString roleActionByName(const QString &roleId, const QString &action) override;
     QString retryRole(const QString &roleId) override { return roleAction(roleId); }
     QString validateRole(const QString &roleId) override { return roleAction(roleId); }
@@ -48,12 +50,12 @@ public:
     }
     QString setRoleIpv6(const QString &roleId, bool enabled) override;
     void nextDemoScenario() override;
-    void setActiveProfile(const QString &name) override;
-    void createTunnel(const QVariantMap &spec) override;
-    void createProfile(const QString &name, const QStringList &roles) override;
-    void setTunnelProfiles(const QString &name, const QStringList &profiles) override;
-    void importTunnel(const QString &text) override;
-    void removeTunnel(const QString &name) override;
+    QString setActiveProfile(const QString &name) override;
+    QString createTunnel(const QVariantMap &spec) override;
+    QString createProfile(const QString &name, const QStringList &roles) override;
+    QString setTunnelProfiles(const QString &name, const QStringList &profiles) override;
+    QString importTunnel(const QString &text) override;
+    QString removeTunnel(const QString &name) override;
     QVariantMap routingLists() const override;
     QVariantList routingZones() const override;
     QString bypassMode() const override { return m_bypassMode; }
@@ -63,11 +65,12 @@ public:
     void refreshDiagnostics() override { bumpRevision(); }
     // 09G-W1.5: the fake has no transport to redial.
     void reconnectNow() override {}
-    void setDiagnosticsCapture(bool enabled) override;
+    QString setDiagnosticsCapture(bool enabled) override;
     bool m_captureEnabled = false;
-    void setBypassMode(const QString &mode) override;
+    int m_requestCounter = 0;
+    QString setBypassMode(const QString &mode) override;
     void refreshRoutingLists() override { bumpRevision(); }
-    void saveRoutingList(const QString &name, const QString &content) override;
+    QString saveRoutingList(const QString &name, const QString &content) override;
     QStringList profilesForRole(const QString &name) const override { return m_roleProfiles.value(name); }
 
     // --- Safety truth and policy, same rules as RealCoreClient (U1/U2) ---

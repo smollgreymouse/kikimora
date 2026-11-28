@@ -37,9 +37,9 @@ public:
     bool simulated() const override { return false; }
     RoleListModel *roles() override;
 
-    void toggleAll() override;
-    void connectAll() override;
-    void disconnectAll() override;
+    QString toggleAll() override;
+    QString connectAll() override;
+    QString disconnectAll() override;
     QString roleAction(const QString &roleId) override;
     QString roleActionByName(const QString &roleId, const QString &action) override;
     QString retryRole(const QString &roleId) override;
@@ -47,24 +47,24 @@ public:
     QString rediscoverEndpoints(const QString &roleId) override;
     QString setRoleIpv6(const QString &roleId, bool enabled) override;
     void nextDemoScenario() override;
-    void setActiveProfile(const QString &name) override;
-    void createTunnel(const QVariantMap &spec) override;
-    void createProfile(const QString &name, const QStringList &roles) override;
-    void setTunnelProfiles(const QString &name, const QStringList &profiles) override;
-    void importTunnel(const QString &text) override;
-    void removeTunnel(const QString &name) override;
+    QString setActiveProfile(const QString &name) override;
+    QString createTunnel(const QVariantMap &spec) override;
+    QString createProfile(const QString &name, const QStringList &roles) override;
+    QString setTunnelProfiles(const QString &name, const QStringList &profiles) override;
+    QString importTunnel(const QString &text) override;
+    QString removeTunnel(const QString &name) override;
     QStringList profilesForRole(const QString &name) const override;
     QVariantMap routingLists() const override;
     QVariantList routingZones() const override;
     QString bypassMode() const override;
     QStringList roleLabels() const override;
-    void setBypassMode(const QString &mode) override;
+    QString setBypassMode(const QString &mode) override;
     void refreshRoutingLists() override;
-    void saveRoutingList(const QString &name, const QString &content) override;
+    QString saveRoutingList(const QString &name, const QString &content) override;
     QVariantMap observers() const override { return m_observers; }
     QVariantMap diagnostics() const override { return m_diagnostics; }
     void refreshDiagnostics() override;
-    void setDiagnosticsCapture(bool enabled) override;
+    QString setDiagnosticsCapture(bool enabled) override;
 
     bool startupReady() const override { return m_startupReady; }
     bool managedMode() const override { return m_managedMode; }
@@ -89,14 +89,29 @@ private:
     // methods are handshake/lifecycle traffic and only need a live socket.
     static CommandClass commandClass(const QString &method);
     bool commandAllowed(CommandClass cls) const;
+    // The class-derived blocked reason, without touching any state.
+    static QString blockedReason(bool apiCompatible, bool authoritative,
+                                 bool startupReady, const QString &modeTransition,
+                                 bool managed, bool routeAuthorityReady);
     // Set the command-scoped blocked reason without sending any IPC frame.
     void reportBlocked(const QString &method);
     void connectToCore();
     void sendHandshake();
     void sendGetSnapshot(const QString &id = QStringLiteral("getsnapshot"));
     void sendSubscribe();
-    void sendCommand(const QString &method, const QJsonObject &params = {},
-                     const QString &id = QString());
+    // 09G-W2.3: the request-scoped mutation path. sendMutation is ONLY for
+    // Mutate/Disconnect/DiagnosticsMutate: it allocates a fresh request id,
+    // registers the pending completion and sends the frame; a blocked class
+    // completes locally without any frame. sendReadRequest applies the read
+    // gate and never registers a pending completion. Handshake/subscribe and
+    // other channel frames keep their explicit ids and go through
+    // sendRequestFrame/sendMessage directly.
+    QString sendMutation(const QString &method, const QJsonObject &params = {});
+    QString blockedMutation(const QString &method, const QString &reason);
+    void sendReadRequest(const QString &method, const QJsonObject &params = {},
+                         const QString &id = {});
+    void sendRequestFrame(const QString &method, const QJsonObject &params,
+                          const QString &id);
     void sendMessage(const QJsonObject &message);
     void processIncomingMessage();
     void handleSnapshot(const QJsonObject &snapshot, bool streamed, const QString &requestId);
@@ -105,6 +120,14 @@ private:
     void scheduleReconnect();
 public:
     void reconnectNow() override;
+
+    // 09G-W2.3: one pending entry per in-flight user-visible mutation; the
+    // matching response frame is the completion authority.
+    struct PendingCommand
+    {
+        QString method;
+    };
+    QHash<QString, PendingCommand> m_pendingCommands;
 
     CoreSocket *socket;
     RoleListModel m_roles;
@@ -121,17 +144,7 @@ public:
     QString m_connectionProblem = QStringLiteral("none");
     QString m_commandMessage;
     // Name of the profile a CreateProfile request is for: the reply is matched by
-    // the request id and reported through profileCreationFinished.
-    QString m_pendingProfileName;
-    // Optimistic profile switch: the value shown while the core round-trip is
-    // in flight, and the profile to restore when the core rejects the switch.
-    bool m_pendingProfileSwitch = false;
-    // Optimistic rollback state for SetTunnelProfiles (R8A): the pre-edit
-    // membership is recorded before the optimistic update and restored on a
-    // rejected (ok=false) response, which carries no snapshot.
-    QString m_pendingTunnelProfilesRole;
-    QStringList m_pendingTunnelProfilesFallback;
-    QString m_profileSwitchFallback;
+    // the request id and reported through commandFinished.
     QString m_roleSignature;
     QVariantMap m_routingLists;
     QVariantList m_routingZones;

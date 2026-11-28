@@ -109,8 +109,10 @@ FakeCoreBackend::FakeCoreBackend(QObject *parent)
     m_roles.setRoles({primaryRole(), secondaryRole()});
     // The fake publishes memberships like the core snapshot does; without them every
     // role would look unknown and the profile filter would show it everywhere.
+    // 09G-W2.5: the fake's membership map is keyed by the stable role id,
+    // like the real client's authoritative map.
     for (int row = 0; row < m_roles.rowCount(); ++row)
-        m_roleProfiles[m_roles.roleAt(row).label] = m_profiles;
+        m_roleProfiles[m_roles.roleAt(row).id] = m_profiles;
 }
 
 QString FakeCoreBackend::platformName() const
@@ -142,10 +144,16 @@ QVariantMap FakeCoreBackend::observers() const
             {QStringLiteral("networkmanager_healthy"), true}};
 }
 
-void FakeCoreBackend::setDiagnosticsCapture(bool enabled)
+QString FakeCoreBackend::setDiagnosticsCapture(bool enabled)
 {
     m_captureEnabled = enabled;
     bumpRevision();
+    const QString id = nextRequestId();
+    emitCommandFinishedQueued(id, QStringLiteral("SetDiagnosticsCapture"), true,
+                              QStringLiteral("capture %1 (simulated)")
+                                  .arg(enabled ? QStringLiteral("enabled")
+                                               : QStringLiteral("disabled")));
+    return id;
 }
 
 QVariantMap FakeCoreBackend::diagnostics() const
@@ -293,14 +301,25 @@ bool FakeCoreBackend::anyRoleActive() const
     return false;
 }
 
-void FakeCoreBackend::toggleAll()
+QString FakeCoreBackend::nextRequestId()
 {
-    anyRoleActive() ? disconnectAll() : connectAll();
+    // 09G-W2.3: monotonically increasing ids; the completion is queued so QML
+    // owns the id before the signal fires.
+    return QStringLiteral("fake-%1").arg(++m_requestCounter);
 }
 
-void FakeCoreBackend::connectAll()
+QString FakeCoreBackend::toggleAll()
 {
-    if (refuseIfMutationBlocked(QStringLiteral("ConnectAll"))) return;
+    return anyRoleActive() ? disconnectAll() : connectAll();
+}
+
+QString FakeCoreBackend::connectAll()
+{
+    if (refuseIfMutationBlocked(QStringLiteral("ConnectAll"))) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("ConnectAll"), false, m_lastCommandError);
+        return id;
+    }
     m_scenario = 0;
     for (int i = 0; i < m_roles.rowCount(); ++i) {
         auto role = m_roles.roleAt(i);
@@ -312,6 +331,7 @@ void FakeCoreBackend::connectAll()
     m_aggregateState = QStringLiteral("Connecting");
     bumpRevision();
     QTimer::singleShot(850, this, &FakeCoreBackend::finishConnectAll);
+    return nextRequestId();
 }
 
 void FakeCoreBackend::finishConnectAll()
@@ -329,9 +349,13 @@ void FakeCoreBackend::finishConnectAll()
     bumpRevision();
 }
 
-void FakeCoreBackend::disconnectAll()
+QString FakeCoreBackend::disconnectAll()
 {
-    if (refuseIfDisconnectBlocked(QStringLiteral("DisconnectAll"))) return;
+    if (refuseIfDisconnectBlocked(QStringLiteral("DisconnectAll"))) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("DisconnectAll"), false, m_lastCommandError);
+        return id;
+    }
     for (int i = 0; i < m_roles.rowCount(); ++i) {
         auto role = m_roles.roleAt(i);
         role.state = QStringLiteral("Disconnecting");
@@ -342,6 +366,7 @@ void FakeCoreBackend::disconnectAll()
     m_aggregateState = QStringLiteral("Disconnecting");
     bumpRevision();
     QTimer::singleShot(600, this, &FakeCoreBackend::finishDisconnectAll);
+    return nextRequestId();
 }
 
 void FakeCoreBackend::finishDisconnectAll()
@@ -437,13 +462,21 @@ void FakeCoreBackend::nextDemoScenario()
     applyScenario(m_scenario);
 }
 
-void FakeCoreBackend::setActiveProfile(const QString &name)
+QString FakeCoreBackend::setActiveProfile(const QString &name)
 {
     if (!m_profiles.contains(name) || m_activeProfile == name)
-        return;
-    if (refuseIfMutationBlocked(QStringLiteral("SetActiveProfile"))) return;
+        return nextRequestId();
+    if (refuseIfMutationBlocked(QStringLiteral("SetActiveProfile"))) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("SetActiveProfile"), false, m_lastCommandError);
+        return id;
+    }
     m_activeProfile = name;
     bumpRevision();
+    const QString id = nextRequestId();
+    emitCommandFinishedQueued(id, QStringLiteral("SetActiveProfile"), true,
+                              QStringLiteral("active profile: %1 (simulated)").arg(name));
+    return id;
 }
 
 // Eleven deterministic fixtures. Index 0 is the healthy/stopped baseline; the
@@ -559,15 +592,21 @@ void FakeCoreBackend::bumpRevision()
     emit snapshotChanged();
 }
 
-void FakeCoreBackend::createTunnel(const QVariantMap &spec)
+QString FakeCoreBackend::createTunnel(const QVariantMap &spec)
 {
-	    if (refuseIfMutationBlocked(QStringLiteral("CreateTunnel"))) return;
+	    if (refuseIfMutationBlocked(QStringLiteral("CreateTunnel"))) {
+	        const QString id = nextRequestId();
+	        emitCommandFinishedQueued(id, QStringLiteral("CreateTunnel"), false, m_lastCommandError);
+	        return id;
+	    }
     const QString name = spec.value(QStringLiteral("name")).toString().trimmed();
 	const QString protocol = spec.value(QStringLiteral("protocol")).toString().trimmed();
 	if (name.isEmpty() || protocol.isEmpty()) {
 		m_commandMessage = QStringLiteral("tunnel name and protocol are required");
 		bumpRevision();
-		return;
+		const QString id = nextRequestId();
+		emitCommandFinishedQueued(id, QStringLiteral("CreateTunnel"), false, m_commandMessage);
+		return id;
 	}
 
 	RoleSnapshot role;
@@ -583,14 +622,24 @@ void FakeCoreBackend::createTunnel(const QVariantMap &spec)
 	if (!profile.isEmpty() && !m_profiles.contains(profile)) m_profiles.append(profile);
 	m_commandMessage = QStringLiteral("created %1 (simulated)").arg(name);
 	bumpRevision();
+	const QString id = nextRequestId();
+	emitCommandFinishedQueued(id, QStringLiteral("CreateTunnel"), true, m_commandMessage);
+	return id;
 }
 
-void FakeCoreBackend::setBypassMode(const QString &mode)
+QString FakeCoreBackend::setBypassMode(const QString &mode)
 {
-	if (refuseIfMutationBlocked(QStringLiteral("SetBypassMode"))) return;
+	if (refuseIfMutationBlocked(QStringLiteral("SetBypassMode"))) {
+		const QString id = nextRequestId();
+		emitCommandFinishedQueued(id, QStringLiteral("SetBypassMode"), false, m_lastCommandError);
+		return id;
+	}
 	m_bypassMode = mode.isEmpty() ? QStringLiteral("direct") : mode;
 	m_commandMessage = QStringLiteral("bypass mode: %1 (simulated)").arg(m_bypassMode);
 	bumpRevision();
+	const QString id = nextRequestId();
+	emitCommandFinishedQueued(id, QStringLiteral("SetBypassMode"), true, m_commandMessage);
+	return id;
 }
 
 QStringList FakeCoreBackend::roleLabels() const
@@ -624,9 +673,13 @@ QVariantList FakeCoreBackend::routingZones() const
 	return zones;
 }
 
-void FakeCoreBackend::saveRoutingList(const QString &name, const QString &content)
+QString FakeCoreBackend::saveRoutingList(const QString &name, const QString &content)
 {
-	if (refuseIfMutationBlocked(QStringLiteral("SetRoutingList"))) return;
+	if (refuseIfMutationBlocked(QStringLiteral("SetRoutingList"))) {
+		const QString id = nextRequestId();
+		emitCommandFinishedQueued(id, QStringLiteral("SetRoutingList"), false, m_lastCommandError);
+		return id;
+	}
 	QStringList kept;
 	for (const QString &raw : content.split(QLatin1Char('\n'))) {
 		const QString line = raw.trimmed();
@@ -636,11 +689,18 @@ void FakeCoreBackend::saveRoutingList(const QString &name, const QString &conten
 	m_routingLists[name] = kept.join(QLatin1Char('\n'));
 	m_commandMessage = QStringLiteral("%1 list saved (simulated)").arg(name);
 	bumpRevision();
+	const QString id = nextRequestId();
+	emitCommandFinishedQueued(id, QStringLiteral("SetRoutingList"), true, m_commandMessage);
+	return id;
 }
 
-void FakeCoreBackend::removeTunnel(const QString &name)
+QString FakeCoreBackend::removeTunnel(const QString &name)
 {
-	if (refuseIfMutationBlocked(QStringLiteral("RemoveTunnel"))) return;
+	if (refuseIfMutationBlocked(QStringLiteral("RemoveTunnel"))) {
+		const QString id = nextRequestId();
+		emitCommandFinishedQueued(id, QStringLiteral("RemoveTunnel"), false, m_lastCommandError);
+		return id;
+	}
 	QVector<RoleSnapshot> kept;
 	for (int row = 0; row < m_roles.rowCount(); ++row) {
 		const RoleSnapshot role = m_roles.roleAt(row);
@@ -649,19 +709,28 @@ void FakeCoreBackend::removeTunnel(const QString &name)
 	m_roles.setRoles(kept);
 	m_commandMessage = QStringLiteral("removed %1 (simulated)").arg(name);
 	bumpRevision();
+	const QString id = nextRequestId();
+	emitCommandFinishedQueued(id, QStringLiteral("RemoveTunnel"), true, m_commandMessage);
+	return id;
 }
 
-void FakeCoreBackend::importTunnel(const QString &text)
+QString FakeCoreBackend::importTunnel(const QString &text)
 {
 	// Classification stays local; only the add is a mutation.
 	const TunnelImport parsed = ParseTunnelImport(text);
 	if (parsed.spec.isEmpty()) {
 		m_commandMessage = parsed.error;
 		bumpRevision();
-		return;
+		const QString id = nextRequestId();
+		emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), false, parsed.error);
+		return id;
 	}
-	if (refuseIfMutationBlocked(QStringLiteral("CreateTunnel"))) return;
-	createTunnel(parsed.spec);
+	if (refuseIfMutationBlocked(QStringLiteral("CreateTunnel"))) {
+		const QString id = nextRequestId();
+		emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), false, m_lastCommandError);
+		return id;
+	}
+	return createTunnel(parsed.spec);
 }
 
 QString FakeCoreBackend::setRoleIpv6(const QString &roleId, bool enabled)
@@ -691,9 +760,13 @@ void FakeCoreBackend::setRoleSelectedRoutes(int row, const QVariantMap &stats)
     bumpRevision();
 }
 
-void FakeCoreBackend::setTunnelProfiles(const QString &name, const QStringList &profiles)
+QString FakeCoreBackend::setTunnelProfiles(const QString &name, const QStringList &profiles)
 {
-	if (refuseIfMutationBlocked(QStringLiteral("SetTunnelProfiles"))) return;
+	if (refuseIfMutationBlocked(QStringLiteral("SetTunnelProfiles"))) {
+		const QString id = nextRequestId();
+		emitCommandFinishedQueued(id, QStringLiteral("SetTunnelProfiles"), false, m_lastCommandError);
+		return id;
+	}
 	QStringList membership;
 	for (const QString &profile : profiles) {
 		if (!profile.trimmed().isEmpty() && !membership.contains(profile.trimmed()))
@@ -702,7 +775,9 @@ void FakeCoreBackend::setTunnelProfiles(const QString &name, const QStringList &
 	if (name.trimmed().isEmpty() || membership.isEmpty()) {
 		m_commandMessage = QStringLiteral("tunnel name and at least one profile are required");
 		bumpRevision();
-		return;
+		const QString id = nextRequestId();
+		emitCommandFinishedQueued(id, QStringLiteral("SetTunnelProfiles"), false, m_commandMessage);
+		return id;
 	}
 	m_roleProfiles[name.trimmed()] = membership;
 	for (const QString &profile : membership) {
@@ -711,47 +786,56 @@ void FakeCoreBackend::setTunnelProfiles(const QString &name, const QStringList &
 	m_commandMessage = QStringLiteral("%1 moved to [%2] (simulated)")
 		.arg(name.trimmed(), membership.join(QStringLiteral(", ")));
 	bumpRevision();
+	const QString id = nextRequestId();
+	emitCommandFinishedQueued(id, QStringLiteral("SetTunnelProfiles"), true, m_commandMessage);
+	return id;
 }
 
-void FakeCoreBackend::createProfile(const QString &name, const QStringList &roles)
+QString FakeCoreBackend::createProfile(const QString &name, const QStringList &roles)
 {
-	if (refuseIfMutationBlocked(QStringLiteral("CreateProfile"))) return;
+	if (refuseIfMutationBlocked(QStringLiteral("CreateProfile"))) {
+		const QString id = nextRequestId();
+		emitCommandFinishedQueued(id, QStringLiteral("CreateProfile"), false, m_lastCommandError);
+		return id;
+	}
 	const QString profile = name.trimmed();
 	static const QRegularExpression validName(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"));
-	auto reject = [this, &profile](const QString &reason) {
+	const QString requestId = nextRequestId();
+	auto reject = [this, &profile, requestId](const QString &reason) {
 		m_commandMessage = reason;
 		m_lastCommandError = reason;
 		bumpRevision();
-		emit profileCreationFinished(profile, false, reason);
+		emitCommandFinishedQueued(requestId, QStringLiteral("CreateProfile"), false, reason);
 	};
 	if (profile.isEmpty()) {
 		reject(QStringLiteral("profile name is required"));
-		return;
+		return requestId;
 	}
 	if (!validName.match(profile).hasMatch()) {
 		reject(QStringLiteral("invalid profile name %1").arg(profile));
-		return;
+		return requestId;
 	}
 	if (m_profiles.contains(profile)) {
 		reject(QStringLiteral("profile %1 already exists").arg(profile));
-		return;
+		return requestId;
 	}
 	m_profiles.append(profile);
 	// The new profile contains exactly the selected roles; every other profile keeps
 	// its own set, so one role can serve several profiles.
 	for (int row = 0; row < m_roles.rowCount(); ++row) {
-		const QString label = m_roles.roleAt(row).label;
-		QStringList membership = m_roleProfiles.value(label);
-		if (roles.contains(label)) {
+		const QString roleId = m_roles.roleAt(row).id;
+		QStringList membership = m_roleProfiles.value(roleId);
+		if (roles.contains(roleId)) {
 			if (!membership.contains(profile))
 				membership.append(profile);
 		} else {
 			membership.removeAll(profile);
 		}
-		m_roleProfiles[label] = membership;
+		m_roleProfiles[roleId] = membership;
 	}
 	m_commandMessage = QStringLiteral("profile %1 added (simulated)").arg(profile);
 	m_lastCommandError.clear();
 	bumpRevision();
-	emit profileCreationFinished(profile, true, m_commandMessage);
+	emitCommandFinishedQueued(requestId, QStringLiteral("CreateProfile"), true, m_commandMessage);
+	return requestId;
 }

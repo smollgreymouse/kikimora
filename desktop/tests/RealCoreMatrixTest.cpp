@@ -415,13 +415,16 @@ void RealCoreMatrixTest::mutationMatrixDrivesTheCore()
     QVERIFY(alphaRow >= 0 && betaRow >= 0);
 
     // CreateProfile -> the core writes the profile and the snapshot lists it.
-    QSignalSpy created(&core, &RealCoreClient::profileCreationFinished);
+    // 09G-W2.3: the completion is request-scoped (commandFinished).
+    QSignalSpy created(&core, &RealCoreClient::commandFinished);
     QVERIFY(created.isValid());
     const QString profile = QStringLiteral("matrix-mutations");
-    core.createProfile(profile, {QStringLiteral("alpha")});
+    const QString createRequest = core.createProfile(profile, {QStringLiteral("alpha")});
     QTRY_VERIFY_WITH_TIMEOUT(created.count() >= 1, 20000);
     const QList<QVariant> creation = created.takeFirst();
-    QVERIFY2(creation.at(1).toBool(), qPrintable(creation.at(2).toString()));
+    QCOMPARE(creation.at(0).toString(), createRequest);
+    QCOMPARE(creation.at(1).toString(), QStringLiteral("CreateProfile"));
+    QVERIFY2(creation.at(2).toBool(), qPrintable(creation.at(3).toString()));
     QTRY_VERIFY_WITH_TIMEOUT(core.profiles().contains(profile), 20000);
 
     // Switching to it disables the role it does not contain.
@@ -551,12 +554,22 @@ void RealCoreMatrixTest::createTunnelWritesConfiguration()
     QVERIFY2(QFileInfo::exists(path), qPrintable(path));
 
     // Moving the role is the same write path with a different profile list.
-    core.setTunnelProfiles(name, {QStringLiteral("matrix-moved")});
+    // 09G-W2.4: no optimistic membership — the created role is disk-only
+    // until W3 makes the composition live, so the authoritative snapshot does
+    // not carry its membership yet; the request's ok completion is the
+    // contract here.
+    QSignalSpy moved(&core, &RealCoreClient::commandFinished);
+    QVERIFY(moved.isValid());
+    const QString moveRequest = core.setTunnelProfiles(name, {QStringLiteral("matrix-moved")});
     QTRY_VERIFY_WITH_TIMEOUT(core.lastCommandMessage().contains(QStringLiteral("moved")), 15000);
-    // The membership cache converges through the snapshot stream, which may
-    // still deliver the pre-command membership after the optimistic update
-    // on a slower platform; eventual consistency is the contract here.
-    QTRY_VERIFY_WITH_TIMEOUT(core.profilesForRole(name).contains(QStringLiteral("matrix-moved")), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(moved.count() >= 1, 15000);
+    bool moveOk = false;
+    for (const QList<QVariant> &row : moved) {
+        if (row.at(0).toString() == moveRequest
+            && row.at(1).toString() == QStringLiteral("SetTunnelProfiles"))
+            moveOk = row.at(2).toBool();
+    }
+    QVERIFY2(moveOk, qPrintable(core.lastCommandError()));
 
     // Clean up through the API: the file belongs to the core user, so a plain QFile::remove
     // from the test cannot work, and leftovers used to accumulate in the config directory.

@@ -114,6 +114,16 @@ public:
             m_heldResyncResponse.reset();
         }
     }
+    // --- 09G-W2.3 pending-completion controls: hold every reply instead of
+    // sending it, so a mutation stays genuinely in flight while the socket
+    // drops — the exact shape the disconnect-fails-pending path must survive.
+    void setHoldReplies(bool enabled) { m_holdReplies = enabled; }
+    bool hasHeldReplies() const { return !m_heldReplies.isEmpty(); }
+    void releaseHeldReplies()
+    {
+        for (const QByteArray &payload : m_heldReplies) sendFrame(payload);
+        m_heldReplies.clear();
+    }
     int routingListRequests() const { return m_routingListRequests; }
     QString lastMethod() const { return m_lastMethod; }
     // lastMethod is overwritten by follow-up requests (a capture toggle is
@@ -333,6 +343,10 @@ private:
             response.insert(QStringLiteral("snapshot"), buildSnapshot(QStringLiteral("default"), revision));
         }
         const QByteArray payload = QJsonDocument(response).toJson(QJsonDocument::Compact);
+        if (m_holdReplies) {
+            m_heldReplies.append(payload);
+            return;
+        }
         if (m_holdResync && request.value(QStringLiteral("id")).toString() == QStringLiteral("resync")) {
             m_heldResyncResponse = payload;
             return;
@@ -365,6 +379,8 @@ private:
     bool m_holdResync = false;
     std::optional<QByteArray> m_heldResyncResponse;
     int m_resyncRequests = 0;
+    bool m_holdReplies = false;
+    QVector<QByteArray> m_heldReplies;
     // U1 controls; defaults mirror a healthy local-mode core.
     bool m_startupReady = true;
     bool m_managedMode = false;
@@ -969,8 +985,15 @@ private slots:
         RealCoreClient client(path, nullptr);
 
         QTRY_COMPARE_WITH_TIMEOUT(client.revision(), static_cast<qulonglong>(1), 1000);
-        client.setActiveProfile(QStringLiteral("work"));
+        QSignalSpy completed(&client, &RealCoreClient::commandFinished);
+        QVERIFY(completed.isValid());
+        const QString request = client.setActiveProfile(QStringLiteral("work"));
+        // The selector stays authoritative while the request is pending and
+        // the blocked request completes locally with its own result.
         QCOMPARE(client.activeProfile(), QStringLiteral("default"));
+        QTRY_VERIFY_WITH_TIMEOUT(completed.count() >= 1, 1000);
+        QCOMPARE(completed.constFirst().at(0).toString(), request);
+        QCOMPARE(completed.constFirst().at(2).toBool(), false);
         QVERIFY(client.lastCommandError().contains(QStringLiteral("blocked")));
     }
 
@@ -982,13 +1005,18 @@ private slots:
         RealCoreClient client(path, nullptr);
 
         QTRY_COMPARE_WITH_TIMEOUT(client.revision(), static_cast<qulonglong>(1), 1000);
-        const QStringList before = client.profilesForRole(QStringLiteral("Office"));
-        client.setTunnelProfiles(QStringLiteral("Office"), {QStringLiteral("work")});
-        QCOMPARE(client.profilesForRole(QStringLiteral("Office")), before);
+        const QStringList before = client.profilesForRole(QStringLiteral("office"));
+        QSignalSpy completed(&client, &RealCoreClient::commandFinished);
+        QVERIFY(completed.isValid());
+        const QString request = client.setTunnelProfiles(QStringLiteral("office"), {QStringLiteral("work")});
+        QCOMPARE(client.profilesForRole(QStringLiteral("office")), before);
+        QTRY_VERIFY_WITH_TIMEOUT(completed.count() >= 1, 1000);
+        QCOMPARE(completed.constFirst().at(0).toString(), request);
+        QCOMPARE(completed.constFirst().at(2).toBool(), false);
         QVERIFY(client.lastCommandError().contains(QStringLiteral("blocked")));
     }
 
-    void rejectedMembershipEditRestoresPreEditMembership()
+    void rejectedMembershipEditNeverAppearsAndFailsItsRequest()
     {
         const QString path = QDir::temp().filePath(QStringLiteral("kikimora-core-rollbackmember-%1.sock").arg(QCoreApplication::applicationPid()));
         IpcFixture fixture(path);
@@ -997,14 +1025,91 @@ private slots:
         RealCoreClient client(path, nullptr);
 
         QTRY_COMPARE_WITH_TIMEOUT(client.revision(), static_cast<qulonglong>(1), 1000);
-        const QStringList authoritative = client.profilesForRole(QStringLiteral("Office"));
+        const QStringList authoritative = client.profilesForRole(QStringLiteral("office"));
         QCOMPARE(authoritative.size(), 2);
-        // The optimistic value must not survive the ok=false reply, which
-        // carries no snapshot (R8A): the pre-edit membership comes back.
-        client.setTunnelProfiles(QStringLiteral("Office"), {QStringLiteral("work")});
-        QCOMPARE(client.profilesForRole(QStringLiteral("Office")), QStringList{QStringLiteral("work")});
-        QTRY_VERIFY_WITH_TIMEOUT(client.lastCommandError().contains(QStringLiteral("rejected")), 1000);
-        QTRY_COMPARE_WITH_TIMEOUT(client.profilesForRole(QStringLiteral("Office")), authoritative, 1000);
+        // 09G-W2.4: no optimistic membership at all — the model stays
+        // authoritative while the request is pending, the ok=false reply
+        // (which carries no snapshot) only reports the failure, and the
+        // membership never showed the rejected value.
+        QSignalSpy completed(&client, &RealCoreClient::commandFinished);
+        QVERIFY(completed.isValid());
+        const QString request = client.setTunnelProfiles(QStringLiteral("office"),
+                                                         {QStringLiteral("work")});
+        QCOMPARE(client.profilesForRole(QStringLiteral("office")), authoritative);
+        QTRY_VERIFY_WITH_TIMEOUT(completed.count() >= 1, 1000);
+        const QList<QVariant> finish = completed.constFirst();
+        QCOMPARE(finish.at(0).toString(), request);
+        QCOMPARE(finish.at(1).toString(), QStringLiteral("SetTunnelProfiles"));
+        QCOMPARE(finish.at(2).toBool(), false);
+        QVERIFY2(finish.at(3).toString().contains(QStringLiteral("rejected")),
+                 qPrintable(finish.at(3).toString()));
+        QCOMPARE(client.profilesForRole(QStringLiteral("office")), authoritative);
+        QVERIFY(client.lastCommandError().contains(QStringLiteral("rejected")));
+    }
+
+    // 09G-W2.3: a successful mutation returns its fresh request id, and the
+    // reply frame — which carries the authoritative snapshot — completes
+    // exactly that id, exactly once. The snapshot applies BEFORE the
+    // completion, so the operation-local handler can already resolve the new
+    // authoritative state from Core.
+    void mutationReturnsRequestIdAndCompletesMatched()
+    {
+        const QString path = QDir::temp().filePath(QStringLiteral("kikimora-core-mutation-%1.sock").arg(QCoreApplication::applicationPid()));
+        IpcFixture fixture(path);
+        RealCoreClient client(path, nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.roles()->rowCount(), 1, 1000);
+
+        QSignalSpy finished(&client, &CoreBackend::commandFinished);
+        QVERIFY(finished.isValid());
+        const QString requestId = client.setBypassMode(QStringLiteral("office"));
+        QVERIFY(!requestId.isEmpty());
+        const QString secondRequestId = client.setBypassMode(QStringLiteral("work"));
+        QVERIFY(!secondRequestId.isEmpty());
+        QVERIFY(secondRequestId != requestId);
+
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, 1000);
+        const QList<QVariant> args = finished.constFirst();
+        QCOMPARE(args.at(0).toString(), requestId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("SetBypassMode"));
+        QVERIFY(args.at(2).toBool());
+        QVERIFY(args.at(4).toMap().isEmpty());
+        QCOMPARE(finished.constLast().at(0).toString(), secondRequestId);
+        // Read/subscribe traffic never completes a pending command: every
+        // completion belongs to a SetBypassMode request.
+        for (const QList<QVariant> &row : finished)
+            QCOMPARE(row.at(1).toString(), QStringLiteral("SetBypassMode"));
+    }
+
+    // 09G-W2.3: a command still in flight when the socket drops is failed
+    // exactly once with the explicit disconnection reason — an operation must
+    // never stay busy for ever, and the pending map must not leak.
+    void disconnectFailsPendingCommands()
+    {
+        const QString path = QDir::temp().filePath(QStringLiteral("kikimora-core-pending-%1.sock").arg(QCoreApplication::applicationPid()));
+        IpcFixture fixture(path);
+        RealCoreClient client(path, nullptr);
+        QTRY_COMPARE_WITH_TIMEOUT(client.roles()->rowCount(), 1, 1000);
+
+        fixture.setHoldReplies(true);
+        QSignalSpy finished(&client, &CoreBackend::commandFinished);
+        const QString requestId = client.connectAll();
+        QVERIFY(!requestId.isEmpty());
+        // The request frame reaches the fixture on the event loop: wait for
+        // the held reply instead of assuming it synchronously.
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.hasHeldReplies(), 1000);
+        QTest::qWait(50);
+        QCOMPARE(finished.count(), 0);
+
+        fixture.disconnectClient();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 2000);
+        const QList<QVariant> args = finished.constFirst();
+        QCOMPARE(args.at(0).toString(), requestId);
+        QCOMPARE(args.at(1).toString(), QStringLiteral("ConnectAll"));
+        QVERIFY(!args.at(2).toBool());
+        QCOMPARE(args.at(3).toString(), QStringLiteral("core disconnected before command completed"));
+        // The pending map is drained: no further completions appear.
+        QTest::qWait(100);
+        QCOMPARE(finished.count(), 1);
     }
 
     void diagnosticsReadAllowedDuringAuthorityLoss()

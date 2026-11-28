@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QMetaObject>
 #include <QObject>
 #include <QString>
 #include <QVariantMap>
@@ -139,16 +140,18 @@ public:
     Q_INVOKABLE virtual void refreshDiagnostics() = 0;
     // Turn the rolling log capture on or off. The core persists the choice and
     // starts or stops collecting without a restart.
-    Q_INVOKABLE virtual void setDiagnosticsCapture(bool enabled) = 0;
-    Q_INVOKABLE virtual void setBypassMode(const QString &mode) = 0;
+    Q_INVOKABLE virtual QString setDiagnosticsCapture(bool enabled) = 0;
+    Q_INVOKABLE virtual QString setBypassMode(const QString &mode) = 0;
     // Profile membership of a role, as the backend knows it. The fake keeps it in memory,
     // the real client cannot read it back without parsing configurations, so it answers
     // with the last membership it was told about.
     Q_INVOKABLE virtual QStringList profilesForRole(const QString &name) const = 0;
 
-    Q_INVOKABLE virtual void toggleAll() = 0;
-    Q_INVOKABLE virtual void connectAll() = 0;
-    Q_INVOKABLE virtual void disconnectAll() = 0;
+    // 09G-W2.3: every user-visible mutation returns a request id and reports
+    // exactly one commandFinished for it. Read-only refreshes stay void.
+    Q_INVOKABLE virtual QString toggleAll() = 0;
+    Q_INVOKABLE virtual QString connectAll() = 0;
+    Q_INVOKABLE virtual QString disconnectAll() = 0;
     // 09G-W2.2: every role mutation addresses the role by its stable id
     // (RoleSnapshot::id), never a model row. The return value is the
     // request id for the operation-local completion (W2.3).
@@ -163,31 +166,54 @@ public:
     // toggle calls this, the core persists the choice and regenerates.
     Q_INVOKABLE virtual QString setRoleIpv6(const QString &roleId, bool enabled) = 0;
     Q_INVOKABLE virtual void nextDemoScenario() = 0;
-    Q_INVOKABLE virtual void setActiveProfile(const QString &name) = 0;
+    Q_INVOKABLE virtual QString setActiveProfile(const QString &name) = 0;
     // Write a new tunnel or profile through the core. Both only change configuration on
     // the core host: the running composition picks them up after a core restart, which
     // the core reports back through lastCommandMessage.
-    Q_INVOKABLE virtual void createTunnel(const QVariantMap &spec) = 0;
+    Q_INVOKABLE virtual QString createTunnel(const QVariantMap &spec) = 0;
     // A profile is an explicit set of roles: a new one starts empty unless roles are
     // passed here. A role may be named by several profiles.
-    Q_INVOKABLE virtual void createProfile(const QString &name, const QStringList &roles) = 0;
+    Q_INVOKABLE virtual QString createProfile(const QString &name, const QStringList &roles) = 0;
     // Replace the profile membership of a tunnel: the move path between profiles.
-    Q_INVOKABLE virtual void setTunnelProfiles(const QString &name, const QStringList &profiles) = 0;
+    Q_INVOKABLE virtual QString setTunnelProfiles(const QString &name, const QStringList &profiles) = 0;
     // One import field: classify what was pasted, then build the tunnel from it.
     Q_INVOKABLE QString describeTunnelImport(const QString &text) const;
     // The clipboard lives on DesktopIntegration: the core backend contract is linked by
     // targets that carry QtCore only.
-    Q_INVOKABLE virtual void importTunnel(const QString &text) = 0;
+    Q_INVOKABLE virtual QString importTunnel(const QString &text) = 0;
     // Delete a tunnel configuration the core wrote; the role disappears after a restart.
-    Q_INVOKABLE virtual void removeTunnel(const QString &name) = 0;
+    Q_INVOKABLE virtual QString removeTunnel(const QString &name) = 0;
     Q_INVOKABLE virtual void refreshRoutingLists() = 0;
-    Q_INVOKABLE virtual void saveRoutingList(const QString &name, const QString &content) = 0;
+    Q_INVOKABLE virtual QString saveRoutingList(const QString &name, const QString &content) = 0;
     // A role feeds one Leshy list; the core writes it into the role configuration.
 
 signals:
     void snapshotChanged();
-    // Result of createProfile. The core writes the profile configuration and only
-    // loads it on the next start, so the UI must not guess success: it reports
-    // what the core answered and whether the profile is in the live list yet.
-    void profileCreationFinished(const QString &name, bool ok, const QString &message);
+    // 09G-W2.3: the request-scoped completion of every user-visible mutation.
+    // Emitted exactly once per request id, AFTER the same frame's snapshot
+    // (when it carries one) has been applied, so a form that receives a
+    // successful completion can already resolve the authoritative state from
+    // Core. method is the operation name; fieldErrors carries per-field
+    // validation failures when the core provides them.
+    void commandFinished(const QString &requestId,
+                         const QString &method,
+                         bool ok,
+                         const QString &message,
+                         const QVariantMap &fieldErrors);
+
+protected:
+    // Local completions (blocked mutations, fake-core state flips, client-side
+    // validation failures) must be queued: QML stores the returned request id
+    // BEFORE the completion for that id may fire, otherwise the
+    // operation-local handler would miss it.
+    void emitCommandFinishedQueued(const QString &id,
+                                   const QString &method,
+                                   bool ok,
+                                   const QString &message,
+                                   const QVariantMap &fieldErrors = {})
+    {
+        QMetaObject::invokeMethod(this, [this, id, method, ok, message, fieldErrors] {
+            emit commandFinished(id, method, ok, message, fieldErrors);
+        }, Qt::QueuedConnection);
+    }
 };

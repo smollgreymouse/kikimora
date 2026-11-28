@@ -5,6 +5,10 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/smollgreymouse/kikimora/toad/internal/endpoint"
+	"github.com/smollgreymouse/kikimora/toad/internal/leshy"
+	"github.com/smollgreymouse/kikimora/toad/internal/parking"
 )
 
 func TestServeCallRoundTrip(t *testing.T) {
@@ -135,5 +139,63 @@ func TestSubscribeClientStreamsInitialAndNewRevision(t *testing.T) {
 		}
 	case <-time.After(testWaitBudget):
 		t.Fatal("Subscribe did not stop after cancellation")
+	}
+}
+
+// 09G-W2.3: every per-role field the UI renders must move the subscription
+// fingerprint, so a Label/membership/actions/desired/IPv6 change reaches the
+// client even when the role State never moves.
+func TestSubscriptionFingerprintCoversRenderedRoleFields(t *testing.T) {
+	base := Snapshot{
+		CoreState:       "Ready",
+		AggregateState:  "Stopped",
+		ActiveProfile:   "default",
+		UnderlaySummary: "enp0s3",
+		Profiles:        []string{"default", "work"},
+		Roles: []RoleSnapshot{{
+			ID:               "alpha",
+			Label:            "Alpha",
+			Profiles:         []string{"default", "work"},
+			State:            "Ready",
+			Reason:           "",
+			AvailableActions: []string{"disconnect", "retry"},
+			DesiredEnabled:   true,
+			Endpoint:         endpoint.State{State: "ready"},
+			Publication:      leshy.PublicationState{Published: true},
+			Parking:          parking.State{Active: false},
+			LeshyIPv6:        true,
+		}},
+	}
+
+	mutate := func(change func(*RoleSnapshot)) Snapshot {
+		snapshot := base
+		role := snapshot.Roles[0]
+		change(&role)
+		snapshot.Roles = []RoleSnapshot{role}
+		return snapshot
+	}
+
+	baseFingerprint := subscriptionFingerprint(base)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*RoleSnapshot)
+	}{
+		{"label", func(r *RoleSnapshot) { r.Label = "Alpha renamed" }},
+		{"profiles", func(r *RoleSnapshot) { r.Profiles = []string{"default", "home"} }},
+		{"availableActions", func(r *RoleSnapshot) { r.AvailableActions = []string{"disconnect"} }},
+		{"desiredEnabled", func(r *RoleSnapshot) { r.DesiredEnabled = false }},
+		{"leshyIpv6", func(r *RoleSnapshot) { r.LeshyIPv6 = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if subscriptionFingerprint(mutate(tc.mutate)) == baseFingerprint {
+				t.Fatalf("a %s change must move the subscription fingerprint", tc.name)
+			}
+		})
+	}
+
+	// The volatile counters stay excluded: rx/tx and handshake-age-only churn
+	// must not republish a snapshot.
+	if subscriptionFingerprint(base) != baseFingerprint {
+		t.Fatal("an unchanged snapshot must keep its fingerprint")
 	}
 }

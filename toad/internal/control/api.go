@@ -11,6 +11,7 @@ import (
 	"github.com/smollgreymouse/kikimora/toad/internal/config"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +76,11 @@ type Response struct {
 
 	// Message explains a command that only changes files on disk.
 	Message string `json:"message,omitempty"`
+
+	// FieldErrors carries per-field validation failures for the forms that
+	// issued the command (09G-W2.3). No existing command populates it yet;
+	// W3/W5 forms will use it.
+	FieldErrors map[string]string `json:"field_errors,omitempty"`
 
 	// Lists carries the routing lists for GetRoutingLists.
 	Lists map[string]string `json:"lists,omitempty"`
@@ -206,11 +212,19 @@ func serveSubscription(ctx context.Context, write func(any) error, manager *Mana
 func subscriptionFingerprint(snapshot Snapshot) string {
 	parts := []string{snapshot.CoreState, snapshot.AggregateState, snapshot.ActiveProfile,
 		snapshot.UnderlaySummary, strings.Join(snapshot.Profiles, ",")}
+	// 09G-W2.3: the UI renders these per-role fields, so each one must move
+	// the fingerprint. Label, profile membership, available actions, the
+	// desired flag and the IPv6 policy change what the role rows and the
+	// drawers show; RX/TX counters and handshake age stay excluded.
 	for _, role := range snapshot.Roles {
-		parts = append(parts, role.ID, role.State, role.Reason,
+		parts = append(parts, role.ID, role.Label,
+			strings.Join(role.Profiles, ","), role.State, role.Reason,
+			strings.Join(role.AvailableActions, ","),
+			strconv.FormatBool(role.DesiredEnabled),
 			role.Endpoint.State,
-			fmt.Sprintf("%v", role.Publication.Published),
-			fmt.Sprintf("%v", role.Parking.Active))
+			strconv.FormatBool(role.Publication.Published),
+			strconv.FormatBool(role.Parking.Active),
+			strconv.FormatBool(role.LeshyIPv6))
 	}
 	return strings.Join(parts, "\x1f")
 }
