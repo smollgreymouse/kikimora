@@ -71,6 +71,10 @@ type RoleSnapshot struct {
 	Parking          parking.State            `json:"parking"`
 	Recovery         core.RecoveryState       `json:"recovery"`
 	Validation       toadctl.ValidationResult `json:"validation"`
+	// Configured is the non-secret CONFIGURED projection of this role
+	// (09G-W5.2): what the operator can edit. The runtime fields above stay the
+	// observed truth; the two are deliberately separate.
+	Configured ConfiguredRoleSnapshot `json:"configured"`
 }
 
 // CompositionTransitionSnapshot is the UI-facing view of an in-flight profile
@@ -3326,8 +3330,9 @@ func (m *Manager) snapshotRoleLocked(name string, r *role) RoleSnapshot {
 		}
 	}
 	return RoleSnapshot{
-		ID: name, Label: name, Profiles: roleProfiles(r.cfg.Profiles),
-		Protocol: string(r.cfg.Protocol), State: observedState,
+		ID: name, Label: r.cfg.EffectiveDisplayName(), Profiles: roleProfiles(r.cfg.Profiles),
+		Configured: m.roleConfiguredSnapshot(r),
+		Protocol:   string(r.cfg.Protocol), State: observedState,
 		LeshyIPv6: m.roleIPv6Locked(name),
 		Reason:    reason, RouteReady: routeReady, Interface: iface, Session: session,
 		Families: func() toadctl.RouteFamilies {

@@ -32,7 +32,13 @@ var (
 )
 
 type Config struct {
-	Name           string              `toml:"name"`
+	// Name is the immutable technical role id. Every control/API command
+	// addresses a role by it; the operator-visible label is DisplayName.
+	Name string `toml:"name"`
+	// DisplayName is the user-editable label (09G-W5.1). Empty means Name, and
+	// it carries no uniqueness requirement: two roles may share a label while
+	// their ids stay unambiguous.
+	DisplayName    string              `toml:"display_name,omitempty"`
 	Protocol       Protocol            `toml:"protocol"`
 	Interface      string              `toml:"interface"`
 	Address        []string            `toml:"address"`

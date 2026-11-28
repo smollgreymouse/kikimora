@@ -273,6 +273,15 @@ func subscriptionFingerprint(snapshot Snapshot) string {
 			strconv.FormatBool(role.Parking.Active),
 			strconv.FormatBool(role.LeshyIPv6))
 	}
+	// 09G-W5.2: every role's configured projection is rendered state — a
+	// display name, endpoint or MTU change must push even when runtime state is
+	// unchanged. ConfiguredRoleSnapshot holds deterministic structs/slices and no
+	// secret value, so its JSON is a stable fingerprint contribution.
+	for _, role := range snapshot.Roles {
+		if configuredJSON, err := json.Marshal(role.Configured); err == nil {
+			parts = append(parts, string(configuredJSON))
+		}
+	}
 	// 09G-W4.3: the per-profile default preference is rendered state. Go's
 	// JSON encoder orders string-keyed maps deterministically, so the marshal
 	// is a stable fingerprint contribution.
