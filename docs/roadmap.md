@@ -77,7 +77,36 @@ docs/toad-steps/09g-linux-desktop-execution-plans.md
     process reconnects (startup_ready, zero roles, no kikimora group),
     and the autostart off/on rows behave at the next login. The journey
     deb: df542aec... at source bf5e7ab with the v0.6.0 companion.
-    Next: W2 UI command identity.
+
+09G execution status (2026-11-28): W2 DONE (evidence:
+    docs/toad-steps/09g-execution-log.md). W2.3 replaced every
+    special-case completion with one request-scoped protocol: mutating
+    invokables return a fresh request id, exactly one
+    commandFinished(requestId, method, ok, message, fieldErrors) per id,
+    the reply frame stays the success authority, the authoritative
+    snapshot of the same frame applies BEFORE the completion, a disconnect
+    fails every pending id, fixed ids stay reserved for protocol/read
+    traffic, the subscription fingerprint covers every UI-bound role
+    field, and the wire response carries field_errors for W3/W5. The same
+    commit already carried the W2.4 removal of the optimistic profile
+    switch and membership caches (the authoritative snapshot is the only
+    writer) plus the RealCore-side id addressing follow-ups. W2.5 made the
+    RoleDrawer canonical: liveRoleData re-resolved by stable id on every
+    revision, the inline editable detail panel and the duplicate action
+    path deleted (JRN-23), the sheet's role click opens the same drawer,
+    profile/route drafts are explicit local state that a dirty snapshot
+    never overwrites. W2.6-W2.8 gave every mutating surface
+    operation-local pending/error (profile selector, default-route row,
+    drawer IPv6/membership/routes saves, remove dialog closing only on
+    success, create sheet, diagnostics capture, tunnel import — the
+    global last-command strings are diagnostics-only now), one
+    actionAllowed gate for every role action (secondary actions had none),
+    and the composite dirty close with section-named discard. W2 gates:
+    full required-suite matrix green at 33a8850 (real-core-client 35/0,
+    ui-behavior 43/0, the rest green; core-semantic-contract 3/1 = the
+    standing designed W3 red gate, unchanged).
+    Next: W3 live role lifecycle (W3.1 role-state/secrets paths + full
+    Config writer).
 ~~~
 
 Highest-priority blocker groups now include:
