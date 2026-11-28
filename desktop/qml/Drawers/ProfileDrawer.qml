@@ -99,7 +99,7 @@ KDrawer {
 
         TextField {
             id: roleNameField
-            objectName: "roleNameField"
+            objectName: root.liveImportSupported ? "roleNameField" : ""
             Layout.fillWidth: true
             placeholderText: "Название роли (обязательно)"
             color: KikimoraTheme.textPrimary
@@ -108,7 +108,7 @@ KDrawer {
 
         TextArea {
             id: importField
-            objectName: "importField"
+            objectName: root.liveImportSupported ? "importField" : ""
             Layout.fillWidth: true
             Layout.preferredHeight: 100
             placeholderText: "vless://…   vpn://…   wg://…"
@@ -130,7 +130,7 @@ KDrawer {
             spacing: 8
 
             KButton {
-                objectName: "pasteImportButton"
+                objectName: root.liveImportSupported ? "pasteImportButton" : ""
                 Layout.fillWidth: true
                 Layout.preferredHeight: 40
                 text: "Вставить из буфера"
@@ -138,7 +138,7 @@ KDrawer {
             }
 
             KButton {
-                objectName: "addTunnelButton"
+                objectName: root.liveImportSupported ? "addTunnelButton" : ""
                 Layout.fillWidth: true
                 Layout.preferredHeight: 40
                 text: "Добавить"
@@ -231,7 +231,7 @@ KDrawer {
         }
 
         KButton {
-            objectName: "addOpenConnectButton"
+            objectName: root.openConnectCreateSupported ? "addOpenConnectButton" : ""
             Layout.fillWidth: true
             Layout.preferredHeight: 40
             text: "Добавить OpenConnect"
@@ -274,7 +274,7 @@ KDrawer {
 
         TextArea {
             id: legacyImportField
-            objectName: "importField"
+            objectName: root.legacyCreateOnly ? "importField" : ""
             Layout.fillWidth: true
             Layout.preferredHeight: 100
             placeholderText: "{ … }"
@@ -289,15 +289,15 @@ KDrawer {
             spacing: 8
 
             KButton {
-                objectName: "pasteImportButton"
+                objectName: root.legacyCreateOnly ? "pasteImportButton" : ""
                 Layout.fillWidth: true
                 Layout.preferredHeight: 40
                 text: "Вставить из буфера"
-                onClicked: importField.text = Desktop.clipboardText()
+                onClicked: legacyImportField.text = Desktop.clipboardText()
             }
 
             KButton {
-                objectName: "addTunnelButton"
+                objectName: root.legacyCreateOnly ? "addTunnelButton" : ""
                 Layout.fillWidth: true
                 Layout.preferredHeight: 40
                 text: "Добавить"
