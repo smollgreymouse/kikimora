@@ -28,6 +28,15 @@ type Request struct {
 	// Tunnel carries the spec for CreateTunnel.
 	Tunnel *config.TunnelSpec `json:"tunnel,omitempty"`
 
+	// Import carries the canonical desktop import payload (09G-W3.4): the
+	// share text plus the explicit operator-owned name and target profile.
+	// Raw is never logged.
+	Import *ImportTunnelRequest `json:"import,omitempty"`
+
+	// OpenConnect carries the structured create form (09G-W3.4). Secret is
+	// never logged.
+	OpenConnect *OpenConnectTunnelRequest `json:"openconnect,omitempty"`
+
 	// Profiles is the target membership for SetTunnelProfiles.
 	Profiles []string `json:"profiles,omitempty"`
 
@@ -61,6 +70,36 @@ type Request struct {
 	AuthFile     string   `json:"auth_file,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
 }
+
+// ImportTunnelRequest is the canonical desktop import (09G-W3.4): the Go
+// core is the only protocol import authority. Raw carries the pasted share
+// profile and is never logged.
+type ImportTunnelRequest struct {
+	Raw     string `json:"raw"`
+	Name    string `json:"name"`
+	Profile string `json:"profile"`
+}
+
+// OpenConnectTunnelRequest is the structured OpenConnect create wizard
+// (09G-W3.4): OpenConnect is never a fake https:// import. Secret is never
+// logged.
+type OpenConnectTunnelRequest struct {
+	Name       string `json:"name"`
+	Profile    string `json:"profile"`
+	Gateway    string `json:"gateway"`
+	Username   string `json:"username"`
+	AuthGroup  string `json:"auth_group,omitempty"`
+	AuthMethod string `json:"auth_method"` // password | token
+	Secret     string `json:"secret"`
+}
+
+// ImportTunnel returns the canonical import payload of the request; nil
+// when the request does not carry one.
+func (r Request) ImportTunnel() *ImportTunnelRequest { return r.Import }
+
+// CreateOpenConnectTunnel returns the structured OpenConnect payload of the
+// request; nil when the request does not carry one.
+func (r Request) CreateOpenConnectTunnel() *OpenConnectTunnelRequest { return r.OpenConnect }
 
 // Response represents an outgoing API response.
 type Response struct {
