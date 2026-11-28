@@ -239,6 +239,7 @@ RealCoreClient::CommandClass RealCoreClient::commandClass(const QString &method)
         {QStringLiteral("RemoveTunnel"), CommandClass::Mutate},
         {QStringLiteral("SetRoutingList"), CommandClass::Mutate},
         {QStringLiteral("SetBypassMode"), CommandClass::Mutate},
+        {QStringLiteral("UpdateRole"), CommandClass::Mutate},
         // 09G-W4.8: the profile lifecycle and the per-profile default policy.
         // DisconnectDefaultRole is Mutate, not Disconnect: it changes the
         // default-route policy before the disconnect, so it needs the stricter
@@ -593,6 +594,17 @@ QString RealCoreClient::disconnectDefaultRole(const QString &roleId)
                         {{QStringLiteral("role"), roleId}});
 }
 
+QString RealCoreClient::updateRole(const QVariantMap &patch)
+{
+    if (patch.value(QStringLiteral("role")).toString().isEmpty())
+        return {};
+    // 09G-W5.4/W5.9: the patch travels as the explicit snake_case object the Go
+    // core decodes (role_patch). The client never renames, reorders or fills in
+    // fields: an omitted field means "leave unchanged" on the core side.
+    return sendMutation(QStringLiteral("UpdateRole"),
+                        {{QStringLiteral("role_patch"), QJsonObject::fromVariantMap(patch)}});
+}
+
 void RealCoreClient::connectToCore()
 {
     uiLog(QStringLiteral("connect %1").arg(m_socketPath));
@@ -926,6 +938,9 @@ void RealCoreClient::handleSnapshot(const QJsonObject &snapshot, bool streamed, 
     m_compositionTransitionKind = transition.value(QStringLiteral("kind")).toString();
     m_compositionTransitionFrom = transition.value(QStringLiteral("from")).toString();
     m_compositionTransitionTo = transition.value(QStringLiteral("to")).toString();
+    // 09G-W5.9: the in-flight role configuration update closes every mutation
+    // gate through safeToMutate.
+    m_roleConfigUpdate = snapshot.value(QStringLiteral("role_config_update")).toString();
     // The active profile's stable role ids and the connected subset, so the
     // default-route row binds to ids and never to a display label (09G-W4.8).
     m_activeProfileRoleIds.clear();

@@ -53,6 +53,8 @@ public:
     QString renameProfile(const QString &from, const QString &to) override;
     QString removeProfile(const QString &name, const QString &fallback) override;
     QString disconnectDefaultRole(const QString &roleId) override;
+    QString updateRole(const QVariantMap &patch) override;
+    QString roleConfigUpdate() const override { return m_roleConfigUpdate; }
     QString createTunnel(const QVariantMap &spec) override;
     QString createProfile(const QString &name, const QStringList &roles) override;
     QString setTunnelProfiles(const QString &name, const QStringList &profiles) override;
@@ -172,6 +174,8 @@ public:
     QString m_compositionTransitionKind;
     QString m_compositionTransitionFrom;
     QString m_compositionTransitionTo;
+    // 09G-W5.9: the role whose configuration is being applied.
+    QString m_roleConfigUpdate;
     QStringList m_roleLabels;
     QVariantMap m_observers;
     QVariantMap m_diagnostics;

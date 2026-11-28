@@ -336,11 +336,21 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(combo->property("count").toInt(), 4, 1000);
 
         // Open the switcher with a real click and pick the new profile in the popup.
-        QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
-                          settledClickPoint(combo, fixture.window));
-        QTRY_VERIFY_WITH_TIMEOUT(combo->property("popup").value<QObject *>()
-                                     ->property("visible").toBool(), 1000);
-        auto *item = findTextItem(fixture.window->contentItem(), QStringLiteral("p42"));
+        // The popup animates in: a click dispatched before it settles lands on
+        // the window instead of the combo, so opening is retried until the popup
+        // reports visible and the delegate exists.
+        QObject *popup = combo->property("popup").value<QObject *>();
+        QVERIFY(popup);
+        QQuickItem *item = nullptr;
+        for (int attempt = 0; attempt < 5 && !item; ++attempt) {
+            if (!popup->property("visible").toBool()) {
+                QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
+                                  settledClickPoint(combo, fixture.window));
+            }
+            QTRY_VERIFY_WITH_TIMEOUT(popup->property("visible").toBool(), 1000);
+            item = findTextItem(fixture.window->contentItem(), QStringLiteral("p42"));
+            if (!item) QTest::qWait(50);
+        }
         QVERIFY2(item, "the new profile did not appear in the popup");
         QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
                           settledClickPoint(item, fixture.window));
@@ -460,6 +470,83 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(visibleRole(QStringLiteral("Secondary")), 1000);
         fixture.core.setActiveProfile(QStringLiteral("work"));
         QTRY_VERIFY_WITH_TIMEOUT(visibleRole(QStringLiteral("Primary")), 1000);
+    }
+
+    // 09G-W5.9: the role configuration is editable with a write-only credential,
+    // the draft participates in the composite dirty close, and an edit that
+    // changes nothing is a no-op instead of a command.
+    void roleDrawerEditsTheConnectionConfiguration()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.root);
+        QVERIFY(fixture.window);
+        QTRY_VERIFY_WITH_TIMEOUT(visualItemByName(fixture.window->contentItem(), "roleRow") != nullptr, 1000);
+        auto *role = visualItemByName(fixture.window->contentItem(), "roleRow");
+        auto *drawer = objectByName(fixture.root, "roleDrawer");
+        QVERIFY(drawer);
+        QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
+                          settledClickPoint(role, fixture.window));
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->property("opened").toBool(), 1000);
+
+        // The editable surface lives on KRoleDetailDrawer; the outer drawer is
+        // only the container. Every control is resolved INSIDE that instance, so
+        // a same-named control of another drawer can never be driven by mistake.
+        auto *detail = objectByName(fixture.root, "roleDetailDrawer");
+        QVERIFY(detail);
+        auto *endpoint = detail->findChild<QQuickItem *>(QStringLiteral("roleConfigEndpoint"));
+        auto *mtuField = detail->findChild<QQuickItem *>(QStringLiteral("roleConfigMtu"));
+        auto *secretField = detail->findChild<QQuickItem *>(QStringLiteral("roleConfigSecret"));
+        auto *save = detail->findChild<QQuickItem *>(QStringLiteral("roleConfigSaveButton"));
+        QVERIFY(endpoint);
+        QVERIFY(mtuField);
+        QVERIFY(secretField);
+        QVERIFY(save);
+        QVERIFY(save->isVisible());
+
+        // BASELINE: the draft adopts the authoritative configured values, and a
+        // clean draft is not a mutation.
+        QTRY_COMPARE_WITH_TIMEOUT(detail->property("draftMtu").toString(), QStringLiteral("1380"), 1000);
+        QCOMPARE(detail->property("configDirty").toBool(), false);
+        QCOMPARE(save->property("enabled").toBool(), false);
+        // The credential field is write-only: it starts empty even though the
+        // role carries a configured key.
+        QCOMPARE(secretField->property("text").toString(), QString());
+
+        // An edit makes the draft dirty and the composite close answer guarded.
+        QVERIFY(mtuField->metaObject()->invokeMethod(mtuField, "textEdited",
+                                                     Q_ARG(QString, QStringLiteral("1400"))));
+        mtuField->setProperty("text", QStringLiteral("1400"));
+        QTRY_COMPARE_WITH_TIMEOUT(detail->property("draftMtu").toString(), QStringLiteral("1400"), 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(save->property("enabled").toBool(), 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->property("closePolicy").toInt() == 0, 1000);
+
+        QMetaObject::invokeMethod(save, "clicked");
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.roles()->roleAt(
+                                      fixture.core.roles()->rowForId(QStringLiteral("primary"))).configuredMtu,
+                                  1400, 2000);
+
+        // The successful edit reset the draft to the new authoritative values,
+        // so the section is clean again and holds no credential.
+        QTRY_COMPARE_WITH_TIMEOUT(detail->property("draftMtu").toString(), QStringLiteral("1400"), 1000);
+        QCOMPARE(detail->property("configDirty").toBool(), false);
+        QCOMPARE(save->property("enabled").toBool(), false);
+        QCOMPARE(secretField->property("text").toString(), QString());
+
+        // A rejected field is named on the core's own field-error surface: the
+        // request-scoped completion carries the field keys.
+        auto *status = detail->findChild<QQuickItem *>(QStringLiteral("roleConfigStatus"));
+        QVERIFY(status);
+        const QString badId = fixture.core.updateRole(
+            QVariantMap{{QStringLiteral("role"), QStringLiteral("primary")},
+                        {QStringLiteral("mtu"), 10}});
+        QVERIFY(!badId.isEmpty());
+        // The fake answers exactly like the core: a failed completion whose
+        // message names the invalid field, and no configuration change.
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.core.lastCommandError().contains(QStringLiteral("mtu")),
+                                 1000);
+        QCOMPARE(fixture.core.roles()->roleAt(
+                     fixture.core.roles()->rowForId(QStringLiteral("primary"))).configuredMtu,
+                 1400);
     }
 
     void roleDrawerEditsMembershipAndRoutes()

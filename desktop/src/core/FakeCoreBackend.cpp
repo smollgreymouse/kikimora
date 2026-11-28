@@ -116,6 +116,13 @@ FakeCoreBackend::FakeCoreBackend(QObject *parent)
     // like the real client's authoritative map.
     for (int row = 0; row < m_roles.rowCount(); ++row)
         m_roleProfiles[m_roles.roleAt(row).id] = m_profiles;
+    // 09G-W5.3: the configured projection exists from the first snapshot, so a
+    // STOPPED role still shows its server/interface/address/MTU.
+    for (int row = 0; row < m_roles.rowCount(); ++row) {
+        auto role = m_roles.roleAt(row);
+        fillConfiguredProjection(role);
+        m_roles.updateRole(row, role);
+    }
 }
 
 QString FakeCoreBackend::platformName() const
@@ -392,13 +399,102 @@ void FakeCoreBackend::finishDisconnectAll()
 
 // 09G-W4.7: the effective default owner advertises the valid composite action
 // instead of the bare disconnect the core is guaranteed to reject.
+QString FakeCoreBackend::updateRole(const QVariantMap &patch)
+{
+    const QString roleId = patch.value(QStringLiteral("role")).toString();
+    const int row = m_roles.rowForId(roleId);
+    if (roleId.isEmpty() || row < 0) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("UpdateRole"), false,
+                                  QStringLiteral("unknown role %1").arg(roleId));
+        return id;
+    }
+    if (refuseIfMutationBlocked(QStringLiteral("UpdateRole"))) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("UpdateRole"), false, m_lastCommandError);
+        return id;
+    }
+    // The fake mirrors the core's fail-closed validation for the fields the UI
+    // actually sends, so a form bug is visible in the UI tests.
+    QVariantMap fieldErrors;
+    auto role = m_roles.roleAt(row);
+    if (patch.contains(QStringLiteral("display_name"))) {
+        const QString value = patch.value(QStringLiteral("display_name")).toString();
+        if (!value.isEmpty() && value.trimmed() != value)
+            fieldErrors.insert(QStringLiteral("display_name"),
+                               QStringLiteral("display name must not start or end with whitespace"));
+        else
+            role.label = value.isEmpty() ? role.id : value;
+    }
+    if (patch.contains(QStringLiteral("mtu"))) {
+        const int mtu = patch.value(QStringLiteral("mtu")).toInt();
+        if (mtu < 576 || mtu > 9000)
+            fieldErrors.insert(QStringLiteral("mtu"), QStringLiteral("mtu must be in range 576..9000"));
+        else
+            role.configuredMtu = mtu;
+    }
+    if (patch.contains(QStringLiteral("address"))) {
+        const QStringList addresses = patch.value(QStringLiteral("address")).toStringList();
+        if (addresses.isEmpty())
+            fieldErrors.insert(QStringLiteral("address"), QStringLiteral("a role needs at least one address"));
+        else
+            role.configuredAddresses = addresses;
+    }
+    QVariantMap protocol = role.configuredProtocol;
+    if (patch.contains(QStringLiteral("awg"))) {
+        const QVariantMap awg = patch.value(QStringLiteral("awg")).toMap();
+        if (awg.contains(QStringLiteral("endpoint")))
+            protocol.insert(QStringLiteral("endpoint"), awg.value(QStringLiteral("endpoint")));
+        if (awg.contains(QStringLiteral("private_key")))
+            protocol.insert(QStringLiteral("private_key_set"), true);
+        if (awg.value(QStringLiteral("clear_preshared_key")).toBool())
+            protocol.insert(QStringLiteral("preshared_key_set"), false);
+    }
+    if (patch.contains(QStringLiteral("openconnect"))) {
+        const QVariantMap oc = patch.value(QStringLiteral("openconnect")).toMap();
+        if (oc.contains(QStringLiteral("gateway")))
+            protocol.insert(QStringLiteral("gateway"), oc.value(QStringLiteral("gateway")));
+        if (oc.contains(QStringLiteral("secret")))
+            protocol.insert(QStringLiteral("secret_configured"), true);
+    }
+    role.configuredProtocol = protocol;
+    if (protocol.contains(QStringLiteral("endpoint")))
+        role.server = protocol.value(QStringLiteral("endpoint")).toString();
+    else if (protocol.contains(QStringLiteral("gateway")))
+        role.server = protocol.value(QStringLiteral("gateway")).toString();
+    role.displayName = role.label;
+    m_roles.updateRole(row, role);
+    syncDefaultOwnerActions();
+
+    const QString id = nextRequestId();
+    if (!fieldErrors.isEmpty()) {
+        // The core's rejection names the invalid fields and leaves the previous
+        // configuration in place; the completion carries the same detail.
+        QStringList details;
+        for (auto it = fieldErrors.begin(); it != fieldErrors.end(); ++it)
+            details.append(QStringLiteral("%1: %2").arg(it.key(), it.value().toString()));
+        m_lastCommandError = QStringLiteral("role %1: %2").arg(roleId, details.join(QStringLiteral("; ")));
+        bumpRevision();
+        emitCommandFinishedQueued(id, QStringLiteral("UpdateRole"), false, m_lastCommandError,
+                                  fieldErrors);
+        return id;
+    }
+    m_commandMessage = QStringLiteral("role %1 configuration applied (simulated)").arg(roleId);
+    bumpRevision();
+    emitCommandFinishedQueued(id, QStringLiteral("UpdateRole"), true, m_commandMessage);
+    return id;
+}
+
 void FakeCoreBackend::syncDefaultOwnerActions()
 {
     // 09G-W5.3: every fake role publishes its configured projection here, which
     // runs after every scenario and every role action.
     for (int row = 0; row < m_roles.rowCount(); ++row) {
         auto role = m_roles.roleAt(row);
+        const QVariantMap protocol = role.configuredProtocol;
         fillConfiguredProjection(role);
+        if (!protocol.isEmpty())
+            role.configuredProtocol = protocol;
         m_roles.updateRole(row, role);
     }
     for (int row = 0; row < m_roles.rowCount(); ++row) {
@@ -557,8 +653,12 @@ void FakeCoreBackend::fillConfiguredProjection(RoleSnapshot &role) const
 {
     role.displayName = role.label;
     role.configuredInterface = role.interfaceName;
-    role.configuredAddresses = {QStringLiteral("10.8.0.2/32")};
-    role.configuredMtu = 1380;
+    // The projection is seeded once; an edit (UpdateRole) then owns the values,
+    // so a later snapshot must not silently revert them.
+    if (role.configuredAddresses.isEmpty())
+        role.configuredAddresses = {QStringLiteral("10.8.0.2/32")};
+    if (role.configuredMtu <= 0)
+        role.configuredMtu = 1380;
     role.configuredProtocol = {
         {QStringLiteral("endpoint"), role.server},
         {QStringLiteral("peer_public_key"), QStringLiteral("peer-key")},

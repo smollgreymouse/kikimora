@@ -14,6 +14,9 @@ ColumnLayout {
     // The edited text is part of the field's contract: a caller that binds a
     // value also needs to read back what the operator typed.
     property alias text: field.text
+    // `edited` covers a completed edit; `textEdited` covers every keystroke, so
+    // a caller can keep a draft in sync while the operator is still typing.
+    signal textEdited(string value)
     signal edited(string value)
 
     spacing: 4
@@ -28,12 +31,23 @@ ColumnLayout {
         id: field
         objectName: "kTextFieldInput"
         Layout.fillWidth: true
+        // `value` is the initial/bound content; a caller that binds it keeps the
+        // displayed text in sync, and an editable field additionally reports
+        // every keystroke through `edited` and the `text` alias.
         text: root.value
         readOnly: root.readOnly
         selectByMouse: true
         Accessible.name: root.label
         onEditingFinished: root.edited(text)
-        onTextChanged: root.value = text
+        // A read-only field mirrors the bound value; an editable one owns its
+        // text so a keystroke is never reverted by the binding it came from.
+        onTextChanged: {
+            if (root.readOnly) {
+                root.value = text
+                return
+            }
+            root.textEdited(text)
+        }
         background: Rectangle {
             radius: KikimoraTheme.radiusSmall
             color: KikimoraTheme.surfaceBase

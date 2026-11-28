@@ -228,6 +228,14 @@ public:
     // 09G-W4.7: the compose action advertised for the effective default owner
     // ("disconnect-and-direct"), which the bare disconnect must not accept.
     Q_INVOKABLE virtual QString disconnectDefaultRole(const QString &roleId) = 0;
+    // 09G-W5.9: the transactional role edit. The patch carries only the fields
+    // the operator changed; the core validates it and either proves the new
+    // configuration on a replacement process or restores the exact old one.
+    Q_INVOKABLE virtual QString updateRole(const QVariantMap &patch) = 0;
+    // The technical id of the role whose configuration is being applied right
+    // now (09G-W5.7); empty means no edit is in flight.
+    Q_PROPERTY(QString roleConfigUpdate READ roleConfigUpdate NOTIFY snapshotChanged)
+    virtual QString roleConfigUpdate() const { return {}; }
     // Write a new tunnel through the core: 09G-W3 the create is live —
     // the role appears in the next authoritative snapshot, stopped and
     // desired=false, with no core restart.

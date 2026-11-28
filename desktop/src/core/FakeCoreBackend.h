@@ -58,6 +58,8 @@ public:
     QString renameProfile(const QString &from, const QString &to) override;
     QString removeProfile(const QString &name, const QString &fallback) override;
     QString disconnectDefaultRole(const QString &roleId) override;
+    QString updateRole(const QVariantMap &patch) override;
+    QString roleConfigUpdate() const override { return m_roleConfigUpdate; }
     QString createTunnel(const QVariantMap &spec) override;
     QString createProfile(const QString &name, const QStringList &roles) override;
     QString setTunnelProfiles(const QString &name, const QStringList &profiles) override;
@@ -108,7 +110,8 @@ public:
                 QStringLiteral("canonical-import-v1"),
                 QStringLiteral("openconnect-create-v1"),
                 QStringLiteral("profile-defaults-v1"),
-                QStringLiteral("profile-crud-v1")};
+                QStringLiteral("profile-crud-v1"),
+                QStringLiteral("role-edit-v1")};
     }
     bool safeToMutate() const override;
     bool safeToDisconnect() const override { return commandChannelReady(); }
@@ -164,6 +167,8 @@ private:
     // a default-route row always has a configured value to render.
     QVariantMap m_profileDefaults;
     bool m_transitionActive = false;
+    // 09G-W5.9: the role whose configuration is being applied.
+    QString m_roleConfigUpdate;
     QString m_transitionFrom;
     QString m_transitionTo;
     QVariantMap m_routingLists{{QStringLiteral("primary"), QString()},

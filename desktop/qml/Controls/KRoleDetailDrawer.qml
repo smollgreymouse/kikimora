@@ -9,6 +9,7 @@ import "../Theme"
 // drawer never infers state.
 ColumnLayout {
     id: root
+    objectName: "roleDetailDrawer"
     property int sectionIndex: 0  // 0 = settings, 1 = routes
     property bool diagnosticsExpanded: false
     // 09G-W2.2: role identity is the stable core id, never a model row.
@@ -123,8 +124,10 @@ ColumnLayout {
     // 09G-W2.5: drafts load from the authoritative state when the drawer
     // opens or changes role (roleId changes), never on every live snapshot.
     onRoleIdChanged: {
+        configDraftInitialized = false
         resetProfileDraft()
         resetRouteDraft()
+        resetConfigDraft()
     }
 
     // The route draft is explicit local state: while it is clean, a snapshot
@@ -136,6 +139,180 @@ ColumnLayout {
 
     function discardRoutes() {
         resetRouteDraft()
+    }
+
+    // A clean config draft follows the authoritative values; a dirty one never
+    // does (09G-W2.8 contract, extended to the configuration section).
+    Connections {
+        target: Core
+        function onSnapshotChanged() {
+            if (!root.configDirty && !root.configBusy)
+                root.resetConfigDraft()
+        }
+    }
+    // The drawer is constructed before its role data arrives: the draft adopts
+    // the first real baseline ONCE per role. Re-adopting on every snapshot would
+    // erase a draft the operator is still typing, and re-adopting after an edit
+    // would make a changed field look clean again.
+    property bool configDraftInitialized: false
+    onRoleDataChanged: {
+        if (root.configDraftInitialized || root.configBusy) return
+        if (!root.roleData || String(root.roleData.roleId || "").length === 0) return
+        root.resetConfigDraft()
+        root.configDraftInitialized = true
+    }
+
+    // --- 09G-W5.9: the config draft ---------------------------------------
+    // The editable connection configuration is explicit local state, like the
+    // route draft: while it is clean a snapshot refreshes its baseline; while
+    // it is dirty the snapshot never overwrites the operator's text.
+    property string configRequestId: ""
+    property string configError: ""
+    property string configMessage: ""
+    property string draftDisplayName: ""
+    property string draftEndpoint: ""
+    property string draftMtu: ""
+    property string draftAddresses: ""
+    // A credential field is write-only: the core reports only whether one is
+    // configured, and an empty draft means "keep the stored one".
+    property string draftSecret: ""
+    property bool draftClearPresharedKey: false
+
+    readonly property bool configSupported: Core.hasCapability("role-edit-v1")
+    readonly property bool configBusy: configRequestId.length > 0
+                              || Core.roleConfigUpdate.length > 0
+
+    function configuredProtocol() {
+        return root.roleData ? (root.roleData.configuredProtocol || {}) : {}
+    }
+    function configuredEndpointValue() {
+        const protocol = root.configuredProtocol()
+        const endpoint = String(protocol.endpoint || protocol.gateway || "")
+        return endpoint
+    }
+    function resetConfigDraft() {
+        const data = root.roleData || {}
+        draftDisplayName = String(data.displayName || data.label || "")
+        draftEndpoint = configuredEndpointValue()
+        draftMtu = String(data.configuredMtu !== undefined && data.configuredMtu > 0
+                          ? data.configuredMtu : "")
+        const addresses = data.configuredAddresses || []
+        draftAddresses = addresses.join(", ")
+        draftSecret = ""
+        draftClearPresharedKey = false
+    }
+
+    readonly property bool configDirty: {
+        const data = root.roleData || {}
+        if (draftDisplayName !== String(data.displayName || data.label || "")) return true
+        if (draftEndpoint !== configuredEndpointValue()) return true
+        if (draftMtu !== String(data.configuredMtu !== undefined && data.configuredMtu > 0
+                                 ? data.configuredMtu : "")) return true
+        if (draftAddresses !== (data.configuredAddresses || []).join(", ")) return true
+        return draftSecret.length > 0 || draftClearPresharedKey
+    }
+
+    // The patch is built from the DIFF only: an unchanged field is omitted, so
+    // the core never rewrites a value the operator did not touch.
+    function buildRolePatch() {
+        var patch = { "role": String(root.roleId || "") }
+        const data = root.roleData || {}
+        const baselineName = String(data.displayName || data.label || "")
+        if (draftDisplayName !== baselineName) patch["display_name"] = draftDisplayName
+        const baselineMtu = String(data.configuredMtu !== undefined && data.configuredMtu > 0
+                                   ? data.configuredMtu : "")
+        if (draftMtu !== baselineMtu) {
+            const parsed = parseInt(draftMtu, 10)
+            patch["mtu"] = isNaN(parsed) ? 0 : parsed
+        }
+        const baselineAddresses = (data.configuredAddresses || []).join(", ")
+        if (draftAddresses !== baselineAddresses) {
+            const list = []
+            const parts = draftAddresses.split(",")
+            for (let i = 0; i < parts.length; ++i) {
+                const value = parts[i].trim()
+                if (value.length > 0) list.push(value)
+            }
+            patch["address"] = list
+        }
+
+        const protocol = String(root.roleData ? root.roleData.protocol : "")
+        const isOpenConnect = protocol === "openconnect"
+        const isVless = protocol === "vless-reality"
+        const baselineEndpoint = configuredEndpointValue()
+        const endpointChanged = draftEndpoint !== baselineEndpoint
+        const secretChanged = draftSecret.length > 0
+
+        if (isOpenConnect) {
+            var oc = {}
+            if (endpointChanged) oc["gateway"] = draftEndpoint
+            if (secretChanged) oc["secret"] = draftSecret
+            if (endpointChanged || secretChanged) patch["openconnect"] = oc
+        } else if (isVless) {
+            var vless = {}
+            if (endpointChanged) vless["endpoint"] = draftEndpoint
+            if (secretChanged) vless["uuid"] = draftSecret
+            if (endpointChanged || secretChanged) patch["vless"] = vless
+        } else {
+            var awg = {}
+            if (endpointChanged) awg["endpoint"] = draftEndpoint
+            if (secretChanged) awg["private_key"] = draftSecret
+            if (draftClearPresharedKey) awg["clear_preshared_key"] = true
+            if (endpointChanged || secretChanged || draftClearPresharedKey) patch["awg"] = awg
+        }
+        return patch
+    }
+
+    function saveRoleConfig() {
+        if (!configSupported || configBusy) return
+        root.configError = ""
+        root.configMessage = ""
+        // 09G-W5.9: an edit that changes nothing is a close, not a command.
+        if (!root.configDirty) {
+            root.configMessage = "Изменений нет"
+            return
+        }
+        const patch = root.buildRolePatch()
+        console.log("KIKI-PATCH", JSON.stringify(patch))
+        root.configRequestId = Core.updateRole(patch)
+    }
+
+    function discardConfig() {
+        resetConfigDraft()
+    }
+
+    // The last known-field list the core reported for this edit, so a rejected
+    // patch can name the exact field instead of a generic failure.
+    property var configFieldErrors: ({})
+
+    // 09G-W2.3/W5.9: exactly one completion per request id. The draft is reset
+    // to the authoritative values only on success — a rejection keeps the
+    // operator's text for correction.
+    Connections {
+        target: Core
+        function onCommandFinished(requestId, method, ok, message, fieldErrors) {
+            if (requestId.length === 0 || requestId !== root.configRequestId) return
+            root.configRequestId = ""
+            root.configFieldErrors = fieldErrors || ({})
+            if (ok) {
+                root.configError = ""
+                root.configMessage = message.length > 0 ? message : "Конфигурация применена"
+                root.resetConfigDraft()
+            } else {
+                root.configMessage = ""
+                root.configError = message.length > 0 ? message
+                                                     : "Ядро отклонило изменение конфигурации."
+            }
+        }
+    }
+
+    function configFieldErrorText() {
+        const keys = Object.keys(root.configFieldErrors || {})
+        if (keys.length === 0) return ""
+        const parts = []
+        for (let i = 0; i < keys.length; ++i)
+            parts.push(String(root.configFieldErrors[keys[i]]))
+        return parts.join("; ")
     }
 
     function val(key, fallback) {
@@ -167,13 +344,15 @@ ColumnLayout {
     readonly property bool routeDirty: normalizedRoutes(routeListEditor.text) !==
                                        normalizedRoutes(Core.routingLists[String(root.roleId || "")] || "")
 
-    // 09G-W2.8: one composite dirty answer for the close policy, the close
-    // button and the discard dialog. W5 adds configDirty to this expression.
-    readonly property bool dirty: root.routeDirty || root.profilesDirty
+    // 09G-W2.8/W5.9: one composite dirty answer for the close policy, the
+    // close button and the discard dialog — routes, profiles and the role
+    // configuration.
+    readonly property bool dirty: root.routeDirty || root.profilesDirty || root.configDirty
 
     // Human-readable list of the sections the operator changed.
     readonly property string dirtySectionsText: {
         const parts = []
+        if (root.configDirty) parts.push("конфигурация роли")
         if (root.routeDirty) parts.push("маршруты")
         if (root.profilesDirty) parts.push("профили роли")
         return parts.join(" и ")
@@ -184,6 +363,7 @@ ColumnLayout {
     function discardAllDrafts() {
         resetProfileDraft()
         resetRouteDraft()
+        resetConfigDraft()
     }
     function routePlural(n, one, few, many) {
         const n10 = n % 10
@@ -324,6 +504,122 @@ ColumnLayout {
             text: root.routeDirty ? "Маршруты •" : "Маршруты"
             primary: root.sectionIndex === 1
             onClicked: root.sectionIndex = 1
+        }
+    }
+
+    // 09G-W5.9: the editable connection configuration. The technical identity
+    // (id, interface, state dir, zone, endpoint policy, profiles) is NOT here:
+    // it is immutable after create, and a change of protocol means a new role.
+    ColumnLayout {
+        id: roleConfigSection
+        Layout.fillWidth: true
+        visible: root.configSupported && root.sectionIndex === 0
+        spacing: 8
+
+        KSectionHeader { text: "Подключение" }
+
+        KTextField {
+            objectName: "roleConfigDisplayName"
+            Layout.fillWidth: true
+            label: "Название роли"
+            readOnly: false
+            value: root.draftDisplayName
+            onEdited: function(text) { root.draftDisplayName = text }
+            onTextEdited: function(text) { root.draftDisplayName = text }
+        }
+
+        KTextField {
+            objectName: "roleConfigEndpoint"
+            Layout.fillWidth: true
+            label: "Сервер"
+            readOnly: false
+            value: root.draftEndpoint
+            onEdited: function(text) { root.draftEndpoint = text }
+            onTextEdited: function(text) { root.draftEndpoint = text }
+        }
+
+        KTextField {
+            objectName: "roleConfigMtu"
+            Layout.fillWidth: true
+            label: "MTU"
+            readOnly: false
+            value: root.draftMtu
+            onEdited: function(text) { root.draftMtu = text }
+            onTextEdited: function(text) { root.draftMtu = text }
+        }
+
+        KTextField {
+            objectName: "roleConfigAddresses"
+            Layout.fillWidth: true
+            label: "Адреса (через запятую)"
+            readOnly: false
+            value: root.draftAddresses
+            onEdited: function(text) { root.draftAddresses = text }
+            onTextEdited: function(text) { root.draftAddresses = text }
+        }
+
+        KTextField {
+            objectName: "roleConfigSecret"
+            Layout.fillWidth: true
+            // A credential is write-only: the core never returns it, and an
+            // empty field keeps the stored one.
+            label: root.roleData && String(root.roleData.protocol) === "openconnect"
+                   ? "Новый пароль (пусто — оставить текущий)"
+                   : "Новый ключ (пусто — оставить текущий)"
+            readOnly: false
+            echoMode: TextInput.Password
+            value: root.draftSecret
+            onEdited: function(text) { root.draftSecret = text }
+            onTextEdited: function(text) { root.draftSecret = text }
+        }
+
+        KCheckRow {
+            objectName: "roleConfigClearPsk"
+            Layout.fillWidth: true
+            visible: root.roleData && String(root.roleData.protocol) === "amneziawg2"
+            label: "Удалить предобщий ключ"
+            checked: root.draftClearPresharedKey
+            onToggled: function(value) { root.draftClearPresharedKey = value }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            KButton {
+                objectName: "roleConfigSaveButton"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 40
+                text: root.configDirty ? "Применить •" : "Применить"
+                primary: true
+                enabled: Core.safeToMutate && !root.configBusy && root.configDirty
+                onClicked: root.saveRoleConfig()
+            }
+            KButton {
+                objectName: "roleConfigDiscardButton"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 40
+                text: "Отменить"
+                enabled: root.configDirty && !root.configBusy
+                onClicked: root.discardConfig()
+            }
+        }
+
+        Text {
+            objectName: "roleConfigStatus"
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: {
+                if (root.configError.length > 0) {
+                    const fieldText = root.configFieldErrorText()
+                    return fieldText.length > 0 ? root.configError + ": " + fieldText
+                                                : root.configError
+                }
+                return root.configMessage
+            }
+            color: root.configError.length > 0 ? KikimoraTheme.error : KikimoraTheme.textSecondary
+            font.pixelSize: 11
+            wrapMode: Text.WordWrap
         }
     }
 
