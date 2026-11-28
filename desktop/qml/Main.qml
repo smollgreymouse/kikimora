@@ -344,9 +344,12 @@ ApplicationWindow {
                                                 state: String(roleDelegate.snapshot.state || "")
                                                 stateText: String(roleDelegate.snapshot.stateText || "")
                                                 onOpenRequested: {
-                                                    // 09G-W2.5: the drawer is addressed by the stable role id
-                                                    // and re-resolves its live data itself.
+                                                    // 09G-W2.2: the drawer is addressed by the stable role
+                                                    // id; the live role data stays the model's
+                                                    // authoritative snapshot until W2.5 replaces it with
+                                                    // the drawer's own live re-resolution.
                                                     roleDrawer.roleId = String(roleDelegate.snapshot.roleId || "")
+                                                    roleDrawer.roleData = Core.roles.get(roleDelegate.sourceIndex)
                                                     roleDrawer.open()
                                                 }
                                             }

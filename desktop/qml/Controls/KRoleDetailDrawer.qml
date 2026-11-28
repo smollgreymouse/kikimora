@@ -33,8 +33,9 @@ ColumnLayout {
     }
 
     function savedProfiles() {
+        // 09G-W2.3: membership is keyed by the stable role id, not the label.
         const revision = Core.revision
-        const names = Core.profilesForRole(String(root.roleData.label || "")) || []
+        const names = Core.profilesForRole(String(root.roleId || "")) || []
         return names.filter(function(name) { return name !== "default" })
     }
 
@@ -61,7 +62,8 @@ ColumnLayout {
     Component.onCompleted: resetProfileDraft()
 
     function discardRoutes() {
-        routeListEditor.text = Core.routingLists[String(root.roleData.label || "")] || ""
+        // 09G-W2.3: the routing list is keyed by the stable role id.
+        routeListEditor.text = Core.routingLists[String(root.roleId || "")] || ""
     }
 
     function val(key, fallback) {
@@ -91,7 +93,7 @@ ColumnLayout {
         return out.join("\n")
     }
     readonly property bool routeDirty: normalizedRoutes(routeListEditor.text) !==
-                                       normalizedRoutes(Core.routingLists[String(root.roleData.label || "")] || "")
+                                       normalizedRoutes(Core.routingLists[String(root.roleId || "")] || "")
     function routePlural(n, one, few, many) {
         const n10 = n % 10
         const n100 = n % 100
@@ -276,7 +278,7 @@ ColumnLayout {
             Layout.fillWidth: true
             text: "Сохранить профили"
             enabled: root.profilesDirty && Core.safeToMutate
-            onClicked: Core.setTunnelProfiles(String(root.roleData.label || ""),
+            onClicked: Core.setTunnelProfiles(String(root.roleId || ""),
                                               root.draftProfiles.length > 0
                                                   ? root.draftProfiles : ["default"])
         }
@@ -327,7 +329,8 @@ ColumnLayout {
                 objectName: "roleRemoveConfirmButton"
                 text: "Удалить"
                 onClicked: {
-                    Core.removeTunnel(String(root.roleData.label || ""))
+                    // 09G-W2.3: the removal addresses the stable role id.
+                    Core.removeTunnel(String(root.roleId || ""))
                     roleRemoveDialog.accept()
                 }
             }
@@ -369,7 +372,7 @@ ColumnLayout {
                     color: KikimoraTheme.textPrimary
                     placeholderTextColor: KikimoraTheme.textSecondary
                     selectionColor: KikimoraTheme.accent
-                    text: Core.routingLists[String(root.roleData.label || "")] || ""
+                    text: Core.routingLists[String(root.roleId || "")] || ""
                 }
             }
         }
@@ -404,7 +407,7 @@ ColumnLayout {
                 text: "\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c"
                 primary: true
                 enabled: root.routeDirty && root.routeInvalid() === 0 && Core.safeToMutate
-                onClicked: Core.saveRoutingList(String(root.roleData.label || ""), routeListEditor.text)
+                onClicked: Core.saveRoutingList(String(root.roleId || ""), routeListEditor.text)
             }
 
             Text {
@@ -625,7 +628,8 @@ ColumnLayout {
     Connections {
         target: Core
         function onSnapshotChanged() {
-            const stored = Core.routingLists[String(root.roleData.label || "")] || ""
+            // 09G-W2.3: the routing list is keyed by the stable role id.
+            const stored = Core.routingLists[String(root.roleId || "")] || ""
             if (!root.routeDirty && routeListEditor.text !== stored)
                 routeListEditor.text = stored
         }

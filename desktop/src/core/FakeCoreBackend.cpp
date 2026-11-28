@@ -652,9 +652,11 @@ QStringList FakeCoreBackend::roleLabels() const
 
 QVariantMap FakeCoreBackend::routingLists() const
 {
+	// 09G-W2.3: keyed by the stable role id, like the real core's lists —
+	// the display label is UI-side only.
 	QVariantMap lists;
 	for (int row = 0; row < m_roles.rowCount(); ++row)
-		lists.insert(m_roles.roleAt(row).label, QString());
+		lists.insert(m_roles.roleAt(row).id, QString());
 	lists.insert(QStringLiteral("bypass"), QString());
 	for (auto it = m_routingLists.cbegin(); it != m_routingLists.cend(); ++it)
 		lists.insert(it.key(), it.value());
