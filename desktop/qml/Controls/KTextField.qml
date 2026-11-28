@@ -11,6 +11,9 @@ ColumnLayout {
     property string value: ""
     property bool readOnly: true
     property alias echoMode: field.echoMode
+    // The edited text is part of the field's contract: a caller that binds a
+    // value also needs to read back what the operator typed.
+    property alias text: field.text
     signal edited(string value)
 
     spacing: 4

@@ -260,7 +260,13 @@ ApplicationWindow {
                                     // core-confirmed value until the switch
                                     // completes; it is disabled while the
                                     // request is in flight.
+                                    // 09G-W4.8: one user selection is ONE core
+                                    // operation. While the composition transition
+                                    // is active the selector is disabled: the core
+                                    // rejects every other policy mutation and the
+                                    // pending switch owns the decision.
                                     enabled: Core.safeToMutate
+                                             && !Core.compositionTransitionActive
                                              && window.profileSwitchRequestId.length === 0
                                     currentIndex: Math.max(0, Core.profiles.indexOf(Core.activeProfile))
                                     onActivated: function(index) {
@@ -277,6 +283,25 @@ ApplicationWindow {
                                     enabled: Core.safeToMutate
                                     onClicked: createProfileDialog.open()
                                 }
+                            }
+                            // 09G-W4.8: the live switch progress. The core
+                            // publishes the non-secret from/to names, so the
+                            // operator sees which way the switch is going
+                            // instead of a frozen selector.
+                            Text {
+                                objectName: "profileTransitionBanner"
+                                Layout.fillWidth: true
+                                visible: Core.compositionTransitionActive
+                                text: "Переключение профиля "
+                                      + (Core.profileTransitionFrom.length > 0
+                                         ? Core.profileTransitionFrom : Core.activeProfile)
+                                      + " → "
+                                      + (Core.profileTransitionTo.length > 0
+                                         ? Core.profileTransitionTo : "…")
+                                      + "…"
+                                color: KikimoraTheme.textSecondary
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
                             }
                             Text {
                                 objectName: "profileSwitchError"
@@ -349,6 +374,33 @@ ApplicationWindow {
                                     return labels
                                 }
 
+                                // 09G-W4.8: the default-route preference stores the
+                                // STABLE role id, never the display label, and the
+                                // connected subset is what the active profile may use.
+                                function visibleRoleIds() {
+                                    const tick = Core.revision
+                                    const ids = []
+                                    for (let i = 0; i < visibleSourceRows.length; ++i) {
+                                        const role = Core.roles.get(visibleSourceRows[i])
+                                        if (role && role.roleId)
+                                            ids.push(String(role.roleId))
+                                    }
+                                    return ids
+                                }
+
+                                function connectedRoleIds() {
+                                    const tick = Core.revision
+                                    const ids = []
+                                    for (let i = 0; i < visibleSourceRows.length; ++i) {
+                                        const role = Core.roles.get(visibleSourceRows[i])
+                                        if (!role || !role.roleId) continue
+                                        const state = String(role.state || "")
+                                        if (state !== "Stopped" && state !== "Failed")
+                                            ids.push(String(role.roleId))
+                                    }
+                                    return ids
+                                }
+
                                 delegate: Item {
                                     id: roleDelegate
                                     required property var modelData
@@ -391,15 +443,25 @@ ApplicationWindow {
                                         anchors.fill: parent
                                         visible: roleDelegate.sourceIndex < 0
                                         roleLabels: roleList.visibleRoleLabels()
-                                        mode: Core.bypassMode
+                                        // 09G-W4.8: the row edits the
+                                        // CONFIGURED preference of this
+                                        // profile, not the global effective
+                                        // owner. Both values are NOTIFY-backed
+                                        // properties: a QML binding over an
+                                        // invokable is evaluated once and would
+                                        // never follow a later snapshot.
+                                        roleIds: Core.activeProfileRoleIds
+                                        profile: Core.activeProfile
+                                        connectedRoleIds: Core.activeProfileConnectedRoleIds
+                                        mode: Core.activeProfileDefault
                                         mutationAllowed: Core.safeToMutate
                                         onModeSelected: function(mode) {
-                                            // 09G-W2.6: the row owns its
+                                            // 09G-W2.6/W4.8: the row owns its
                                             // pending/error state and the
-                                            // displayed rule stays the
-                                            // core-confirmed bypass mode.
+                                            // displayed preference stays the
+                                            // core-confirmed value.
                                             defaultRouteRow.pendingRequestId =
-                                                    Core.setBypassMode(mode)
+                                                    Core.setProfileDefault(Core.activeProfile, mode)
                                         }
                                     }
                                 }

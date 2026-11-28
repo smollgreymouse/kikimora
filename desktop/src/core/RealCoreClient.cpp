@@ -213,6 +213,9 @@ bool RealCoreClient::commandChannelReady() const
 
 bool RealCoreClient::safeToMutate() const
 {
+    // 09G-W4.8: a profile switch owns the composition while it runs; the core
+    // rejects every other policy mutation, so the UI must not offer one.
+    if (m_compositionTransitionActive) return false;
     return commandChannelReady() && (!m_managedMode || m_routeAuthorityReady);
 }
 
@@ -236,6 +239,14 @@ RealCoreClient::CommandClass RealCoreClient::commandClass(const QString &method)
         {QStringLiteral("RemoveTunnel"), CommandClass::Mutate},
         {QStringLiteral("SetRoutingList"), CommandClass::Mutate},
         {QStringLiteral("SetBypassMode"), CommandClass::Mutate},
+        // 09G-W4.8: the profile lifecycle and the per-profile default policy.
+        // DisconnectDefaultRole is Mutate, not Disconnect: it changes the
+        // default-route policy before the disconnect, so it needs the stricter
+        // safeToMutate gate.
+        {QStringLiteral("SetProfileDefault"), CommandClass::Mutate},
+        {QStringLiteral("RenameProfile"), CommandClass::Mutate},
+        {QStringLiteral("RemoveProfile"), CommandClass::Mutate},
+        {QStringLiteral("DisconnectDefaultRole"), CommandClass::Mutate},
         {QStringLiteral("SetRoleIPv6"), CommandClass::Mutate},
         // 09G-W3.8: no product mutation may fall through to Channel.
         {QStringLiteral("ImportTunnel"), CommandClass::Mutate},
@@ -541,6 +552,45 @@ QString RealCoreClient::setActiveProfile(const QString &name)
     // round-trips.
     return sendMutation(QStringLiteral("SetActiveProfile"),
                         {{QStringLiteral("profile"), name}});
+}
+
+QString RealCoreClient::setProfileDefault(const QString &profile, const QString &mode)
+{
+    if (profile.isEmpty() || mode.isEmpty())
+        return {};
+    // 09G-W4.8: no local preference change — the row follows the authoritative
+    // profile_defaults of the next snapshot, exactly like the profile selector.
+    return sendMutation(QStringLiteral("SetProfileDefault"),
+                        {{QStringLiteral("profile"), profile}, {QStringLiteral("mode"), mode}});
+}
+
+QString RealCoreClient::renameProfile(const QString &from, const QString &to)
+{
+    if (from.isEmpty() || to.isEmpty())
+        return {};
+    return sendMutation(QStringLiteral("RenameProfile"),
+                        {{QStringLiteral("profile"), from}, {QStringLiteral("new_profile"), to}});
+}
+
+QString RealCoreClient::removeProfile(const QString &name, const QString &fallback)
+{
+    if (name.isEmpty())
+        return {};
+    QJsonObject params{{QStringLiteral("profile"), name}};
+    // The core requires a fallback ONLY for the active profile (it switches
+    // first); an inactive removal must not carry one, so the request shape
+    // states exactly what the operator chose.
+    if (!fallback.isEmpty())
+        params.insert(QStringLiteral("fallback_profile"), fallback);
+    return sendMutation(QStringLiteral("RemoveProfile"), params);
+}
+
+QString RealCoreClient::disconnectDefaultRole(const QString &roleId)
+{
+    if (roleId.isEmpty())
+        return {};
+    return sendMutation(QStringLiteral("DisconnectDefaultRole"),
+                        {{QStringLiteral("role"), roleId}});
 }
 
 void RealCoreClient::connectToCore()
@@ -867,6 +917,30 @@ void RealCoreClient::handleSnapshot(const QJsonObject &snapshot, bool streamed, 
         snapshot.value(QStringLiteral("mode_transition_id_fingerprint")).toString();
     m_routeAuthorityReady = snapshot.value(QStringLiteral("route_authority_ready")).toBool(false);
     m_routeAuthorityError = snapshot.value(QStringLiteral("route_authority_error")).toString();
+    // 09G-W4.8: the per-profile default preference and the live switch token.
+    // Both are core truth; the UI renders them and never derives a preference
+    // from the effective bypass owner.
+    m_profileDefaults = snapshot.value(QStringLiteral("profile_defaults")).toObject().toVariantMap();
+    const QJsonObject transition = snapshot.value(QStringLiteral("composition_transition")).toObject();
+    m_compositionTransitionActive = transition.value(QStringLiteral("active")).toBool(false);
+    m_compositionTransitionKind = transition.value(QStringLiteral("kind")).toString();
+    m_compositionTransitionFrom = transition.value(QStringLiteral("from")).toString();
+    m_compositionTransitionTo = transition.value(QStringLiteral("to")).toString();
+    // The active profile's stable role ids and the connected subset, so the
+    // default-route row binds to ids and never to a display label (09G-W4.8).
+    m_activeProfileRoleIds.clear();
+    m_activeProfileConnectedRoleIds.clear();
+    for (const QJsonValue &value : snapshot.value(QStringLiteral("roles")).toArray()) {
+        const QJsonObject role = value.toObject();
+        const QString id = role.value(QStringLiteral("id")).toString();
+        if (id.isEmpty()) continue;
+        const QStringList profiles = role.value(QStringLiteral("profiles")).toVariant().toStringList();
+        if (!profiles.isEmpty() && !profiles.contains(m_activeProfile)) continue;
+        m_activeProfileRoleIds.append(id);
+        const QString state = role.value(QStringLiteral("state")).toString();
+        if (state != QStringLiteral("Stopped") && state != QStringLiteral("Failed"))
+            m_activeProfileConnectedRoleIds.append(id);
+    }
     // This snapshot completes the handshake on the current connection: the
     // channel becomes actionable here, and a transport error from the dead
     // previous connection is resolved. Streamed pushes take the same path for

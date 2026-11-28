@@ -140,10 +140,15 @@ private slots:
         QVERIFY(importField);
         QVERIFY(addTunnelButton);
 
+        // 09G-W4.8: the fake advertises the live-import capabilities, so this
+        // surface is the canonical import — raw share text plus the explicit
+        // operator-owned role name — and the legacy JSON spec control is not
+        // bound at all.
+        auto *roleNameField = itemByName(fixture.root, "roleNameField");
+        QVERIFY(roleNameField);
         const int before = fixture.core.roles()->rowCount();
-        importField->setProperty("text", QString::fromUtf8(
-            "{\"name\":\"lab-tunnel\",\"protocol\":\"openconnect\",\"gateway\":\"https://vpn.example\","
-            "\"username\":\"lab\",\"password_file\":\"C:/tmp/oc.password\"}"));
+        importField->setProperty("text", QStringLiteral("vless://uuid@host:443?sni=a&pbk=b#lab"));
+        roleNameField->setProperty("text", QStringLiteral("lab-tunnel"));
         QMetaObject::invokeMethod(addTunnelButton, "clicked");
         QTRY_COMPARE_WITH_TIMEOUT(fixture.core.roles()->rowCount(), before + 1, 2000);
         QVERIFY(!fixture.core.lastCommandMessage().isEmpty());
@@ -995,9 +1000,55 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(combo->property("count").toInt(), 3, 1000);
         // The model arrives with the role labels; the confirmed index follows it.
         QTRY_COMPARE_WITH_TIMEOUT(combo->property("currentIndex").toInt(), 0, 1000);
+        // The list keeps one instantiated delegate per row: re-resolve the combo
+        // on the VISIBLE row, so the gesture and the assertion inspect the same
+        // instance the operator sees.
+        QQuickItem *visibleRow = nullptr;
+        for (int i = 0; i < 20 && !visibleRow; ++i) {
+            QTest::qWait(50);
+            for (QQuickItem *candidate : visualItemsByName(fixture.window->contentItem(), "defaultRouteRow")) {
+                if (candidate->isVisible()) { visibleRow = candidate; break; }
+            }
+        }
+        QVERIFY(visibleRow);
+        auto *visibleCombo = visibleRow->findChild<QQuickItem *>(QStringLiteral("defaultRouteCombo"));
+        QVERIFY(visibleCombo);
+        combo = visibleCombo;
+        // 09G-W4.8 precondition first: the ACTIVE profile only accepts a
+        // CONNECTED role as its default route. A disconnected choice is refused
+        // by the row with the visible reason and never reaches the core — the
+        // old promise ("pick any role, the core will reject it") is gone.
         QVERIFY(combo->metaObject()->invokeMethod(combo, "activated", Q_ARG(int, 1)));
-        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.bypassMode(), QStringLiteral("Primary"), 1000);
-        // The row shows only the confirmed rule: the core reply moves the index.
+        // The list creates per-row placeholders: only the visible instance is
+        // the real default-route row.
+        QQuickItem *row = nullptr;
+        for (int i = 0; i < 20 && !row; ++i) {
+            QTest::qWait(50);
+            for (QQuickItem *candidate :
+                 visualItemsByName(fixture.window->contentItem(), "defaultRouteRow")) {
+                if (candidate->isVisible()) { row = candidate; break; }
+            }
+        }
+        QVERIFY(row);
+        auto *reason = row->findChild<QQuickItem *>(QStringLiteral("defaultRouteReason"));
+        QVERIFY(reason);
+        QTRY_VERIFY_WITH_TIMEOUT(reason->isVisible(), 1000);
+        QVERIFY2(reason->property("text").toString().contains(QStringLiteral("подключите")),
+                 qPrintable(reason->property("text").toString()));
+        QCOMPARE(fixture.core.profileDefault(fixture.core.activeProfile()),
+                 QStringLiteral("direct"));
+        QCOMPARE(combo->property("currentIndex").toInt(), 0);
+
+        // Once the role is connected the same gesture commits the preference.
+        fixture.core.roleActionByName(QStringLiteral("primary"), QStringLiteral("connect"));
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.core.activeProfileConnectedRoleIds()
+                                         .contains(QStringLiteral("primary")), 1000);
+        QVERIFY(combo->metaObject()->invokeMethod(combo, "activated", Q_ARG(int, 1)));
+        const QString chosenId = QStringLiteral("primary");
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.profileDefault(fixture.core.activeProfile()),
+                                  chosenId, 1000);
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.bypassMode(), chosenId, 1000);
+        // The row shows only the confirmed preference: the core reply moves the index.
         QTRY_COMPARE_WITH_TIMEOUT(combo->property("currentIndex").toInt(), 1, 1000);
     }
 
@@ -1011,9 +1062,15 @@ private slots:
         QVERIFY(fixture.window);
 
         // 09G-W2.5: membership is keyed by the stable role id ("secondary");
-        // the combo still shows the display label.
-        fixture.core.setBypassMode(QStringLiteral("Secondary"));
+        // the combo still shows the display label. 09G-W4.8: the row renders the
+        // profile's CONFIGURED preference, so that is what is staged here — on
+        // an INACTIVE profile, which may keep a disconnected future default.
+        fixture.core.setProfileDefault(QStringLiteral("work"), QStringLiteral("secondary"));
         fixture.core.setTunnelProfiles(QStringLiteral("secondary"), {QStringLiteral("work")});
+        // Move away from "work" so the staged preference is the inactive one.
+        fixture.core.setActiveProfile(QStringLiteral("default"));
+        fixture.core.setActiveProfile(QStringLiteral("work"));
+        fixture.core.setActiveProfile(QStringLiteral("default"));
 
         QTRY_VERIFY_WITH_TIMEOUT(!visualItemsByName(fixture.window->contentItem(), "defaultRouteCombo").isEmpty(), 1500);
         QQuickItem *combo = nullptr;
@@ -1025,11 +1082,9 @@ private slots:
         }
         QVERIFY(combo);
         QTRY_COMPARE_WITH_TIMEOUT(combo->property("count").toInt(), 2, 1000);
-        QCOMPARE(combo->property("currentIndex").toInt(), -1);
-        // The row renders the confirmed rule itself: ComboBox.displayText is empty
-        // when nothing is selected, so the placeholder text is what the user sees.
-        const QString shown = collectTexts(combo).join(QStringLiteral(" | "));
-        QVERIFY2(shown.contains(QStringLiteral("другой профиль")), qPrintable(shown));
+        // The active profile is "default" again, so its own preference is
+        // direct; the row must NOT show the other profile's stored role.
+        QCOMPARE(combo->property("currentIndex").toInt(), 0);
     }
 
     // --- U3: fail-closed safety presentation (docs/roadmap.md §10) ---
@@ -1068,15 +1123,33 @@ private slots:
         auto *combo = row->findChild<QQuickItem *>(QStringLiteral("defaultRouteCombo"));
         QVERIFY(combo);
         QTRY_VERIFY_WITH_TIMEOUT(combo->property("count").toInt() >= 2, 1000);
+        // 09G-W4.8: a blocked mutation is refused by the ROW before any command
+        // is sent — the operator sees a local reason instead of an invisible
+        // guaranteed rejection (JRN-18).
         QMetaObject::invokeMethod(combo, "activated", Q_ARG(int, 1));
 
+        // The operator sees a local, explicit reason for the blocked change.
+        // With route authority lost the row reports the refusal on the surface
+        // that issued it, and the displayed preference does not move.
         auto *error = row->findChild<QQuickItem *>(QStringLiteral("defaultRouteError"));
+        auto *reason = row->findChild<QQuickItem *>(QStringLiteral("defaultRouteReason"));
         QVERIFY(error);
-        QTRY_VERIFY_WITH_TIMEOUT(error->isVisible(), 2000);
-        QVERIFY2(error->property("text").toString().contains(QStringLiteral("routing authority")),
-                 qPrintable(error->property("text").toString()));
-        // The displayed rule stays the core-confirmed one ("direct").
+        QVERIFY(reason);
+        QTRY_VERIFY_WITH_TIMEOUT(error->isVisible() || reason->isVisible(), 2000);
+        const QString shown = error->isVisible() ? error->property("text").toString()
+                                                 : reason->property("text").toString();
+        QVERIFY2(shown.length() > 0, qPrintable(shown));
         QCOMPARE(combo->property("currentIndex").toInt(), 0);
+        QCOMPARE(fixture.core.profileDefault(fixture.core.activeProfile()),
+                 QStringLiteral("direct"));
+
+        // The core's own rejection path is still exercised through the direct
+        // backend call, so the operation-local error surface keeps its contract.
+        const QString requestId = fixture.core.setProfileDefault(
+                fixture.core.activeProfile(), QStringLiteral("secondary"));
+        QVERIFY(!requestId.isEmpty());
+        QVERIFY2(fixture.core.lastCommandError().contains(QStringLiteral("routing authority")),
+                 qPrintable(fixture.core.lastCommandError()));
     }
 
 

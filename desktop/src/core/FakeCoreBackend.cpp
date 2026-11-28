@@ -24,6 +24,9 @@ QStringList actionsForState(const QString &state)
 RoleSnapshot withActions(RoleSnapshot role)
 {
     role.availableActions = actionsForState(role.state);
+    // NOTE: the caller marks the effective default owner after this helper runs
+    // (FakeCoreBackend::applyScenario/roleActionByName), because the owner is
+    // backend state, not role state.
     const bool ready = role.state == QStringLiteral("Ready");
     role.routeReady = ready;
     role.interfaceIndex = 5;
@@ -191,6 +194,9 @@ bool FakeCoreBackend::commandChannelReady() const
 
 bool FakeCoreBackend::safeToMutate() const
 {
+    // 09G-W4.8: a profile switch owns the composition while it runs; the core
+    // rejects every other policy mutation, so the UI must not offer one.
+    if (m_transitionActive) return false;
     return commandChannelReady() && (!m_managedMode || m_routeAuthorityReady);
 }
 
@@ -379,8 +385,32 @@ void FakeCoreBackend::finishDisconnectAll()
         role.parkedRoutes = 0;
         m_roles.updateRole(i, withActions(role));
     }
+    syncDefaultOwnerActions();
     m_aggregateState = QStringLiteral("Stopped");
     bumpRevision();
+}
+
+// 09G-W4.7: the effective default owner advertises the valid composite action
+// instead of the bare disconnect the core is guaranteed to reject.
+void FakeCoreBackend::syncDefaultOwnerActions()
+{
+    for (int row = 0; row < m_roles.rowCount(); ++row) {
+        auto role = m_roles.roleAt(row);
+        QStringList actions;
+        for (const QString &action : role.availableActions) {
+            if (action == QStringLiteral("disconnect") && role.id == m_bypassMode && m_bypassMode != QStringLiteral("direct"))
+                actions.append(QStringLiteral("disconnect-and-direct"));
+            else
+                actions.append(action);
+        }
+        if (role.id == m_bypassMode && m_bypassMode != QStringLiteral("direct")
+            && !actions.contains(QStringLiteral("disconnect-and-direct")))
+            actions.append(QStringLiteral("disconnect-and-direct"));
+        if (role.availableActions != actions) {
+            role.availableActions = actions;
+            m_roles.updateRole(row, role);
+        }
+    }
 }
 
 QString FakeCoreBackend::roleAction(const QString &roleId)
@@ -400,6 +430,11 @@ QString FakeCoreBackend::roleActionByName(const QString &roleId, const QString &
     auto role = m_roles.roleAt(row);
     if (role.id != roleId)
         return {};
+    if (action == QStringLiteral("disconnect-and-direct")) {
+        // 09G-W4.7: the composite action requires the stricter mutation gate,
+        // because it changes the default-route policy before disconnecting.
+        return disconnectDefaultRole(roleId);
+    }
     if (action == QStringLiteral("disconnect")) {
         if (refuseIfDisconnectBlocked(QStringLiteral("DisconnectRole"))) return roleId;
     } else if (action == QStringLiteral("connect") || action == QStringLiteral("retry")
@@ -476,6 +511,172 @@ QString FakeCoreBackend::setActiveProfile(const QString &name)
     const QString id = nextRequestId();
     emitCommandFinishedQueued(id, QStringLiteral("SetActiveProfile"), true,
                               QStringLiteral("active profile: %1 (simulated)").arg(name));
+    return id;
+}
+
+// 09G-W4.8: the active profile's roles as stable ids, plus the connected
+// subset the active profile may use as its default route.
+QStringList FakeCoreBackend::activeProfileRoleIds() const
+{
+    QStringList ids;
+    for (int row = 0; row < m_roles.rowCount(); ++row) {
+        const auto role = m_roles.roleAt(row);
+        if (role.id.isEmpty()) continue;
+        const QStringList membership = m_roleProfiles.value(role.id);
+        if (!membership.isEmpty() && !membership.contains(m_activeProfile)) continue;
+        ids.append(role.id);
+    }
+    return ids;
+}
+
+QStringList FakeCoreBackend::activeProfileConnectedRoleIds() const
+{
+    QStringList ids;
+    for (int row = 0; row < m_roles.rowCount(); ++row) {
+        const auto role = m_roles.roleAt(row);
+        if (role.id.isEmpty()) continue;
+        const QStringList membership = m_roleProfiles.value(role.id);
+        if (!membership.isEmpty() && !membership.contains(m_activeProfile)) continue;
+        if (role.state == QStringLiteral("Stopped") || role.state == QStringLiteral("Failed"))
+            continue;
+        ids.append(role.id);
+    }
+    return ids;
+}
+
+QString FakeCoreBackend::setProfileDefault(const QString &profile, const QString &mode)
+{
+    const QString target = mode.isEmpty() ? QStringLiteral("direct") : mode;
+    if (refuseIfMutationBlocked(QStringLiteral("SetProfileDefault"))) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("SetProfileDefault"), false, m_lastCommandError);
+        return id;
+    }
+    if (!m_profiles.contains(profile)) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("SetProfileDefault"), false,
+                                  QStringLiteral("profile %1 does not exist").arg(profile));
+        return id;
+    }
+    // The core's rule, mirrored: the ACTIVE profile commits the effective
+    // owner and therefore needs the role connected; an INACTIVE profile stores
+    // a future preference even for a disconnected role.
+    const bool active = profile == m_activeProfile;
+    if (target != QStringLiteral("direct")) {
+        const int row = m_roles.rowForId(target);
+        if (row < 0 || m_roles.roleAt(row).id != target) {
+            const QString id = nextRequestId();
+            emitCommandFinishedQueued(id, QStringLiteral("SetProfileDefault"), false,
+                                      QStringLiteral("unknown role %1").arg(target));
+            return id;
+        }
+        if (active && m_roles.roleAt(row).state == QStringLiteral("Stopped")) {
+            const QString id = nextRequestId();
+            emitCommandFinishedQueued(id, QStringLiteral("SetProfileDefault"), false,
+                                      QStringLiteral("role %1 is disconnected; connect it before making it the global default route").arg(target));
+            return id;
+        }
+    }
+    m_profileDefaults.insert(profile, target);
+    if (active)
+        m_bypassMode = target;
+    m_commandMessage = QStringLiteral("profile %1 default route: %2 (simulated)").arg(profile, target);
+    bumpRevision();
+    const QString id = nextRequestId();
+    emitCommandFinishedQueued(id, QStringLiteral("SetProfileDefault"), true, m_commandMessage);
+    return id;
+}
+
+QString FakeCoreBackend::renameProfile(const QString &from, const QString &to)
+{
+    if (refuseIfMutationBlocked(QStringLiteral("RenameProfile"))) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("RenameProfile"), false, m_lastCommandError);
+        return id;
+    }
+    if (from == QStringLiteral("default") || !m_profiles.contains(from) || m_profiles.contains(to)) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("RenameProfile"), false,
+                                  QStringLiteral("profile %1 cannot be renamed to %2").arg(from, to));
+        return id;
+    }
+    m_profiles.replaceInStrings(from, to);
+    if (m_activeProfile == from)
+        m_activeProfile = to;
+    if (m_profileDefaults.contains(from)) {
+        const QVariant value = m_profileDefaults.take(from);
+        m_profileDefaults.insert(to, value);
+    }
+    for (auto it = m_roleProfiles.begin(); it != m_roleProfiles.end(); ++it)
+        it.value().replaceInStrings(from, to);
+    m_commandMessage = QStringLiteral("profile %1 renamed to %2 (simulated)").arg(from, to);
+    bumpRevision();
+    const QString id = nextRequestId();
+    emitCommandFinishedQueued(id, QStringLiteral("RenameProfile"), true, m_commandMessage);
+    return id;
+}
+
+QString FakeCoreBackend::removeProfile(const QString &name, const QString &fallback)
+{
+    if (refuseIfMutationBlocked(QStringLiteral("RemoveProfile"))) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("RemoveProfile"), false, m_lastCommandError);
+        return id;
+    }
+    if (name == QStringLiteral("default") || !m_profiles.contains(name)) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("RemoveProfile"), false,
+                                  QStringLiteral("profile %1 cannot be removed").arg(name));
+        return id;
+    }
+    if (m_activeProfile == name) {
+        if (fallback.isEmpty() || fallback == name || !m_profiles.contains(fallback)) {
+            const QString id = nextRequestId();
+            emitCommandFinishedQueued(id, QStringLiteral("RemoveProfile"), false,
+                                      QStringLiteral("removing the active profile %1 requires an existing fallback profile").arg(name));
+            return id;
+        }
+        // The core switches FIRST; the fake mirrors that order so the UI can
+        // never observe the removed profile as active.
+        m_activeProfile = fallback;
+    }
+    m_profiles.removeAll(name);
+    m_profileDefaults.remove(name);
+    m_commandMessage = QStringLiteral("profile %1 removed (simulated)").arg(name);
+    bumpRevision();
+    const QString id = nextRequestId();
+    emitCommandFinishedQueued(id, QStringLiteral("RemoveProfile"), true, m_commandMessage);
+    return id;
+}
+
+QString FakeCoreBackend::disconnectDefaultRole(const QString &roleId)
+{
+    if (refuseIfMutationBlocked(QStringLiteral("DisconnectDefaultRole"))) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("DisconnectDefaultRole"), false, m_lastCommandError);
+        return id;
+    }
+    const int row = m_roles.rowForId(roleId);
+    if (row < 0 || m_roles.roleAt(row).id != roleId || m_bypassMode != roleId) {
+        const QString id = nextRequestId();
+        emitCommandFinishedQueued(id, QStringLiteral("DisconnectDefaultRole"), false,
+                                  QStringLiteral("role %1 is not the current global default route").arg(roleId));
+        return id;
+    }
+    // The composite action: the protected handover to direct, then the ordinary
+    // disconnect.
+    m_bypassMode = QStringLiteral("direct");
+    m_profileDefaults.insert(m_activeProfile, QStringLiteral("direct"));
+    auto role = m_roles.roleAt(row);
+    role.state = QStringLiteral("Stopped");
+    role.stateText = QStringLiteral("Stopped");
+    role.leshyPublished = false;
+    role = withActions(role);
+    m_roles.updateRole(row, role);
+    m_commandMessage = QStringLiteral("%1 disconnected; the default route is direct (simulated)").arg(roleId);
+    bumpRevision();
+    const QString id = nextRequestId();
+    emitCommandFinishedQueued(id, QStringLiteral("DisconnectDefaultRole"), true, m_commandMessage);
     return id;
 }
 

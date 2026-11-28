@@ -51,6 +51,13 @@ public:
     QString setRoleIpv6(const QString &roleId, bool enabled) override;
     void nextDemoScenario() override;
     QString setActiveProfile(const QString &name) override;
+    // 09G-W4.8: the fake implements the same profile lifecycle the core does, so
+    // the UI tests exercise the real semantics (an inactive profile accepts a
+    // disconnected role as its future default; the active one needs it enabled).
+    QString setProfileDefault(const QString &profile, const QString &mode) override;
+    QString renameProfile(const QString &from, const QString &to) override;
+    QString removeProfile(const QString &name, const QString &fallback) override;
+    QString disconnectDefaultRole(const QString &roleId) override;
     QString createTunnel(const QVariantMap &spec) override;
     QString createProfile(const QString &name, const QStringList &roles) override;
     QString setTunnelProfiles(const QString &name, const QStringList &profiles) override;
@@ -61,6 +68,12 @@ public:
     QVariantMap routingLists() const override;
     QVariantList routingZones() const override;
     QString bypassMode() const override { return m_bypassMode; }
+    QVariantMap profileDefaults() const override { return m_profileDefaults; }
+    QStringList activeProfileRoleIds() const override;
+    QStringList activeProfileConnectedRoleIds() const override;
+    bool compositionTransitionActive() const override { return m_transitionActive; }
+    QString profileTransitionFrom() const override { return m_transitionFrom; }
+    QString profileTransitionTo() const override { return m_transitionTo; }
     QStringList roleLabels() const override;
     QVariantMap observers() const override;
     QVariantMap diagnostics() const override;
@@ -86,7 +99,17 @@ public:
     QString routeAuthorityError() const override { return m_routeAuthorityError; }
     bool commandChannelReady() const override;
     bool apiCompatible() const override { return m_apiCompatible; }
-    QStringList coreCapabilities() const override { return {QStringLiteral("Subscribe")}; }
+    QStringList coreCapabilities() const override
+    {
+        // The fake advertises the same semantics the real core does, so a UI
+        // capability gate can be tested against BOTH backends (09G-W0.3).
+        return {QStringLiteral("Subscribe"),
+                QStringLiteral("live-role-crud-v1"),
+                QStringLiteral("canonical-import-v1"),
+                QStringLiteral("openconnect-create-v1"),
+                QStringLiteral("profile-defaults-v1"),
+                QStringLiteral("profile-crud-v1")};
+    }
     bool safeToMutate() const override;
     bool safeToDisconnect() const override { return commandChannelReady(); }
     bool diagnosticsAvailable() const override { return m_apiCompatible; }
@@ -132,6 +155,15 @@ private:
     QString m_lastCommandError;
     QHash<QString, QStringList> m_roleProfiles;
     QString m_bypassMode = QStringLiteral("direct");
+    // 09G-W4.7: publish the composite owner action on the effective default
+    // owner after every scenario/state change.
+    void syncDefaultOwnerActions();
+    // 09G-W4.8: profile -> direct | role. The fake seeds the visible profiles so
+    // a default-route row always has a configured value to render.
+    QVariantMap m_profileDefaults;
+    bool m_transitionActive = false;
+    QString m_transitionFrom;
+    QString m_transitionTo;
     QVariantMap m_routingLists{{QStringLiteral("primary"), QString()},
                                {QStringLiteral("secondary"), QString()},
                                {QStringLiteral("bypass"), QString()}};

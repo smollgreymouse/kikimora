@@ -48,6 +48,11 @@ public:
     QString setRoleIpv6(const QString &roleId, bool enabled) override;
     void nextDemoScenario() override;
     QString setActiveProfile(const QString &name) override;
+    // 09G-W4.8: the complete profile lifecycle and the per-profile default.
+    QString setProfileDefault(const QString &profile, const QString &mode) override;
+    QString renameProfile(const QString &from, const QString &to) override;
+    QString removeProfile(const QString &name, const QString &fallback) override;
+    QString disconnectDefaultRole(const QString &roleId) override;
     QString createTunnel(const QVariantMap &spec) override;
     QString createProfile(const QString &name, const QStringList &roles) override;
     QString setTunnelProfiles(const QString &name, const QStringList &profiles) override;
@@ -59,6 +64,12 @@ public:
     QVariantMap routingLists() const override;
     QVariantList routingZones() const override;
     QString bypassMode() const override;
+    QVariantMap profileDefaults() const override { return m_profileDefaults; }
+    QStringList activeProfileRoleIds() const override { return m_activeProfileRoleIds; }
+    QStringList activeProfileConnectedRoleIds() const override { return m_activeProfileConnectedRoleIds; }
+    bool compositionTransitionActive() const override { return m_compositionTransitionActive; }
+    QString profileTransitionFrom() const override { return m_compositionTransitionFrom; }
+    QString profileTransitionTo() const override { return m_compositionTransitionTo; }
     QStringList roleLabels() const override;
     QString setBypassMode(const QString &mode) override;
     void refreshRoutingLists() override;
@@ -151,6 +162,16 @@ public:
     QVariantMap m_routingLists;
     QVariantList m_routingZones;
     QString m_bypassMode = QStringLiteral("direct");
+    // 09G-W4.8: the durable per-profile preference and the non-secret view of
+    // an in-flight profile switch.
+    QVariantMap m_profileDefaults;
+    // 09G-W4.8: the active profile's roles, resolved from the latest snapshot.
+    QStringList m_activeProfileRoleIds;
+    QStringList m_activeProfileConnectedRoleIds;
+    bool m_compositionTransitionActive = false;
+    QString m_compositionTransitionKind;
+    QString m_compositionTransitionFrom;
+    QString m_compositionTransitionTo;
     QStringList m_roleLabels;
     QVariantMap m_observers;
     QVariantMap m_diagnostics;

@@ -41,7 +41,18 @@ class CoreBackend : public QObject
     // Leshy zones: which device each routing list is carried through.
     Q_PROPERTY(QVariantList routingZones READ routingZones NOTIFY snapshotChanged)
     // Global rule for traffic no role claims: "direct" or a role that carries it.
+    // EFFECTIVE active owner only; the per-profile preference is profileDefaults.
     Q_PROPERTY(QString bypassMode READ bypassMode NOTIFY snapshotChanged)
+    // 09G-W4.8: the durable per-profile default preference (profile -> direct |
+    // role). The configured value a profile switch will use, distinct from the
+    // effective bypassMode above.
+    Q_PROPERTY(QVariantMap profileDefaults READ profileDefaults NOTIFY snapshotChanged)
+    // True while one profile switch holds the core's composition: every other
+    // policy mutation is rejected, so the UI disables them.
+    Q_PROPERTY(bool compositionTransitionActive READ compositionTransitionActive NOTIFY snapshotChanged)
+    // The two profile names of the in-flight switch, for the progress line.
+    Q_PROPERTY(QString profileTransitionFrom READ profileTransitionFrom NOTIFY snapshotChanged)
+    Q_PROPERTY(QString profileTransitionTo READ profileTransitionTo NOTIFY snapshotChanged)
     // Role labels as a plain list: a QML binding over a model function is evaluated once and
     // never follows later snapshots, which left the routing page without roles.
     Q_PROPERTY(QStringList roleLabels READ roleLabels NOTIFY snapshotChanged)
@@ -110,6 +121,38 @@ public:
     virtual QVariantMap routingLists() const = 0;
     virtual QVariantList routingZones() const = 0;
     virtual QString bypassMode() const = 0;
+    // 09G-W4.3/W4.8: the per-profile default preference map. A backend that
+    // cannot report it returns an empty map, and the UI then falls back to the
+    // effective owner instead of inventing a preference.
+    virtual QVariantMap profileDefaults() const { return {}; }
+    virtual bool compositionTransitionActive() const { return false; }
+    virtual QString profileTransitionFrom() const { return {}; }
+    virtual QString profileTransitionTo() const { return {}; }
+    // The configured default of one profile, resolved like the core does: an
+    // explicit entry, or "direct" for a known profile without one.
+    Q_INVOKABLE virtual QString profileDefault(const QString &profile) const
+    {
+        const QVariantMap defaults = profileDefaults();
+        return defaults.contains(profile) ? defaults.value(profile).toString()
+                                          : QStringLiteral("direct");
+    }
+    // 09G-W4.8: QML cannot bind to an invokable — a method call is evaluated
+    // once and never re-evaluated on a snapshot change. This NOTIFY-backed
+    // property is the binding surface; profileDefault() stays available for
+    // imperative lookups and for the profile sheet.
+    Q_PROPERTY(QString activeProfileDefault READ activeProfileDefault NOTIFY snapshotChanged)
+    virtual QString activeProfileDefault() const
+    {
+        return profileDefault(activeProfile());
+    }
+    // The stable role ids of the active profile, so QML never has to translate
+    // a display label back into an id.
+    Q_PROPERTY(QStringList activeProfileRoleIds READ activeProfileRoleIds NOTIFY snapshotChanged)
+    virtual QStringList activeProfileRoleIds() const { return {}; }
+    // Which of those ids are connected right now: the active profile may only
+    // use one of them as its default route (the core's precondition).
+    Q_PROPERTY(QStringList activeProfileConnectedRoleIds READ activeProfileConnectedRoleIds NOTIFY snapshotChanged)
+    virtual QStringList activeProfileConnectedRoleIds() const { return {}; }
     virtual QStringList roleLabels() const = 0;
     virtual QVariantMap observers() const = 0;
     virtual QVariantMap diagnostics() const = 0;
@@ -174,6 +217,17 @@ public:
     Q_INVOKABLE virtual QString setRoleIpv6(const QString &roleId, bool enabled) = 0;
     Q_INVOKABLE virtual void nextDemoScenario() = 0;
     Q_INVOKABLE virtual QString setActiveProfile(const QString &name) = 0;
+    // 09G-W4.8: the per-profile default preference and the complete profile
+    // lifecycle. Every call returns a W2 request id and reports one
+    // commandFinished for it.
+    Q_INVOKABLE virtual QString setProfileDefault(const QString &profile, const QString &mode) = 0;
+    Q_INVOKABLE virtual QString renameProfile(const QString &from, const QString &to) = 0;
+    // Removing the ACTIVE profile needs a fallback: the core switches first,
+    // so a crash never leaves it active on a deleted profile.
+    Q_INVOKABLE virtual QString removeProfile(const QString &name, const QString &fallback) = 0;
+    // 09G-W4.7: the compose action advertised for the effective default owner
+    // ("disconnect-and-direct"), which the bare disconnect must not accept.
+    Q_INVOKABLE virtual QString disconnectDefaultRole(const QString &roleId) = 0;
     // Write a new tunnel through the core: 09G-W3 the create is live —
     // the role appears in the next authoritative snapshot, stopped and
     // desired=false, with no core restart.

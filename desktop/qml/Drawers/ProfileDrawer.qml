@@ -38,6 +38,34 @@ KDrawer {
     Connections {
         target: Core
         function onCommandFinished(requestId, method, ok, message, fieldErrors) {
+            // 09G-W4.8: the lifecycle dialogs close only on a MATCHING
+            // successful completion; a rejection keeps them open with the
+            // core's own reason.
+            if (requestId.length > 0 && requestId === root.renameRequestId) {
+                root.renameRequestId = ""
+                if (ok) {
+                    root.renameError = ""
+                    const target = String(renameField.text).trim()
+                    renameDialog.close()
+                    root.profileRenamed(root.profileName, target)
+                } else {
+                    root.renameError = message.length > 0 ? message
+                                                          : "Ядро отклонило переименование."
+                }
+                return
+            }
+            if (requestId.length > 0 && requestId === root.removeRequestId) {
+                root.removeRequestId = ""
+                if (ok) {
+                    root.removeError = ""
+                    removeDialog.close()
+                    root.profileRemoved(root.profileName)
+                } else {
+                    root.removeError = message.length > 0 ? message
+                                                          : "Ядро отклонило удаление профиля."
+                }
+                return
+            }
             if (requestId.length === 0 || requestId !== root.importRequestId) return
             root.importRequestId = ""
             if (ok) {
@@ -57,10 +85,214 @@ KDrawer {
         }
     }
 
+    // 09G-W4.8: the profile lifecycle. Both controls require the core-reported
+    // profile-crud-v1 capability; an older core keeps a read-only surface
+    // instead of receiving a method it cannot parse.
+    readonly property bool profileCrudSupported: Core.hasCapability("profile-crud-v1")
+    readonly property bool profileDefaultsSupported: Core.hasCapability("profile-defaults-v1")
+    readonly property bool renaming: renameRequestId.length > 0
+    readonly property bool removing: removeRequestId.length > 0
+    property string renameRequestId: ""
+    property string renameError: ""
+    property string removeRequestId: ""
+    property string removeError: ""
+    signal profileRenamed(string from, string to)
+    signal profileRemoved(string name)
+
     KSectionHeader { text: "Роли профиля " + root.profileName }
+
+    // --- profile lifecycle (rename / delete) ---
+    ColumnLayout {
+        Layout.fillWidth: true
+        visible: root.profileCrudSupported && root.profileName !== "default"
+        spacing: 6
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            KButton {
+                objectName: "renameProfileButton"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 36
+                text: "Переименовать"
+                enabled: Core.safeToMutate && !Core.compositionTransitionActive
+                         && !root.renaming && !root.removing
+                onClicked: renameDialog.open()
+            }
+
+            KButton {
+                objectName: "deleteProfileButton"
+                Layout.fillWidth: true
+                Layout.preferredHeight: 36
+                text: "Удалить"
+                // Deleting the ACTIVE profile needs a fallback: the core
+                // switches first, so the dialog refuses to proceed without one.
+                enabled: Core.safeToMutate && !Core.compositionTransitionActive
+                         && !root.renaming && !root.removing
+                onClicked: {
+                    removeFallback.currentIndex = removeFallback.firstUsableIndex()
+                    removeDialog.open()
+                }
+            }
+        }
+
+        Text {
+            objectName: "profileLifecycleError"
+            Layout.fillWidth: true
+            visible: root.renameError.length > 0 || root.removeError.length > 0
+            text: root.renameError.length > 0 ? root.renameError : root.removeError
+            color: KikimoraTheme.error
+            font.pixelSize: 11
+            wrapMode: Text.WordWrap
+        }
+    }
+
+    KDialog {
+        id: renameDialog
+        objectName: "renameProfileDialog"
+        title: "Переименовать профиль"
+        modal: true
+        // The dialog owns its own confirm/cancel pair: a standard OK button
+        // would issue a second, unlabelled command.
+        standardButtons: Dialog.NoButton
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Text {
+                Layout.fillWidth: true
+                text: "Текущее имя: " + root.profileName
+                color: KikimoraTheme.textSecondary
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+            }
+
+            KTextField {
+                id: renameField
+                objectName: "renameProfileField"
+                Layout.fillWidth: true
+                label: "Новое имя профиля"
+                readOnly: false
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                KButton {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 36
+                    text: "Отмена"
+                    onClicked: renameDialog.close()
+                }
+
+                KButton {
+                    objectName: "confirmRenameProfileButton"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 36
+                    text: "Переименовать"
+                    primary: true
+                    enabled: Core.safeToMutate && renameField.text.trim().length > 0
+                             && renameField.text.trim() !== root.profileName
+                             && root.renameRequestId.length === 0
+                    onClicked: {
+                        root.renameError = ""
+                        root.removeError = ""
+                        root.renameRequestId = Core.renameProfile(root.profileName,
+                                                                  renameField.text.trim())
+                    }
+                }
+            }
+        }
+    }
+
+    KDialog {
+        id: removeDialog
+        objectName: "deleteProfileDialog"
+        title: "Удалить профиль"
+        modal: true
+        standardButtons: Dialog.NoButton
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Text {
+                Layout.fillWidth: true
+                text: root.profileName === Core.activeProfile
+                      ? "Профиль активен: ядро сначала переключится на выбранный резервный профиль."
+                      : "Профиль будет удалён вместе с его настройками по умолчанию."
+                color: KikimoraTheme.textSecondary
+                font.pixelSize: 12
+                wrapMode: Text.WordWrap
+            }
+
+            KComboBox {
+                id: removeFallback
+                objectName: "deleteProfileFallbackCombo"
+                Layout.fillWidth: true
+                visible: root.profileName === Core.activeProfile
+                model: Core.profiles
+
+                function firstUsableIndex() {
+                    for (let i = 0; i < model.length; ++i) {
+                        if (String(model[i]) !== root.profileName) return i
+                    }
+                    return -1
+                }
+                function fallbackName() {
+                    if (root.profileName !== Core.activeProfile) return ""
+                    return currentIndex >= 0 ? String(model[currentIndex]) : ""
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                visible: root.profileName === Core.activeProfile
+                         && removeFallback.firstUsableIndex() < 0
+                text: "Нет другого профиля для переключения — удаление недоступно."
+                color: KikimoraTheme.error
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                KButton {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 36
+                    text: "Отмена"
+                    onClicked: removeDialog.close()
+                }
+
+                KButton {
+                    objectName: "confirmDeleteProfileButton"
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 36
+                    text: "Удалить"
+                    primary: true
+                    enabled: Core.safeToMutate
+                             && root.removeRequestId.length === 0
+                             && (root.profileName !== Core.activeProfile
+                                 || removeFallback.fallbackName().length > 0)
+                    onClicked: {
+                        root.renameError = ""
+                        root.removeError = ""
+                        root.removeRequestId = Core.removeProfile(root.profileName,
+                                                                  removeFallback.fallbackName())
+                    }
+                }
+            }
+        }
+    }
 
     // One shared role list: the sheet only narrows it to its own profile.
     KRoleList {
+        id: profileRoleList
         Layout.fillWidth: true
         implicitHeight: 240
         rowName: "profileRoleRow"
@@ -71,9 +303,14 @@ KDrawer {
     }
 
 
+    // 09G-W4.8 (JRN-19): the empty hint counts the roles of THIS profile, the
+    // same filtered model Home uses — never the global row count, which made
+    // an empty profile look populated.
+    readonly property int profileRoleCount: profileRoleList.count
+
     Text {
         Layout.fillWidth: true
-        visible: root.roles ? root.roles.rowCount() === 0 : false
+        visible: root.profileRoleCount === 0
         text: "В этом профиле пока нет ролей."
         color: KikimoraTheme.textSecondary
         font.pixelSize: 12
