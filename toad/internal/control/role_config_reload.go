@@ -55,3 +55,22 @@ func (m *Manager) replaceRoleProcessForConfigReload(ctx context.Context, name st
 	}
 	return core.ErrToadRestartPending
 }
+
+// releaseRoleResourcesIfStale is the fenced resource teardown a profile
+// settlement owns: the newest intent may release a departing role, an older one
+// must never tear down a role the newer intent re-enabled. It re-checks the
+// epoch under m.mu immediately before the driver call.
+func (m *Manager) releaseRoleResourcesIfStale(name string, epoch uint64) error {
+	m.mu.Lock()
+	r, ok := m.roles[name]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("unknown Toad %q", name)
+	}
+	if epoch != m.profileSwitchEpoch || r.enabled {
+		m.mu.Unlock()
+		return errStaleProfileSettlement
+	}
+	m.mu.Unlock()
+	return m.releaseRoleResources(context.Background(), name, true)
+}

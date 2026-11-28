@@ -361,12 +361,36 @@ func TestStaleProfileTeardownDoesNotReleaseReenabledRoleResources(t *testing.T) 
 	}
 	waitRoleState(t, manager, "one", true, true)
 
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if containsRole(driver.releasedRoles(), "one") {
-			t.Fatalf("stale profile teardown released the re-enabled role: %v", driver.releasedRoles())
-		}
-		time.Sleep(5 * time.Millisecond)
+	// The invariant is the FENCE, and it must be proven deterministically: a
+	// settlement whose epoch is no longer current may neither stop nor release
+	// the role. Waiting for a wall-clock window instead would only prove which
+	// goroutine won a race — with the 09G-W4.4 switch the first settlement can
+	// legitimately finish before the second intent exists.
+	manager.mu.Lock()
+	staleEpoch := manager.profileSwitchEpoch - 1
+	currentEpoch := manager.profileSwitchEpoch
+	enabled := manager.roles["one"].enabled
+	manager.mu.Unlock()
+	if !enabled {
+		t.Fatal("the role is not enabled before the fence check")
+	}
+	if staleEpoch == currentEpoch {
+		t.Fatal("the test needs a genuinely stale epoch")
+	}
+	if err := manager.stopRoleProcessForProfile("one", staleEpoch); !errors.Is(err, errStaleProfileSettlement) {
+		t.Fatalf("a stale settlement stop = %v, want the fence rejection", err)
+	}
+	if enabled, hasProcess := roleFlags(manager, "one"); !enabled || !hasProcess {
+		t.Fatal("the stale stop touched the re-enabled role")
+	}
+	// A settlement that ran BEFORE the newest intent legitimately released the
+	// role; only releases caused by the fenced calls below are the violation.
+	releasedBefore := len(driver.releasedRoles())
+	if err := manager.releaseRoleResourcesIfStale("one", staleEpoch); !errors.Is(err, errStaleProfileSettlement) {
+		t.Fatalf("a stale resource release = %v, want the fence rejection", err)
+	}
+	if released := driver.releasedRoles(); len(released) != releasedBefore {
+		t.Fatalf("a stale settlement released the re-enabled role: %v", released)
 	}
 }
 
