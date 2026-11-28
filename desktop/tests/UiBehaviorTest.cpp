@@ -135,12 +135,6 @@ private slots:
         fixture.root->setProperty("selectedTab", 1);
         QTRY_COMPARE_WITH_TIMEOUT(fixture.root->property("selectedTab").toInt(), 1, 1000);
 
-        QVERIFY(fixture.core.describeTunnelImport(QStringLiteral("vless://uuid@host:443?sni=a&pbk=b#lab"))
-                    .contains(QStringLiteral("VLESS")));
-        QVERIFY(fixture.core.describeTunnelImport(QStringLiteral("plain text"))
-                    .contains(QStringLiteral("не распознано")));
-
-
         auto *importField = itemByName(fixture.root, "importField");
         auto *addTunnelButton = itemByName(fixture.root, "addTunnelButton");
         QVERIFY(importField);
@@ -1456,7 +1450,8 @@ private slots:
         fixture.core.setManagedAuthority(true, false);
         QVERIFY(paste->property("enabled").toBool());
         QCOMPARE(add->property("enabled").toBool(), false);
-        fixture.core.importTunnel(link);
+        fixture.core.importTunnel(link, QStringLiteral("blocked-role"),
+                                  QStringLiteral("default"));
         QCOMPARE(fixture.core.roles()->rowCount(), roleCount);
         QVERIFY2(fixture.core.lastCommandError().contains(QStringLiteral("blocked")),
                  qPrintable(fixture.core.lastCommandError()));

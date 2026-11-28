@@ -528,6 +528,30 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 		if err == nil {
 			response.Message = removeMessage
 		}
+	case "ImportTunnel":
+		// 09G-W3.8: the canonical import runs the live add transaction; the
+		// authoritative snapshot follows in the response.
+		if request.Import == nil {
+			err = fmt.Errorf("import tunnel requires the import payload")
+			break
+		}
+		var imported string
+		imported, err = m.ImportTunnel(ctx, *request.Import)
+		if err == nil {
+			response.Message = fmt.Sprintf("imported %s; the role is live and stopped", imported)
+		}
+	case "CreateOpenConnectTunnel":
+		// 09G-W3.8: the structured OpenConnect create; the payload is never
+		// logged and the secret never echoes.
+		if request.OpenConnect == nil {
+			err = fmt.Errorf("create openconnect tunnel requires the openconnect payload")
+			break
+		}
+		var created string
+		created, err = m.CreateOpenConnectTunnel(ctx, *request.OpenConnect)
+		if err == nil {
+			response.Message = fmt.Sprintf("created %s; the role is live and stopped", created)
+		}
 	case "CreateProfile":
 		var added int
 		added, err = m.CreateProfile(request.Profile, request.Roles)
@@ -628,6 +652,13 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 	debugRequest(request.Method, request.Role, request.Profile, started, err)
 	if err != nil {
 		response.Error = err.Error()
+		// 09G-W3.8: per-field validation verdicts travel their own channel;
+		// the keys are restricted to the documented set and the values never
+		// echo the raw input or the secret.
+		var fieldErrors *FieldValidationError
+		if errors.As(err, &fieldErrors) {
+			response.FieldErrors = fieldErrors.Fields
+		}
 		response.APIError = &APIError{Code: "command_failed", Message: err.Error(), Role: request.Role, Retryable: true}
 		return response
 	}
@@ -673,8 +704,23 @@ func (m *Manager) handshakeCapabilities() []string {
 	}
 	capabilities = append(capabilities,
 		"GetManagedLeshyMode", "EnableManagedLeshy", "DisableManagedLeshy")
+	// 09G-W3.8: the live role CRUD semantics. CapabilityCreateTunnel alone
+	// does NOT imply them (1.4.0 already advertised CreateTunnel with
+	// restart-only semantics), so the desktop gates the live import/create
+	// UI on these exact strings.
+	capabilities = append(capabilities,
+		CapabilityLiveRoleCRUDV1, CapabilityCanonicalImportV1,
+		CapabilityOpenConnectCreateV1,
+		"ImportTunnel", "CreateOpenConnectTunnel")
 	return capabilities
 }
+
+// 09G-W3.8 capability strings (exact wire values).
+const (
+	CapabilityLiveRoleCRUDV1      = "live-role-crud-v1"
+	CapabilityCanonicalImportV1   = "canonical-import-v1"
+	CapabilityOpenConnectCreateV1 = "openconnect-create-v1"
+)
 
 // authorizeLeshyRouteIntent is the D8 §8.4 strict validation order, steps 2-6
 // (step 1, the privileged auth, already ran in Handle; steps 7-8 are the

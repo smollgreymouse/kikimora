@@ -39,18 +39,17 @@ QString findRowById(CoreBackend *core, const QString &id)
     return QString();
 }
 
-// The canonical import payload: JSON with name+protocol (TunnelImport's
-// minimum) and the vless-reality keys the create path carries. Both lanes
-// receive the exact same spec.
+// The canonical import payload (09G-W3.9): a real share link. Both lanes
+// receive the exact same raw text plus the explicit operator name and
+// target profile (09G-W3.9: the core is the only parser).
 QString importPayload(const QString &name)
 {
-    return QStringLiteral(R"({"name":"%1","protocol":"vless-reality",)"
-                          R"("endpoint":"contract.example:443",)"
-                          R"("uuid":"00000000-0000-0000-0000-000000000000",)"
-                          R"("server_name":"contract.example",)"
-                          R"("public_key":"cONTRACTkEyPlaceholder0000000000000000=",)"
-                          R"("short_id":"00", "flow":"xtls-rprx-vision"})")
-        .arg(name);
+    Q_UNUSED(name);
+    return QStringLiteral("vless://00000000-0000-0000-0000-000000000000"
+                          "@contract.example:443?type=tcp&security=reality"
+                          "&fp=chrome&sni=contract.example"
+                          "&pbk=cONTRACTkEyPlaceholder0000000000000000%3D"
+                          "&sid=00&flow=xtls-rprx-vision#contract");
 }
 
 // Runs the full row table; returns a list of failing rows with reasons.
@@ -178,13 +177,7 @@ private slots:
         backend.loadedRoleProfile = QStringLiteral("default");
         backend.settle = [&fake]() { QTest::qWait(20); Q_UNUSED(fake); };
         backend.seedImport = [&fake](const QString &name, const QString &profile) {
-            QVariantMap spec;
-            spec.insert(QStringLiteral("name"), name);
-            spec.insert(QStringLiteral("protocol"), QStringLiteral("vless-reality"));
-            spec.insert(QStringLiteral("endpoint"), QStringLiteral("contract.example:443"));
-            spec.insert(QStringLiteral("uuid"), QStringLiteral("00000000-0000-0000-0000-000000000000"));
-            spec.insert(QStringLiteral("server_name"), QStringLiteral("contract.example"));
-            fake.importTunnel(importPayload(name));
+            fake.importTunnel(importPayload(name), name, profile);
             fake.setTunnelProfiles(name, {profile});
         };
 
@@ -230,7 +223,7 @@ private slots:
             Q_UNUSED(lastChange);
         };
         backend.seedImport = [&client](const QString &name, const QString &profile) {
-            client.importTunnel(importPayload(name));
+            client.importTunnel(importPayload(name), name, profile);
             client.setTunnelProfiles(name, {profile});
         };
 

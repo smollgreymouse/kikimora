@@ -716,23 +716,74 @@ QString FakeCoreBackend::removeTunnel(const QString &name)
 	return id;
 }
 
-QString FakeCoreBackend::importTunnel(const QString &text)
+QString FakeCoreBackend::importTunnel(const QString &raw, const QString &name,
+                                      const QString &profile)
 {
-	// Classification stays local; only the add is a mutation.
-	const TunnelImport parsed = ParseTunnelImport(text);
-	if (parsed.spec.isEmpty()) {
-		m_commandMessage = parsed.error;
-		bumpRevision();
-		const QString id = nextRequestId();
-		emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), false, parsed.error);
-		return id;
-	}
-	if (refuseIfMutationBlocked(QStringLiteral("CreateTunnel"))) {
-		const QString id = nextRequestId();
-		emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), false, m_lastCommandError);
-		return id;
-	}
-	return createTunnel(parsed.spec);
+    // 09G-W3.9: the fake is a simulator, not a protocol authority — it
+    // sniffs the share scheme for the role's protocol label and builds the
+    // stopped desired=false role exactly like the live core transaction
+    // lands it. Field-level parsing never happens here.
+    const QString trimmedName = name.trimmed();
+    if (trimmedName.isEmpty()) {
+        m_commandMessage = "a valid tunnel name is required";
+        bumpRevision();
+        return {};
+    }
+    const QString id = nextRequestId();
+    const QString blocked = mutationBlockedReason(QStringLiteral("ImportTunnel"));
+    if (!blocked.isEmpty()) {
+        emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), false, blocked);
+        return id;
+    }
+    QString protocol = QStringLiteral("vless-reality");
+    const QString lower = raw.trimmed().left(16).toLower();
+    if (lower.startsWith("vpn://") || lower.startsWith("wg://")
+            || lower.startsWith("wireguard://") || lower.startsWith("amneziawg://")
+            || lower.startsWith("[interface]"))
+        protocol = QStringLiteral("amneziawg2");
+    RoleSnapshot role;
+    role.id = trimmedName;
+    role.label = trimmedName;
+    role.protocol = protocol;
+    role.state = QStringLiteral("Stopped");
+    role.stateText = QStringLiteral("Stopped");
+    m_roles.addRole(role);
+    if (!profile.isEmpty() && profile != "default" && !m_profiles.contains(profile))
+        m_profiles.append(profile);
+    m_commandMessage = QStringLiteral("imported %1 (simulated)").arg(trimmedName);
+    bumpRevision();
+    emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), true, m_commandMessage);
+    return id;
+}
+
+QString FakeCoreBackend::createOpenConnectTunnel(const QVariantMap &form)
+{
+    const QString trimmedName = form.value(QStringLiteral("name")).toString().trimmed();
+    if (trimmedName.isEmpty()) {
+        m_commandMessage = "a valid tunnel name is required";
+        bumpRevision();
+        return {};
+    }
+    const QString id = nextRequestId();
+    const QString blocked = mutationBlockedReason(QStringLiteral("CreateOpenConnectTunnel"));
+    if (!blocked.isEmpty()) {
+        emitCommandFinishedQueued(id, QStringLiteral("CreateOpenConnectTunnel"), false, blocked);
+        return id;
+    }
+    RoleSnapshot role;
+    role.id = trimmedName;
+    role.label = trimmedName;
+    role.protocol = QStringLiteral("openconnect");
+    role.state = QStringLiteral("Stopped");
+    role.stateText = QStringLiteral("Stopped");
+    m_roles.addRole(role);
+    const QString profile = form.value(QStringLiteral("profile")).toString();
+    if (!profile.isEmpty() && profile != "default" && !m_profiles.contains(profile))
+        m_profiles.append(profile);
+    m_commandMessage = QStringLiteral("created %1 (simulated)").arg(trimmedName);
+    bumpRevision();
+    emitCommandFinishedQueued(id, QStringLiteral("CreateOpenConnectTunnel"), true, m_commandMessage);
+    return id;
 }
 
 QString FakeCoreBackend::setRoleIpv6(const QString &roleId, bool enabled)

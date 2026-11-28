@@ -128,7 +128,7 @@ private slots:
     void rapidProfileSwitchKeepsNewestIntent();
     void incompatibleProfileIsRejectedAndResynced();
     void mutationMatrixDrivesTheCore();
-    void createTunnelWritesConfiguration();
+    void createTunnelIsLive();
     void routingListsRoundTrip();
     void setRoleIpv6RoundTrip();
     void setBypassModeRoundTrip();
@@ -524,7 +524,10 @@ void RealCoreMatrixTest::routingListsRoundTrip()
              original.count(QLatin1Char('#')));
 }
 
-void RealCoreMatrixTest::createTunnelWritesConfiguration()
+// 09G-W3.10: the create is live — the same running core adds the role to
+// the composition immediately (stopped, desired=false) and the remove is
+// live; no response mentions a restart.
+void RealCoreMatrixTest::createTunnelIsLive()
 {
     std::unique_ptr<UiTest::LiveCoreFixture> liveCore;
     QString error, socketPath;
@@ -534,34 +537,43 @@ void RealCoreMatrixTest::createTunnelWritesConfiguration()
     QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowCount() >= 1, 20000);
 
     const QString name = QStringLiteral("matrix-%1").arg(QDateTime::currentMSecsSinceEpoch());
-    core.createTunnel({{QStringLiteral("name"), name},
+    QSignalSpy created(&core, &RealCoreClient::commandFinished);
+    QVERIFY(created.isValid());
+    const QString createRequest = core.createTunnel({{QStringLiteral("name"), name},
                        {QStringLiteral("protocol"), QStringLiteral("openconnect")},
                        {QStringLiteral("endpoint"), QStringLiteral("https://vpn.example")},
                        {QStringLiteral("username"), QStringLiteral("lab")},
                        {QStringLiteral("password_file"), QDir::tempPath() + QStringLiteral("/oc.password")},
                        {QStringLiteral("profile"), QStringLiteral("matrix")}});
 
-    QTRY_VERIFY_WITH_TIMEOUT(!core.lastCommandMessage().isEmpty(), 15000);
-    if (core.lastCommandMessage().isEmpty())
-        QFAIL(qPrintable(QStringLiteral("createTunnel gave no reply; error: ") + core.lastCommandError()));
-    const QString message = core.lastCommandMessage();
-    QVERIFY2(message.contains(QStringLiteral("restart")), qPrintable(message));
+    QTRY_VERIFY_WITH_TIMEOUT(created.count() >= 1, 15000);
+    bool createOk = false;
+    QString createMessage;
+    for (const QList<QVariant> &row : created) {
+        if (row.at(0).toString() == createRequest
+            && row.at(1).toString() == QStringLiteral("CreateTunnel")) {
+            createOk = row.at(2).toBool();
+            createMessage = row.at(3).toString();
+        }
+    }
+    QVERIFY2(createOk, qPrintable(createMessage.isEmpty() ? core.lastCommandError() : createMessage));
+    QVERIFY2(!createMessage.contains(QStringLiteral("restart"), Qt::CaseInsensitive),
+             qPrintable(createMessage));
 
-    static const QRegularExpression created(QStringLiteral("created (.+?);"));
-    const QRegularExpressionMatch match = created.match(message);
-    QVERIFY2(match.hasMatch(), qPrintable(message));
-    const QString path = match.captured(1);
-    QVERIFY2(QFileInfo::exists(path), qPrintable(path));
+    // The role is live in the authoritative snapshot right away: stopped,
+    // desired=false, in the requested profile.
+    const int liveRow = core.roles()->rowForId(name);
+    QVERIFY2(liveRow >= 0, qPrintable(QStringLiteral("the created role is not live: %1")
+                                          .arg(core.roles()->rowCount())));
+    const RoleSnapshot live = core.roles()->roleAt(liveRow);
+    QCOMPARE(live.state, QStringLiteral("Stopped"));
+    QCOMPARE(live.desiredEnabled, false);
+    QVERIFY(core.profilesForRole(name).contains(QStringLiteral("matrix")));
 
-    // Moving the role is the same write path with a different profile list.
-    // 09G-W2.4: no optimistic membership — the created role is disk-only
-    // until W3 makes the composition live, so the authoritative snapshot does
-    // not carry its membership yet; the request's ok completion is the
-    // contract here.
+    // Moving the live role's membership commits immediately.
     QSignalSpy moved(&core, &RealCoreClient::commandFinished);
     QVERIFY(moved.isValid());
     const QString moveRequest = core.setTunnelProfiles(name, {QStringLiteral("matrix-moved")});
-    QTRY_VERIFY_WITH_TIMEOUT(core.lastCommandMessage().contains(QStringLiteral("moved")), 15000);
     QTRY_VERIFY_WITH_TIMEOUT(moved.count() >= 1, 15000);
     bool moveOk = false;
     for (const QList<QVariant> &row : moved) {
@@ -570,11 +582,27 @@ void RealCoreMatrixTest::createTunnelWritesConfiguration()
             moveOk = row.at(2).toBool();
     }
     QVERIFY2(moveOk, qPrintable(core.lastCommandError()));
+    QTRY_VERIFY_WITH_TIMEOUT(core.profilesForRole(name).contains(QStringLiteral("matrix-moved")), 15000);
 
-    // Clean up through the API: the file belongs to the core user, so a plain QFile::remove
-    // from the test cannot work, and leftovers used to accumulate in the config directory.
-    core.removeTunnel(name);
-    QTRY_VERIFY_WITH_TIMEOUT(core.lastCommandMessage().contains(QStringLiteral("removed")), 15000);
+    // The live remove: the role leaves the composition immediately and no
+    // response mentions a restart.
+    QSignalSpy removed(&core, &RealCoreClient::commandFinished);
+    QVERIFY(removed.isValid());
+    const QString removeRequest = core.removeTunnel(name);
+    QTRY_VERIFY_WITH_TIMEOUT(removed.count() >= 1, 15000);
+    bool removeOk = false;
+    QString removeMessage;
+    for (const QList<QVariant> &row : removed) {
+        if (row.at(0).toString() == removeRequest
+            && row.at(1).toString() == QStringLiteral("RemoveTunnel")) {
+            removeOk = row.at(2).toBool();
+            removeMessage = row.at(3).toString();
+        }
+    }
+    QVERIFY2(removeOk, qPrintable(removeMessage.isEmpty() ? core.lastCommandError() : removeMessage));
+    QVERIFY2(!removeMessage.contains(QStringLiteral("restart"), Qt::CaseInsensitive),
+             qPrintable(removeMessage));
+    QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowForId(name) < 0, 15000);
 }
 
 void RealCoreMatrixTest::setRoleIpv6RoundTrip()

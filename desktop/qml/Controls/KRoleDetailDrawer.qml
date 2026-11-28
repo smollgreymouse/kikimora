@@ -423,7 +423,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 color: KikimoraTheme.textPrimary
-                text: "Конфиг туннеля «" + (root.roleData.label || "") + "» будет удалён с диска. Роль исчезнет из списка после рестарта ядра — перезапустите его, чтобы изменение применилось."
+                text: "Конфиг туннеля «" + (root.roleData.label || "") + "» будет удалён с диска, и роль исчезнет из списка сразу."
             }
             // 09G-W2.6: the dialog closes only after the command succeeds;
             // a rejection stays visible until the operator moves on.

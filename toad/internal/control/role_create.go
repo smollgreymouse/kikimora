@@ -2,6 +2,7 @@ package control
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/smollgreymouse/kikimora/toad/internal/config"
@@ -15,6 +16,32 @@ import (
 // from the core's own policy, never trusted from the parsed text. No
 // down-conversion through TunnelSpec happens on this path.
 
+// FieldValidationError carries per-field validation verdicts (09G-W3.8).
+// The keys are restricted to: name, profile, raw, gateway, username,
+// auth_method, secret. The values are human sentences that never echo the
+// raw input or the secret value.
+type FieldValidationError struct {
+	Fields map[string]string
+}
+
+func (e *FieldValidationError) Error() string {
+	keys := make([]string, 0, len(e.Fields))
+	for key := range e.Fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, key+": "+e.Fields[key])
+	}
+	return strings.Join(parts, "; ")
+}
+
+// fieldError builds one FieldValidationError with the given key.
+func fieldError(key, message string) error {
+	return &FieldValidationError{Fields: map[string]string{key: message}}
+}
+
 // buildImportedConfig turns one canonical import request into a full,
 // validated tunnel configuration. The request must carry an explicit valid
 // name and a target profile that exists; membership defaults to nil for
@@ -25,11 +52,11 @@ import (
 func (m *Manager) buildImportedConfig(req ImportTunnelRequest) (*config.Config, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" || !config.ValidateInstanceName(name) {
-		return nil, fmt.Errorf("a valid tunnel name is required")
+		return nil, fieldError("name", "a valid tunnel name is required (latin letters, digits, dot, dash, underscore)")
 	}
 	profile := strings.TrimSpace(req.Profile)
 	if profile == "" {
-		return nil, fmt.Errorf("a target profile is required")
+		return nil, fieldError("profile", "a target profile is required")
 	}
 	known := false
 	for _, existing := range m.Profiles() {
@@ -39,7 +66,7 @@ func (m *Manager) buildImportedConfig(req ImportTunnelRequest) (*config.Config, 
 		}
 	}
 	if !known {
-		return nil, fmt.Errorf("profile %q does not exist", profile)
+		return nil, fieldError("profile", fmt.Sprintf("profile %q does not exist", profile))
 	}
 
 	cfg, err := profileimport.Parse(req.Raw, profileimport.Options{
@@ -49,7 +76,7 @@ func (m *Manager) buildImportedConfig(req ImportTunnelRequest) (*config.Config, 
 		StateDir:  m.roleStateDirectory(name),
 	})
 	if err != nil {
-		return nil, err
+		return nil, fieldError("raw", err.Error())
 	}
 	// The product-owned values win over anything the share text suggested.
 	cfg.Name = name
@@ -86,11 +113,11 @@ func (m *Manager) buildImportedConfig(req ImportTunnelRequest) (*config.Config, 
 func (m *Manager) buildOpenConnectConfig(req OpenConnectTunnelRequest) (*config.Config, func() error, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" || !config.ValidateInstanceName(name) {
-		return nil, nil, fmt.Errorf("a valid tunnel name is required")
+		return nil, nil, fieldError("name", "a valid tunnel name is required (latin letters, digits, dot, dash, underscore)")
 	}
 	profile := strings.TrimSpace(req.Profile)
 	if profile == "" {
-		return nil, nil, fmt.Errorf("a target profile is required")
+		return nil, nil, fieldError("profile", "a target profile is required")
 	}
 	known := false
 	for _, existing := range m.Profiles() {
@@ -100,18 +127,18 @@ func (m *Manager) buildOpenConnectConfig(req OpenConnectTunnelRequest) (*config.
 		}
 	}
 	if !known {
-		return nil, nil, fmt.Errorf("profile %q does not exist", profile)
+		return nil, nil, fieldError("profile", fmt.Sprintf("profile %q does not exist", profile))
 	}
 	gateway := strings.TrimSpace(req.Gateway)
 	if gateway == "" {
-		return nil, nil, fmt.Errorf("a gateway is required")
+		return nil, nil, fieldError("gateway", "a gateway is required")
 	}
 	username := strings.TrimSpace(req.Username)
 	if username == "" {
-		return nil, nil, fmt.Errorf("a username is required")
+		return nil, nil, fieldError("username", "a username is required")
 	}
 	if req.Secret == "" {
-		return nil, nil, fmt.Errorf("a secret is required")
+		return nil, nil, fieldError("secret", "a secret is required")
 	}
 	var kind config.SecretKind
 	switch strings.TrimSpace(req.AuthMethod) {
@@ -120,7 +147,7 @@ func (m *Manager) buildOpenConnectConfig(req OpenConnectTunnelRequest) (*config.
 	case "token":
 		kind = config.SecretToken
 	default:
-		return nil, nil, fmt.Errorf("auth_method must be password or token")
+		return nil, nil, fieldError("auth_method", "auth_method must be password or token")
 	}
 
 	secretPath, cleanup, err := config.WriteRoleSecret(

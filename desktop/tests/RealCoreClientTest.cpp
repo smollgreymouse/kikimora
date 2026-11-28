@@ -145,6 +145,8 @@ public:
     void setRoleFamilies(const QJsonObject &families) { m_roleFamilies = families; }
     void setSelectedRoutes(const QJsonObject &stats) { m_selectedRoutes = stats; }
     void setRoleLeshyIpv6(bool enabled) { m_roleLeshyIpv6 = enabled; }
+    // 09G-W3.8: override the handshake capability list.
+    void setCapabilities(const QStringList &capabilities) { m_capabilities = capabilities; }
     void setActivationFingerprint(const QString &fingerprint) { m_activationFingerprint = fingerprint; }
     // Drop the client connection from the fixture side (core process death).
     void disconnectClient()
@@ -311,7 +313,10 @@ private:
                              {QStringLiteral("id"), request.value(QStringLiteral("id"))},
                              {QStringLiteral("ok"), true}};
         if (method == QStringLiteral("Handshake")) {
-            response.insert(QStringLiteral("capabilities"), QJsonArray{QStringLiteral("Subscribe")});
+            QJsonArray capabilityArray;
+            for (const QString &capability : m_capabilities)
+                capabilityArray.append(capability);
+            response.insert(QStringLiteral("capabilities"), capabilityArray);
             response.insert(QStringLiteral("min_version"), m_minVersion);
             response.insert(QStringLiteral("max_version"), m_maxVersion);
         } else if (method == QStringLiteral("RetryRole")) {
@@ -388,6 +393,7 @@ private:
     QString m_modeTransition = QStringLiteral("none");
     QString m_routeAuthorityError;
     QString m_activationFingerprint;
+    QStringList m_capabilities{QStringLiteral("Subscribe")};
     int m_minVersion = 1;
     int m_maxVersion = 3;
     QJsonObject m_roleFamilies;
@@ -719,6 +725,23 @@ private slots:
         QCOMPARE(client.coreState(), QStringLiteral("Ready"));
         QCOMPARE(client.commandChannelReady(), true);
         QVERIFY(client.coreCapabilities().contains(QStringLiteral("Subscribe")));
+    }
+
+    // 09G-W3.8: hasCapability is the one lookup both backends share; the
+    // live import/create/remove UI gates on the core-reported semantic
+    // strings, present or absent exactly as the handshake carried them.
+    void hasCapabilityMatchesTheHandshakeList()
+    {
+        const QString path = QDir::temp().filePath(QStringLiteral("kikimora-core-caps-%1.sock").arg(QCoreApplication::applicationPid()));
+        IpcFixture fixture(path);
+        fixture.setCapabilities({QStringLiteral("live-role-crud-v1"), QStringLiteral("Subscribe")});
+        RealCoreClient client(path, nullptr);
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.revision(), static_cast<qulonglong>(1), 1000);
+        QCOMPARE(client.hasCapability(QStringLiteral("live-role-crud-v1")), true);
+        QCOMPARE(client.hasCapability(QStringLiteral("canonical-import-v1")), false);
+        QCOMPARE(client.hasCapability(QStringLiteral("openconnect-create-v1")), false);
+        QCOMPARE(client.hasCapability(QStringLiteral("Subscribe")), true);
     }
 
     void rejectsHandshakeWhenApi3IsOutsideServerRange()

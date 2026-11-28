@@ -6,7 +6,6 @@
 #include <QVariantMap>
 
 #include "models/RoleListModel.h"
-#include "core/TunnelImport.h"
 
 
 // UI-facing contract for the future Kikimora core connection.
@@ -127,6 +126,14 @@ public:
     virtual bool commandChannelReady() const { return false; }
     virtual bool apiCompatible() const { return false; }
     virtual QStringList coreCapabilities() const { return {}; }
+    // 09G-W3.8: one non-virtual convenience over coreCapabilities() — the
+    // live import/create/remove UI gates on the core-reported semantic
+    // capability strings (live-role-crud-v1, canonical-import-v1,
+    // openconnect-create-v1); both backends share this lookup.
+    Q_INVOKABLE bool hasCapability(const QString &capability) const
+    {
+        return coreCapabilities().contains(capability);
+    }
     virtual bool safeToMutate() const { return false; }
     virtual bool safeToDisconnect() const { return false; }
     virtual bool diagnosticsAvailable() const { return false; }
@@ -167,21 +174,29 @@ public:
     Q_INVOKABLE virtual QString setRoleIpv6(const QString &roleId, bool enabled) = 0;
     Q_INVOKABLE virtual void nextDemoScenario() = 0;
     Q_INVOKABLE virtual QString setActiveProfile(const QString &name) = 0;
-    // Write a new tunnel or profile through the core. Both only change configuration on
-    // the core host: the running composition picks them up after a core restart, which
-    // the core reports back through lastCommandMessage.
+    // Write a new tunnel through the core: 09G-W3 the create is live —
+    // the role appears in the next authoritative snapshot, stopped and
+    // desired=false, with no core restart.
     Q_INVOKABLE virtual QString createTunnel(const QVariantMap &spec) = 0;
     // A profile is an explicit set of roles: a new one starts empty unless roles are
     // passed here. A role may be named by several profiles.
     Q_INVOKABLE virtual QString createProfile(const QString &name, const QStringList &roles) = 0;
     // Replace the profile membership of a tunnel: the move path between profiles.
     Q_INVOKABLE virtual QString setTunnelProfiles(const QString &name, const QStringList &profiles) = 0;
-    // One import field: classify what was pasted, then build the tunnel from it.
-    Q_INVOKABLE QString describeTunnelImport(const QString &text) const;
-    // The clipboard lives on DesktopIntegration: the core backend contract is linked by
-    // targets that carry QtCore only.
-    Q_INVOKABLE virtual QString importTunnel(const QString &text) = 0;
-    // Delete a tunnel configuration the core wrote; the role disappears after a restart.
+    // 09G-W3.9: the desktop is never a protocol authority. The import sends
+    // the raw share text plus the operator-owned name and target profile to
+    // the core, which is the only parser; the answer is one request id. The
+    // clipboard lives on DesktopIntegration: the core backend contract is
+    // linked by targets that carry QtCore only.
+    Q_INVOKABLE virtual QString importTunnel(const QString &raw,
+                                             const QString &name,
+                                             const QString &profile) = 0;
+    // 09G-W3.9: the structured OpenConnect create wizard. The form carries
+    // name/profile/gateway/username/auth_group/auth_method/secret; the core
+    // writes the secret into its own store.
+    Q_INVOKABLE virtual QString createOpenConnectTunnel(const QVariantMap &form) = 0;
+    // Delete a tunnel configuration the core wrote: 09G-W3 the removal is
+    // live — the role leaves the composition immediately.
     Q_INVOKABLE virtual QString removeTunnel(const QString &name) = 0;
     Q_INVOKABLE virtual void refreshRoutingLists() = 0;
     Q_INVOKABLE virtual QString saveRoutingList(const QString &name, const QString &content) = 0;

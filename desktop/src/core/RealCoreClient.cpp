@@ -237,6 +237,9 @@ RealCoreClient::CommandClass RealCoreClient::commandClass(const QString &method)
         {QStringLiteral("SetRoutingList"), CommandClass::Mutate},
         {QStringLiteral("SetBypassMode"), CommandClass::Mutate},
         {QStringLiteral("SetRoleIPv6"), CommandClass::Mutate},
+        // 09G-W3.8: no product mutation may fall through to Channel.
+        {QStringLiteral("ImportTunnel"), CommandClass::Mutate},
+        {QStringLiteral("CreateOpenConnectTunnel"), CommandClass::Mutate},
         {QStringLiteral("DisconnectAll"), CommandClass::Disconnect},
         {QStringLiteral("DisconnectRole"), CommandClass::Disconnect},
         {QStringLiteral("GetDiagnosticsSnapshot"), CommandClass::DiagnosticsRead},
@@ -504,19 +507,20 @@ QString RealCoreClient::removeTunnel(const QString &name)
     return sendMutation(QStringLiteral("RemoveTunnel"), {{QStringLiteral("role"), name}});
 }
 
-QString RealCoreClient::importTunnel(const QString &text)
+QString RealCoreClient::importTunnel(const QString &raw, const QString &name, const QString &profile)
 {
-    const TunnelImport parsed = ParseTunnelImport(text);
-    if (parsed.spec.isEmpty()) {
-        // 09G-W2.3: a client-side validation failure completes its own request
-        // (queued, so QML owns the id first) with the parser error.
-        m_commandMessage = parsed.error;
-        emit snapshotChanged();
-        const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        emitCommandFinishedQueued(id, QStringLiteral("ImportTunnel"), false, parsed.error);
-        return id;
-    }
-    return createTunnel(parsed.spec);
+    // 09G-W3.9: the core is the only import authority — the raw share text
+    // travels verbatim and the client never parses it.
+    return sendMutation(QStringLiteral("ImportTunnel"),
+                        {{QStringLiteral("raw"), raw},
+                         {QStringLiteral("name"), name},
+                         {QStringLiteral("profile"), profile}});
+}
+
+QString RealCoreClient::createOpenConnectTunnel(const QVariantMap &form)
+{
+    return sendMutation(QStringLiteral("CreateOpenConnectTunnel"),
+                        QJsonObject::fromVariantMap(form));
 }
 
 QString RealCoreClient::setActiveProfile(const QString &name)
@@ -951,34 +955,23 @@ void RealCoreClient::updateModelFromSnapshot(const QJsonObject &snapshot)
             role.availableActions.append(action.toString());
         mapped.append(role);
     }
-    // Membership is authoritative when published by the core. Previously this
-    // map knew only edits issued in the current UI process, so on a fresh
-    // launch every role incorrectly appeared in every selected profile.
+    // Membership is authoritative when published by the core.
+    // 09G-W3.10: after the live role lifecycle every persisted role is part
+    // of the running composition, so the snapshot's membership IS the whole
+    // membership map — the merge-retention fallback for roles absent from
+    // the running snapshot is gone.
     QHash<QString, QStringList> snapshotMembership;
-    bool hasMembership = false;
     for (const QJsonValue &value : snapshot.value(QStringLiteral("roles")).toArray()) {
         const QJsonObject role = value.toObject();
         if (!role.value(QStringLiteral("profiles")).isArray()) continue;
-        hasMembership = true;
         QStringList memberships;
         for (const QJsonValue &profile : role.value(QStringLiteral("profiles")).toArray())
             memberships.append(profile.toString());
-        // 09G-W2.5: the membership map is keyed by the stable role id (the
-        // UI looks membership up by id, never by the display label).
+        // The membership map is keyed by the stable role id (the UI looks
+        // membership up by id, never by the display label).
         snapshotMembership.insert(role.value(QStringLiteral("id")).toString(), memberships);
     }
-    if (hasMembership) {
-        // The snapshot carries the membership of the running composition
-        // only. A role that exists on disk but is not loaded yet is absent
-        // from it, and a wholesale replacement would drop that role's
-        // optimistic membership on every snapshot, so merge: authoritative
-        // values for snapshot roles, retained values for the rest.
-        for (auto it = m_roleProfiles.constBegin(); it != m_roleProfiles.constEnd(); ++it) {
-            if (!snapshotMembership.contains(it.key()))
-                snapshotMembership.insert(it.key(), it.value());
-        }
-        m_roleProfiles = snapshotMembership;
-    }
+    m_roleProfiles = snapshotMembership;
 
     m_roleLabels.clear();
     for (const RoleSnapshot &entry : mapped)

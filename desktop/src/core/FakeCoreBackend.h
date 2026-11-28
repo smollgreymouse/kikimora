@@ -54,7 +54,9 @@ public:
     QString createTunnel(const QVariantMap &spec) override;
     QString createProfile(const QString &name, const QStringList &roles) override;
     QString setTunnelProfiles(const QString &name, const QStringList &profiles) override;
-    QString importTunnel(const QString &text) override;
+    QString importTunnel(const QString &raw, const QString &name,
+                         const QString &profile) override;
+    QString createOpenConnectTunnel(const QVariantMap &form) override;
     QString removeTunnel(const QString &name) override;
     QVariantMap routingLists() const override;
     QVariantList routingZones() const override;

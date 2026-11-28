@@ -54,8 +54,6 @@ qt_add_executable(kikimora-ui WIN32
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 
 # Windows: the executable icon and version block come from app.rc.
@@ -272,8 +270,6 @@ qt_add_executable(real-core-client-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 target_include_directories(real-core-client-test PRIVATE src)
 target_link_libraries(real-core-client-test PRIVATE
@@ -296,8 +292,6 @@ qt_add_executable(real-core-e2e-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 target_include_directories(real-core-e2e-test PRIVATE src)
 target_link_libraries(real-core-e2e-test PRIVATE
@@ -325,8 +319,6 @@ qt_add_executable(core-semantic-contract-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 target_include_directories(core-semantic-contract-test PRIVATE src)
 target_link_libraries(core-semantic-contract-test PRIVATE
@@ -359,8 +351,6 @@ qt_add_executable(real-core-ui-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 qt_add_resources(real-core-ui-test qml_ui_test_resources
     PREFIX "/"
@@ -439,8 +429,6 @@ qt_add_executable(real-core-matrix-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 qt_add_resources(real-core-matrix-test qml_matrix_test_resources
     PREFIX "/"
@@ -514,8 +502,6 @@ qt_add_executable(ui-behavior-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 qt_add_resources(ui-behavior-test qml_behavior_test_resources
     PREFIX "/"
@@ -589,8 +575,6 @@ qt_add_executable(ui-accessibility-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 qt_add_resources(ui-accessibility-test qml_accessibility_test_resources
     PREFIX "/"
@@ -666,8 +650,6 @@ qt_add_executable(ui-visual-state-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 target_compile_definitions(ui-visual-state-test PRIVATE
     KIKIMORA_GOLDEN_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
@@ -777,8 +759,6 @@ qt_add_executable(tray-live-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 target_include_directories(tray-live-test PRIVATE src)
 target_link_libraries(tray-live-test PRIVATE
@@ -802,8 +782,6 @@ qt_add_executable(tray-menu-test
     src/models/RoleListModel.cpp
     src/models/RoleListModel.h
     src/core/CoreBackend.cpp
-    src/core/TunnelImport.cpp
-    src/core/TunnelImport.h
 )
 target_include_directories(tray-menu-test PRIVATE src)
 target_link_libraries(tray-menu-test PRIVATE
