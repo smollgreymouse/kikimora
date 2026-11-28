@@ -199,3 +199,22 @@ func TestSubscriptionFingerprintCoversRenderedRoleFields(t *testing.T) {
 		t.Fatal("an unchanged snapshot must keep its fingerprint")
 	}
 }
+
+// 09G-W4.3: a profile-default change is rendered state — the subscription
+// fingerprint must move when only profile_defaults changes.
+func TestSubscriptionFingerprintCoversProfileDefaults(t *testing.T) {
+	base := Snapshot{
+		CoreState:       "Ready",
+		AggregateState:  "Ready",
+		ActiveProfile:   "home",
+		UnderlaySummary: "Wi-Fi",
+		Profiles:        []string{"default"},
+		ProfileDefaults: map[string]string{"home": "direct"},
+	}
+	fingerprint := subscriptionFingerprint(base)
+	changed := base
+	changed.ProfileDefaults = map[string]string{"home": "alpha"}
+	if subscriptionFingerprint(changed) == fingerprint {
+		t.Fatal("a profile-default change must move the subscription fingerprint")
+	}
+}

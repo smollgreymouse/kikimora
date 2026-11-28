@@ -1009,6 +1009,110 @@ func (m *Manager) ProfileDefault(profile string) string {
 	return config.BypassDirect
 }
 
+// SetProfileDefault stages the per-profile default-route preference
+// (09G-W4.3). An INACTIVE profile accepts any valid preference — direct or
+// a role of that profile, connected or not — as pure metadata: bypass.conf
+// and the running roles stay untouched. The ACTIVE profile commits its
+// preference through the protected effective handover; a disconnected role
+// is rejected there (zero mutation) because policyMu is never held while a
+// Toad starts — the UI stages that choice through the profile switch
+// instead.
+func (m *Manager) SetProfileDefault(ctx context.Context, profile, mode string) error {
+	mode = strings.TrimSpace(mode)
+	if err := config.ValidateProfileDefaultMode(mode); err != nil {
+		return err
+	}
+	if m.configDir == "" {
+		return fmt.Errorf("the core has no configuration directory")
+	}
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+
+	m.mu.Lock()
+	active := m.activeProfile
+	_, profileKnown := m.profileToRoles[profile]
+	oldMap := make(map[string]string, len(m.profileDefaults))
+	for entry, value := range m.profileDefaults {
+		oldMap[entry] = value
+	}
+	m.mu.Unlock()
+	if !profileKnown && profile != "default" {
+		return fmt.Errorf("profile %q does not exist", profile)
+	}
+
+	// Validate the mode against the profile: direct, or a role that belongs
+	// to it (an inactive profile may reference a disconnected role; the
+	// active profile's handover requires enabled).
+	m.mu.Lock()
+	var validationErr error
+	if mode != config.BypassDirect {
+		validationErr = m.validateBypassRoleForProfileLocked(mode, profile, active == profile)
+	}
+	m.mu.Unlock()
+	if validationErr != nil {
+		return validationErr
+	}
+
+	inactive := profile != active
+	if inactive {
+		// Pure metadata: durably write the map, publish, bump. bypass.conf
+		// and the running roles are untouched.
+		m.mu.Lock()
+		clone := make(map[string]string, len(oldMap)+1)
+		for entry, value := range oldMap {
+			clone[entry] = value
+		}
+		clone[profile] = mode
+		m.mu.Unlock()
+		if err := config.WriteProfileDefaults(m.configDir, config.ProfileDefaults{
+			Schema: config.ProfileDefaultsSchema, Profiles: clone,
+		}); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		m.profileDefaults = clone
+		m.bumpLocked()
+		m.mu.Unlock()
+		return nil
+	}
+
+	// Active profile: preference + protected effective handover commit as
+	// one transaction; a handover failure restores the exact previous map.
+	newMap := make(map[string]string, len(oldMap)+1)
+	for entry, value := range oldMap {
+		newMap[entry] = value
+	}
+	newMap[profile] = mode
+	if err := config.WriteProfileDefaults(m.configDir, config.ProfileDefaults{
+		Schema: config.ProfileDefaultsSchema, Profiles: newMap,
+	}); err != nil {
+		return err
+	}
+	if err := m.setBypassModeForProfilePolicyLocked(ctx, profile, mode); err != nil {
+		// Roll the exact old defaults image back; the handover helper proved
+		// its own rollback to the previous owner before returning an error.
+		if restoreErr := config.WriteProfileDefaults(m.configDir, config.ProfileDefaults{
+			Schema: config.ProfileDefaultsSchema, Profiles: oldMap,
+		}); restoreErr != nil {
+			m.mu.Lock()
+			m.quarantinePolicyAuthorityLocked(fmt.Sprintf(
+				"the profile-default restore after the failed handover is unproved: %v", restoreErr))
+			m.mu.Unlock()
+			return fmt.Errorf("the handover failed (%v) and the preference restore failed: %w", err, restoreErr)
+		}
+		m.mu.Lock()
+		m.profileDefaults = oldMap
+		m.bumpLocked()
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Lock()
+	m.profileDefaults = newMap
+	m.bumpLocked()
+	m.mu.Unlock()
+	return nil
+}
+
 // ReconcileActiveProfileDefault makes the ACTIVE profile's durable
 // preference agree with whatever strict bypass.conf recovery proved as the
 // effective owner (09G-W4.1). Startup-only: it runs after
@@ -1124,12 +1228,26 @@ func (m *Manager) validateProfileBypassLocked(profile string) error {
 // validateBypassRoleLocked rejects a default-route role that does not exist or
 // that the active profile disables.
 func (m *Manager) validateBypassRoleLocked(role string) error {
+	// The historical shape: the active profile, requireEnabled=true
+	// (09G-W4.3 keeps the old contract for the public wrapper).
+	return m.validateBypassRoleForProfileLocked(role, m.activeProfile, true)
+}
+
+// validateBypassRoleForProfileLocked checks one candidate default-route owner
+// against an explicit profile (09G-W4.3): existence, membership in THAT
+// profile, the managed zone identity, no removal fence and — when
+// requireEnabled is set — an enabled role. Callers hold m.mu.
+func (m *Manager) validateBypassRoleForProfileLocked(
+	role string,
+	profile string,
+	requireEnabled bool,
+) error {
 	r, ok := m.roles[role]
 	if !ok {
 		return fmt.Errorf("unknown role %q for the global default route", role)
 	}
-	if !slices.Contains(m.profileToRoles[m.activeProfile], role) {
-		return fmt.Errorf("role %q is not enabled by the active profile %q", role, m.activeProfile)
+	if !slices.Contains(m.profileToRoles[profile], role) {
+		return fmt.Errorf("role %q does not belong to the profile %q", role, profile)
 	}
 	// PC8A §1.5 / R8A §1.3: in managed mode EVERY default-route role must
 	// carry a stable unique managed zone identity — the guard is gated only
@@ -1144,9 +1262,11 @@ func (m *Manager) validateBypassRoleLocked(role string) error {
 	if r.removalPending {
 		return fmt.Errorf("role %q is pending removal; it cannot become the global default route", role)
 	}
-	// R8B §2.7: a disconnected role must not become the durable default
-	// route — the policy would point at a tunnel the operator turned off.
-	if r.enabled == false {
+	// R8B §2.7 (requireEnabled): a disconnected role must not become the
+	// durable default route — the policy would point at a tunnel the
+	// operator turned off. An inactive-profile PREFERENCE may reference a
+	// disconnected role; only the effective handover requires enabled.
+	if requireEnabled && r.enabled == false {
 		return fmt.Errorf(
 			"role %q is disconnected; connect it before making it the global default route",
 			role)
@@ -1211,12 +1331,30 @@ func (m *Manager) BypassMode() string {
 // the old Leshy policy, and returns a visible error instead of exposing a
 // half-switched default path.
 func (m *Manager) SetBypassMode(mode string) error {
+	// 09G-W4.3: the compatibility wrapper — the effective owner change is
+	// scoped to the ACTIVE profile and runs the protected handover body
+	// through the profile-aware private path.
+	ctx := context.Background()
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	m.mu.Lock()
+	active := m.activeProfile
+	m.mu.Unlock()
+	return m.setBypassModeForProfilePolicyLocked(ctx, active, mode)
+}
+
+// setBypassModeForProfilePolicyLocked performs the protected effective
+// default-owner change for one profile (09G-W4.3). The caller holds
+// policyMu; the helper must never acquire it again.
+func (m *Manager) setBypassModeForProfilePolicyLocked(
+	ctx context.Context,
+	profile string,
+	mode string,
+) error {
 	// The bypass commit is part of the same policy transaction as the profile
 	// and membership edits (AUD1 §2.4): validation and commit must observe one
 	// serialized composition, otherwise a concurrent membership edit could
 	// disable the new owner between validation and commit.
-	m.policyMu.Lock()
-	defer m.policyMu.Unlock()
 	mode = strings.TrimSpace(mode)
 	if mode == "" {
 		mode = config.BypassDirect
@@ -1224,7 +1362,7 @@ func (m *Manager) SetBypassMode(mode string) error {
 
 	m.mu.Lock()
 	if mode != config.BypassDirect {
-		if err := m.validateBypassRoleLocked(mode); err != nil {
+		if err := m.validateBypassRoleForProfileLocked(mode, profile, true); err != nil {
 			m.mu.Unlock()
 			return err
 		}
@@ -1237,7 +1375,6 @@ func (m *Manager) SetBypassMode(mode string) error {
 	if mode != config.BypassDirect {
 		newOwner = mode
 	}
-	ctx := context.Background()
 
 	// PC8A §1.2: capture the exact bypass.conf image BEFORE any mutation. A
 	// pre-existing unreadable file is an error here, never "absent" — the

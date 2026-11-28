@@ -94,6 +94,9 @@ type Snapshot struct {
 	UnderlaySummary string            `json:"underlay_summary"`
 	Underlay        netstate.Snapshot `json:"underlay"`
 	LeshySupported  bool              `json:"leshy_supported"`
+	// ProfileDefaults carries the durable per-profile default preference
+	// (09G-W4.3). bypass_mode stays the effective ACTIVE owner.
+	ProfileDefaults map[string]string `json:"profile_defaults"`
 	Observers       ObserverState     `json:"observers"`
 	Roles           []RoleSnapshot    `json:"roles"`
 	BackendKind     string            `json:"backend_kind,omitempty"`
@@ -2975,6 +2978,7 @@ func (m *Manager) snapshotLocked() Snapshot {
 		UnderlaySummary:             underlaySummary(m.underlay),
 		Underlay:                    m.underlay,
 		LeshySupported:              leshyPlatformSupported(),
+		ProfileDefaults:             m.profileDefaultsSnapshotLocked(),
 		Observers:                   obs,
 		Roles:                       rows,
 		StartupReady:                m.startupReady,
@@ -3350,6 +3354,16 @@ func (m *Manager) Profiles() []string {
 	}
 	sort.Strings(profiles)
 	return profiles
+}
+
+// profileDefaultsSnapshotLocked copies the durable preference map for the
+// snapshot. Callers hold m.mu.
+func (m *Manager) profileDefaultsSnapshotLocked() map[string]string {
+	out := make(map[string]string, len(m.profileDefaults))
+	for profile, mode := range m.profileDefaults {
+		out[profile] = mode
+	}
+	return out
 }
 
 func (m *Manager) rebuildProfileMapLocked() {

@@ -265,6 +265,12 @@ func subscriptionFingerprint(snapshot Snapshot) string {
 			strconv.FormatBool(role.Parking.Active),
 			strconv.FormatBool(role.LeshyIPv6))
 	}
+	// 09G-W4.3: the per-profile default preference is rendered state. Go's
+	// JSON encoder orders string-keyed maps deterministically, so the marshal
+	// is a stable fingerprint contribution.
+	if defaultsJSON, err := json.Marshal(snapshot.ProfileDefaults); err == nil {
+		parts = append(parts, string(defaultsJSON))
+	}
 	return strings.Join(parts, "\x1f")
 }
 

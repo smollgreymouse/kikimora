@@ -38,7 +38,7 @@ const (
 // reconstruction path at recovery time; no arbitrary absolute paths are
 // persisted.
 type ProfileUndoFile struct {
-	Kind    string `json:"kind"` // "role" | "registry" | "desired"
+	Kind    string `json:"kind"` // "role" | "registry" | "desired" | "defaults"
 	Name    string `json:"name,omitempty"`
 	Existed bool   `json:"existed"`
 	Mode    uint32 `json:"mode"`
@@ -181,6 +181,8 @@ func undoFilePath(stateDir, configDir string, file ProfileUndoFile) (string, err
 		return filepath.Join(configDir, name+".toml"), nil
 	case "registry":
 		return declaredProfilesPath(configDir), nil
+	case "defaults":
+		return ProfileDefaultsPath(configDir), nil
 	case "desired":
 		return filepath.Join(stateDir, "desired.json"), nil
 	default:

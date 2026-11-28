@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -90,6 +91,9 @@ type ProfileCompositionPlan struct {
 	// names the complete registry content the commit writes; an empty slice is
 	// valid and clears the registry.
 	DeclaredProfiles *[]string
+	// ProfileDefaults nil leaves profile-defaults.json untouched (09G-W4.2).
+	// A non-nil pointer names the complete preference map the commit writes.
+	ProfileDefaults *map[string]string
 }
 
 // profileFileSnapshot is the exact-byte image of one affected file: original
@@ -107,6 +111,7 @@ type profileFileSnapshot struct {
 type ProfileCompositionTxn struct {
 	roleFiles []profileFileSnapshot
 	registry  *profileFileSnapshot
+	defaults  *profileFileSnapshot
 	committed bool
 }
 
@@ -174,7 +179,66 @@ func PrepareProfileComposition(dir string, plan ProfileCompositionPlan) (*Profil
 		}
 		tx.registry = &snap
 	}
+	if plan.ProfileDefaults != nil {
+		snap, err := prepareDefaultsFile(dir, *plan.ProfileDefaults)
+		if err != nil {
+			return nil, err
+		}
+		tx.defaults = &snap
+	}
 	return tx, nil
+}
+
+// prepareDefaultsFile snapshots profile-defaults.json and renders the exact
+// bytes the commit writes (09G-W4.2). Content identical to the current file
+// produces a nil next, which the commit skips.
+func prepareDefaultsFile(dir string, defaults map[string]string) (profileFileSnapshot, error) {
+	value := ProfileDefaults{Schema: ProfileDefaultsSchema, Profiles: defaults}
+	for profile, mode := range value.Profiles {
+		if !ValidateInstanceName(profile) {
+			return profileFileSnapshot{}, fmt.Errorf("invalid profile name %q in profile defaults", profile)
+		}
+		if err := ValidateProfileDefaultMode(mode); err != nil {
+			return profileFileSnapshot{}, fmt.Errorf("profile %q: %w", profile, err)
+		}
+	}
+	path := ProfileDefaultsPath(dir)
+	snap := profileFileSnapshot{path: path, mode: 0o600}
+	data, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		snap.existed = false
+	case err != nil:
+		return profileFileSnapshot{}, fmt.Errorf("snapshot profile defaults: %w", err)
+	default:
+		snap.existed = true
+		snap.data = data
+		if info, statErr := os.Stat(path); statErr == nil {
+			snap.mode = info.Mode().Perm()
+		}
+	}
+	payload, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return profileFileSnapshot{}, fmt.Errorf("encode profile defaults: %w", err)
+	}
+	next := append(append([]byte(nil), payload...), '\n')
+	if !bytes.Equal(next, snap.data) {
+		snap.next = next
+	}
+	return snap, nil
+}
+
+// Defaults exposes the original image of profile-defaults.json; nil when the
+// transaction does not touch it (09G-W4.2).
+func (tx *ProfileCompositionTxn) Defaults() *ProfileUndoImage {
+	if tx == nil || tx.defaults == nil {
+		return nil
+	}
+	return &ProfileUndoImage{
+		Existed: tx.defaults.existed,
+		Mode:    tx.defaults.mode,
+		Data:    tx.defaults.data,
+	}
 }
 
 // prepareMembershipFile snapshots one role TOML and encodes the exact bytes the
@@ -288,6 +352,13 @@ func (tx *ProfileCompositionTxn) Commit() error {
 			return errors.Join(err, tx.Rollback())
 		}
 	}
+	// 09G-W4.2: profile-defaults.json commits last (role TOMLs, then
+	// profiles.list, then the preference file).
+	if tx.defaults != nil {
+		if err := tx.defaults.write(); err != nil {
+			return errors.Join(err, tx.Rollback())
+		}
+	}
 	// The membership move must leave every rewritten tunnel usable: a rejected
 	// TOML would break the next core start. This mirrors the single-file
 	// verification the old SetTunnelProfiles performed after its write.
@@ -315,6 +386,9 @@ func (tx *ProfileCompositionTxn) Rollback() error {
 	}
 	if tx.registry != nil {
 		errs = append(errs, tx.registry.restore())
+	}
+	if tx.defaults != nil {
+		errs = append(errs, tx.defaults.restore())
 	}
 	return errors.Join(errs...)
 }
