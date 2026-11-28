@@ -107,7 +107,63 @@ docs/toad-steps/09g-linux-desktop-execution-plans.md
     standing designed W3 red gate, unchanged).
     Next: W3 live role lifecycle (W3.1 role-state/secrets paths + full
     Config writer).
-~~~
+
+09G execution status (2026-11-28): W3 DONE (evidence:
+    docs/toad-steps/09g-execution-log.md). The live role lifecycle landed as
+    W3.1 explicit role-state/secret roots plus a full Config writer, W3.2/W3.3
+    dynamic Controller and SelectedRouteManager role registration, W3.4/W3.5
+    canonical import types with core-owned secret files, W3.6/W3.7 one live add
+    transaction and the live remove transaction, W3.8-W3.10 the live CRUD API
+    surface with capability-gated desktop import and no restart assumptions,
+    plus the mandatory live lifecycle gate rows. A created or imported role is
+    visible in the next authoritative snapshot without a core restart.
+
+09G execution status (2026-11-28): W4 DONE (evidence:
+    docs/toad-steps/09g-execution-log.md). W4.1 added the durable per-profile
+    default preference and, in the residual audit, the startup reconciliation
+    that was never actually CALLED. W4.2 carried that preference into the
+    existing crash-atomic composition transaction and made CreateProfile commit
+    the new profile's default inside it. W4.3 completed the wire surface the
+    previous commit claimed but did not dispatch (SetProfileDefault), and made
+    the protected handover profile-aware. W4.4 replaced the old
+    "flip activeProfile, persist, settle" switch with one journaled operation
+    (prepared -> bypass_in_progress -> bypass_committed -> desired_committed):
+    the target default is staged as an unpublished warmup role, the target
+    intent is persisted before the protected handover, the in-memory commit
+    happens only after the handover succeeded, promotion publishes exactly once,
+    and startup recovery finishes or rolls back the recorded outcome BEFORE any
+    role/profile state is loaded. policyMu is released across the readiness wait
+    because compositionTransition rejects every other policy mutation. W4.5-W4.7
+    added profile rename, profile remove with the required fallback switch, and
+    DisconnectDefaultRole with the advertised "disconnect-and-direct" action
+    while DisconnectRole keeps its fail-closed rejection. W4.8 put all of it in
+    the desktop: the default-route row edits the configured per-profile
+    preference with an inline precondition instead of an impossible choice, the
+    selector is a single one-action switch with live progress, the profile sheet
+    renames/deletes behind profile-crud-v1, and both backends close their
+    mutation gates from the core's own composition_transition.
+
+09G execution status (2026-11-28): W5 DONE (evidence:
+    docs/toad-steps/09g-execution-log.md). W5.1/W5.2 separated the immutable
+    technical role id from an editable display name and added the non-secret
+    configured projection to the snapshot and the fingerprint. W5.3 gave the
+    desktop the same separation (a stopped role still shows its configured
+    server/interface/address/MTU). W5.4/W5.5 defined the explicit role patch and
+    a pure builder that validates on a deep clone, so a rejected edit cannot
+    touch the live configuration. W5.6 added a forced config-reload recovery
+    action distinct from a transport restart, with every driver implementation
+    updated in the same commit. W5.7/W5.8 made UpdateRole transactional: a
+    stopped role commits durably, a connected role proves the new configuration
+    on a replacement process and otherwise restores the exact old bytes, and an
+    unproved rollback quarantines policy authority instead of reporting a
+    half-applied edit. W5.9 made the role configuration editable in the drawer
+    with a write-only credential and a draft that joins the composite dirty
+    close. Gates: Go unit/race scopes green; Layer A/B required suites green
+    (real-core-client 36/0, role-list-model 13/0, system-theme 5/0, ui-behavior
+    44/0 over five consecutive runs, ui-accessibility 10/0 +DPR2, tray-menu
+    12/0). The Layer-C real-core suites need the lab VM and a real Leshy; that
+    run is NOT yet recorded.
+    Next: W6 release closure (W6.1 acceptance wiring/roadmap).
 
 Highest-priority blocker groups now include:
 

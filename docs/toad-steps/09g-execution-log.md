@@ -1108,45 +1108,36 @@ remaining blockers: none for W2; next sub-step W3.1
 
 ## W3
 
-### W3.1 — role-state/secrets paths + full Config writer
+Status: DONE — 2026-11-28 (implemented across d044492, 416a1de, 6b1580b,
+1895933, 94dd96e, 51e590d, d71caf8, a419ee5; see the commit list below)
 
-Status: NOT STARTED
-
-### W3.2 — dynamic Controller roles
-
-Status: NOT STARTED
-
-### W3.3 — dynamic SelectedRouteManager zones
-
-Status: NOT STARTED
-
-### W3.4 — canonical import Config builder
-
-Status: NOT STARTED
-
-### W3.5 — core-owned OpenConnect secrets
-
-Status: NOT STARTED
-
-### W3.6 — live add transaction
-
-Status: NOT STARTED
-
-### W3.7 — live remove transaction
-
-Status: NOT STARTED
-
-### W3.8 — API handlers/field errors
-
-Status: NOT STARTED
-
-### W3.9 — desktop canonical import UI
-
-Status: NOT STARTED
-
-### W3.10 — remove restart-only assumptions
-
-Status: NOT STARTED
+~~~text
+steps: W3.1 .. W3.10
+source SHAs: d044492 (W3.1 explicit role-state/secret paths + full Config
+    writer), 416a1de (W3.2/W3.3 dynamic Controller and SelectedRouteManager
+    role registration), 6b1580b (W3.4/W3.5 canonical import types and
+    core-owned secret files), 1895933 (W3.6/W3.7 one live add transaction and
+    the live remove transaction), 94dd96e (W3.8-W3.10 live CRUD API surface,
+    capability-gated desktop import, no restart assumptions), 51e590d (the
+    mandatory live lifecycle gate rows), d71caf8 + a419ee5 (the matrix import
+    row uses the live create; the fake uses its own block helpers; the
+    import/create control names belong to the active mode)
+done criteria verified:
+    - CreateTunnel/ImportTunnel/CreateOpenConnectTunnel land a role that is
+      visible in the next authoritative snapshot, stopped and desired=false,
+      with no core restart
+    - RemoveTunnel removes a loaded stopped role live
+    - the desktop import is capability-gated (live-role-crud-v1,
+      canonical-import-v1, openconnect-create-v1) and never parses a provider
+      share format itself
+    - core-owned OpenConnect secrets live under the core secret directory at
+      0600 and never enter the TOML, argv, logs or diagnostics
+commands:
+    host (this run): go test ./internal/control/ ./internal/config/ — green
+notes:
+    - no VM run is recorded for W3 in this log; the VM-side Layer-C rows for
+      the live lifecycle are the W3 gate rows added in 51e590d
+remaining blockers: none for W3; the W4 entries below continue the packet
 
 ---
 
@@ -1154,35 +1145,199 @@ Status: NOT STARTED
 
 ### W4.1 — profile-default durable store
 
-Status: NOT STARTED
+Status: DONE — c7ec400 and 25eab3a
+
+~~~text
+step: W4.1
+source SHAs: c7ec400 (the store itself), 25eab3a (the two gaps this audit
+    found: startup reconciliation was never CALLED, and CreateProfile did not
+    commit the new profile's default preference)
+files: toad/internal/config/profile_defaults.go, profile_defaults_test.go,
+    toad/internal/control/config_api.go, control.go,
+    toad/cmd/kikimora-core/main.go
+done criteria verified:
+    - profile-defaults.json is schema 1, profile -> direct|role, missing file
+      reads empty, malformed JSON/schema/key/mode is a hard error, writes are
+      0600 durable atomic
+    - the Manager validates every entry against the loaded composition
+      (referenced profile exists, a non-direct role exists and belongs to it)
+    - ReconcileActiveProfileDefault makes the ACTIVE profile's preference agree
+      with whatever strict bypass.conf recovery proved, and is called in BOTH
+      startup desired branches before ValidateStartupDesiredPolicy
+commands:
+    host: go test ./internal/config/ ./internal/control/ — green
+remaining blockers: none
 
 ### W4.2 — defaults in profile composition transaction
 
-Status: NOT STARTED
+Status: DONE — f377bb4 and 25eab3a
+
+~~~text
+step: W4.2
+source SHAs: f377bb4 (the transaction image), 25eab3a (CreateProfile commits
+    name->direct in the same transaction; the undo journal carries the defaults
+    image)
+files: toad/internal/config/create_profiles.go, profile_undo.go,
+    toad/internal/control/config_api.go
+done criteria verified:
+    - ProfileCompositionPlan.ProfileDefaults / ProfileCompositionTxn.Defaults()
+      carry one optional defaults image, committed LAST (role TOMLs,
+      profiles.list, profile-defaults.json)
+    - rollback restores exact original bytes/mode/existence; the new "defaults"
+      undo kind maps to ProfileDefaultsPath
+    - a new profile's preference commits inside the same transaction
+commands:
+    host: go test ./internal/config/ ./internal/control/ — green
+remaining blockers: none
 
 ### W4.3 — profile-default API/bypass helper
 
-Status: NOT STARTED
+Status: DONE — f377bb4 and 25eab3a
+
+~~~text
+step: W4.3
+source SHAs: f377bb4 (SetBypassMode wrapper, the profile-aware validation and
+    SetProfileDefault), 25eab3a (the missing wire dispatch the previous commit
+    claimed)
+files: toad/internal/control/config_api.go, api.go, api_test.go, control.go,
+    api_w4_dispatch_test.go
+done criteria verified:
+    - SetProfileDefault is reachable through Handle (the W4.3 commit message
+      claimed it, but api.go had no case for it — found and fixed here)
+    - an INACTIVE profile commits pure metadata; the ACTIVE profile commits the
+      preference and the protected handover together, restoring the exact old
+      map when the handover fails
+    - a disconnected role is rejected for the ACTIVE profile with zero
+      mutation, and accepted as a future preference for an inactive one
+    - snapshot carries profile_defaults; the subscription fingerprint covers it
+commands:
+    host: go test ./internal/control/ — green (TestW4APIDispatch)
+remaining blockers: none
 
 ### W4.4 — crash-safe atomic profile switch
 
-Status: NOT STARTED
+Status: DONE — 25eab3a, 894608b
+
+~~~text
+step: W4.4
+source SHAs: 25eab3a (journal, warmup, transition token, the atomic switch),
+    894608b (the stale-settlement fence proven deterministically)
+files: toad/internal/control/profile_switch_journal.go, profile_switch.go,
+    profile_switch_test.go, control.go, config_api.go,
+    toad/cmd/kikimora-core/main.go
+done criteria verified:
+    - profile-switch.json records prepared -> bypass_in_progress ->
+      bypass_committed -> desired_committed with previous+target desired state,
+      0600 durable atomic, crypto-random 128-bit lowercase-hex id
+    - recovery consumes the journal BEFORE NewManager loads any role/profile
+      state, validating identity straight from disk: prepared restores
+      PreviousDesired, bypass_in_progress follows strict bypass.conf (old owner
+      rolls back, new owner rolls forward, anything else fails startup closed),
+      the committed phases always roll forward and only clean up
+    - the live protocol stages the target default as an unpublished warmup role
+      (start + validate, Publication.Published stays false, no automatic
+      recovery on validation-pending), persists the target intent, runs the
+      protected handover, publishes the in-memory commit, promotes the warmup
+      exactly once and settles under a fenced epoch
+    - policyMu is released across the 30s readiness wait, which is safe only
+      because compositionTransition is active; every other policy mutation
+      rejects with the designed "profile switch ... in progress" error
+    - the snapshot publishes the non-secret composition_transition view (no id)
+commands:
+    host: go test ./internal/control/ ./internal/config/ — green; the fence
+        test runs deterministically (6 consecutive full-package runs)
+notes:
+    - a real bug was found by the rollback test: previousDesiredLocked was
+      derived from the profile membership, so the implicit "default" profile
+      (which contains every role) resurrected a role the operator had
+      disconnected. It now renders the live role flags, and a staged role's
+      temporary Desired=true is never treated as durable intent
+    - the old SetActiveProfile rejection of a profile that disables the current
+      default owner is replaced by the atomic switch: the test now proves the
+      surviving invariant (the active profile never excludes the effective
+      owner, and the previous owner is released, not silently dropped)
+remaining blockers: none
 
 ### W4.5 — profile rename
 
-Status: NOT STARTED
+Status: DONE — 25eab3a
+
+~~~text
+step: W4.5
+files: toad/internal/control/profile_lifecycle.go, profile_lifecycle_test.go
+done criteria verified:
+    - default is immutable; the source must exist; the target must be valid and
+      new; rejected while compositionTransition is active
+    - one ProfileCompositionPlan moves every role TOML reference, profiles.list
+      and the defaults key; a rename of the ACTIVE profile also persists the
+      renamed durable intent
+    - no process is started or stopped
+remaining blockers: none
 
 ### W4.6 — profile remove
 
-Status: NOT STARTED
+Status: DONE — 25eab3a
 
-### W4.7 — safe disconnect of default owner
+~~~text
+step: W4.6
+done criteria verified:
+    - default cannot be removed; an unknown profile is rejected
+    - removing the ACTIVE profile requires an existing, different fallback and
+      runs SetActiveProfile BEFORE the delete, so a crash leaves the old
+      profile present but inactive
+    - the delete removes the registry entry, every role membership (falling
+      back to ["default"] so no role vanishes) and the defaults entry
+remaining blockers: none
 
-Status: NOT STARTED
+### W4.7 — safe disconnect of the default owner
+
+Status: DONE — 25eab3a
+
+~~~text
+step: W4.7
+done criteria verified:
+    - DisconnectRole keeps its fail-closed rejection (its existing test is
+      unchanged)
+    - DisconnectDefaultRole performs the protected handover to direct and then
+      the ordinary disconnect, so a crash leaves the role connected with a
+      direct default — safe and retryable
+    - the snapshot advertises "disconnect-and-direct" for the effective owner
+      instead of the impossible bare disconnect
+remaining blockers: none
 
 ### W4.8 — desktop profile/default UI
 
-Status: NOT STARTED
+Status: DONE — 2e6645b
+
+~~~text
+step: W4.8
+files: desktop/qml/Controls/KDefaultRouteRow.qml, desktop/qml/Main.qml,
+    desktop/qml/Drawers/ProfileDrawer.qml,
+    desktop/src/core/CoreBackend.h, RealCoreClient.{h,cpp},
+    FakeCoreBackend.{h,cpp}, desktop/src/models/RoleListModel.{h,cpp},
+    desktop/tests/UiBehaviorTest.cpp, RoleListModelTest.cpp
+done criteria verified:
+    - the default-route row edits the CONFIGURED preference of its profile
+      (Core.activeProfileDefault, NOTIFY-backed — a binding over an invokable is
+      evaluated once and would never follow a snapshot), stores the stable role
+      id and renders the label
+    - an impossible choice is never sent: in the ACTIVE profile a disconnected
+      role is disabled with the inline reason, and nothing reaches the core
+    - the selector sends exactly one setActiveProfile, disables while
+      compositionTransitionActive and shows the live A -> B progress
+    - ProfileDrawer has rename/delete behind profile-crud-v1 only, closes its
+      dialogs only on a matching success, requires the fallback for the active
+      profile, and its empty hint counts THIS profile's roles
+    - both backends implement the four new methods and advertise
+      disconnect-and-direct; safeToMutate is false during a switch
+commands:
+    host: desktop/tests/run-required-suites.sh build/desktop-local
+        real-core-client-test role-list-model-test system-theme-test
+        ui-behavior-test ui-accessibility-test tray-menu-test —
+        real-core-client 36/0, role-list-model 12/0, system-theme 5/0,
+        ui-behavior 43/0, ui-accessibility 10/0 (+DPR2 10/0), tray-menu 12/0,
+        zero mandatory skips
+remaining blockers: none; W4 is DONE
 
 ---
 
@@ -1190,80 +1345,207 @@ Status: NOT STARTED
 
 ### W5.1 — stable display name
 
-Status: NOT STARTED
+Status: DONE — 4a0e0dd
+
+~~~text
+step: W5.1
+files: toad/internal/config/config.go, display_name.go,
+    toad/internal/control/configured_role.go, control.go, role_identity_test.go
+done criteria verified:
+    - Config.Name stays the immutable technical id; DisplayName is a separate
+      editable label with no uniqueness requirement and empty means the id
+    - ValidateDisplayName rejects an untrimmed value, >80 runes, line breaks,
+      tabs and control characters
+    - snapshotRoleLocked sets ID = cfg.Name and Label = EffectiveDisplayName;
+      two roles may share a label and an id-addressed command still reaches
+      exactly one role
+remaining blockers: none
 
 ### W5.2 — configured-role snapshot
 
-Status: NOT STARTED
+Status: DONE — 4a0e0dd
+
+~~~text
+step: W5.2
+done criteria verified:
+    - ConfiguredRoleSnapshot carries display name, address, MTU and per-protocol
+      non-secret fields; credentials appear only as *_set flags
+    - a test asserts the encoded snapshot never contains a credential literal,
+      both for the projection alone and for the whole role snapshot
+    - the subscription fingerprint covers each role's Configured, so a
+      display-name/endpoint/MTU change pushes with no runtime change
+remaining blockers: none
 
 ### W5.3 — Qt configured/runtime model
 
-Status: NOT STARTED
+Status: DONE — 0a84f72
+
+~~~text
+step: W5.3
+files: desktop/src/models/RoleListModel.{h,cpp},
+    desktop/src/core/RealCoreClient.cpp, FakeCoreBackend.{h,cpp},
+    desktop/tests/RoleListModelTest.cpp
+done criteria verified:
+    - RoleSnapshot gains displayName/configuredInterface/configuredAddresses/
+      configuredMtu/configuredProtocol (one QVariantMap per protocol)
+    - a STOPPED role still shows its configured server/interface/address/MTU;
+      a Ready role adds live truth without overwriting it
+    - the normal settings surface shows the configured endpoint while
+      sessionEndpoint stays separate
+commands:
+    host: role-list-model-test 13/0 (new
+        configuredProjectionIsIndependentOfRuntime)
+remaining blockers: none
 
 ### W5.4 — RolePatch API types
 
-Status: NOT STARTED
+Status: DONE — bf70019
+
+~~~text
+step: W5.4
+files: toad/internal/control/role_edit.go, role_edit_test.go, api.go
+done criteria verified:
+    - AVG/VLESS/OpenConnect/RolePatch carry the exact snake_case wire keys
+    - a literal JSON decode test pins every multiword key for all three
+      protocols
+    - Request carries role_patch and Handle dispatches UpdateRole, mapping the
+      stable field keys onto the wire field_errors
+remaining blockers: none
 
 ### W5.5 — pure patch builder
 
-Status: NOT STARTED
+Status: DONE — bf70019
 
-### W5.6 — forced config-reload recovery
+~~~text
+step: W5.5
+done criteria verified:
+    - Config.Clone is a manual structural deep copy (unexported legacyVPNPath
+      preserved, every slice and nested pointer cloned); a test mutates every
+      cloned part and proves the original is unchanged
+    - applyRolePatch validates on the clone only: exactly one protocol section
+      matching the role's immutable protocol, Name/Interface/StateDir/
+      LeshyZone/EndpointPolicy/Profiles preserved, blank credential keeps the
+      stored one, PSK clearing is explicit, no secret in any message
+    - the OpenConnect secret is deliberately not handled by the pure builder
+remaining blockers: none
 
-Status: NOT STARTED
+### W5.6 — forced config-reload recovery action
+
+Status: DONE — 62e27ef
+
+~~~text
+step: W5.6
+files: toad/internal/core/{reconciler.go,recovery.go,recovery_runner.go,
+    engine.go,reload_config_test.go}, toad/internal/control/
+    {recovery_driver.go,role_config_reload.go}, ten test doubles
+done criteria verified:
+    - ActionReloadConfig/RecoveryReloadConfig are distinct from
+      ActionRestartTransport; neither sequence contains start-transport
+    - the managed order freezes first, runs reload-config where start-transport
+      would be, restores selected routes and unfreezes last
+    - Engine.RecoverAction shares runRecovery with Recover, so ordering,
+      cancellation and product-state commits cannot drift
+    - Manager.replaceRoleProcessForConfigReload invalidates the generation,
+      stops the old process outside m.mu, starts directly (never ConnectRole)
+      and returns core.ErrToadRestartPending
+    - every RecoveryDriver implementation (production plus ten doubles,
+      enumerated with git grep ReleaseResources) gained ReloadConfig; the
+      recording doubles record the new step
+remaining blockers: none
 
 ### W5.7 — transactional UpdateRole
 
-Status: NOT STARTED
+Status: DONE — 1dc3251
+
+~~~text
+step: W5.7
+files: toad/internal/control/role_update.go, role_update_test.go, api.go,
+    control.go, config_api.go, toad/internal/config/{secrets.go,
+    replace_config.go}
+done criteria verified:
+    - preflight rejects a composition transition, another config update, a
+      bypass transition, a removal-pending role and a role busy with recovery
+    - a STOPPED role commits durably (ReplaceTunnelConfig preserves the mode
+      and verifies the load-back identity) and regenerates+reloads; a failure
+      restores the EXACT original bytes through restorePolicyFile
+    - a CONNECTED role claims the single roleConfigUpdate slot, writes the new
+      config, proves it through Engine.RecoverAction(ActionReloadConfig) and
+      succeeds only on a new generation that is Desired, Ready and healthy
+    - any other outcome restores the exact TOML and secret and proves the OLD
+      config on another replacement; an unproved rollback quarantines policy
+      authority instead of reporting a half-applied edit
+    - every other policy mutation rejects while the slot is held; the snapshot
+      publishes role_config_update and the fingerprint covers it
+    - config.RoleSecretPath derives exactly the path WriteRoleSecret wrote
+remaining blockers: none
 
 ### W5.8 — UpdateRole capability/API
 
-Status: NOT STARTED
+Status: DONE — 1dc3251
+
+~~~text
+step: W5.8
+done criteria verified:
+    - the handshake advertises role-edit-v1 and UpdateRole
+    - a rejected patch answers with field_errors carrying the stable keys
+remaining blockers: none
 
 ### W5.9 — editable role UI
 
-Status: NOT STARTED
+Status: DONE — b260bfd
+
+~~~text
+step: W5.9
+files: desktop/qml/Controls/KRoleDetailDrawer.qml, KTextField.qml,
+    desktop/src/core/{CoreBackend.h,RealCoreClient.{h,cpp},
+    FakeCoreBackend.{h,cpp}}, desktop/tests/UiBehaviorTest.cpp
+done criteria verified:
+    - the "Подключение" section is gated on role-edit-v1 and edits display name,
+      endpoint, MTU, addresses and a write-only credential
+    - the patch is built from the diff only; an unchanged edit is a no-op
+    - the draft seeds once per role, follows snapshots only while clean, and
+      joins the composite dirty close
+    - the completion resets the draft only on success; a rejection keeps the
+      operator's text and names the field errors
+commands:
+    host: desktop/tests/run-required-suites.sh build/desktop-local (Layer A/B):
+        real-core-client 36/0, role-list-model 13/0, system-theme 5/0,
+        ui-behavior 44/0 (five consecutive runs), ui-accessibility 10/0
+        (+DPR2), tray-menu 12/0, zero mandatory skips
+notes:
+    - two real test-infrastructure defects were fixed rather than papered over:
+      a QML binding over an invokable never re-evaluates (hence the
+      NOTIFY-backed activeProfileDefault/activeProfileRoleIds/
+      activeProfileConnectedRoleIds), and a bound TextField never reported
+      typing (hence the text alias plus textEdited)
+    - the profile-switch popup test raced the popup animation (2-in-5 flake);
+      it now retries opening until the popup is visibly open
+remaining blockers: none; W5 is DONE
+
+---
+
+## W4/W5 status index
+
+The authoritative W4 and W5 entries are the dated records ABOVE (## W4 starting
+at "W4.1 — profile-default durable store", ## W5 starting at "W5.1 — stable
+display name"). This index exists only so a stub cannot be mistaken for the
+current status:
+
+~~~text
+W4.1 DONE c7ec400 + 25eab3a    W5.1 DONE 4a0e0dd
+W4.2 DONE f377bb4 + 25eab3a    W5.2 DONE 4a0e0dd
+W4.3 DONE f377bb4 + 25eab3a    W5.3 DONE 0a84f72
+W4.4 DONE 25eab3a + 894608b    W5.4 DONE bf70019
+W4.5 DONE 25eab3a              W5.5 DONE bf70019
+W4.6 DONE 25eab3a              W5.6 DONE 62e27ef
+W4.7 DONE 25eab3a              W5.7 DONE 1dc3251
+W4.8 DONE 2e6645b              W5.8 DONE 1dc3251
+                               W5.9 DONE b260bfd
+~~~
+
+Next: W6 (release closure). W4 and W5 are complete; the remaining pre-release
+work is exactly the W6 packet.
 
 ---
 
 ## W6
-
-### W6.1 — acceptance wiring/roadmap
-
-Status: NOT STARTED
-
-### W6.2 — update old G5/U8c assertions
-
-Status: NOT STARTED
-
-### W6.3 — exact source pre-release gates
-
-Status: NOT STARTED
-
-### W6.4 — VERSION 1.5.0 source freeze
-
-Status: NOT STARTED
-
-### W6.5 — hosted CI/artifact freeze
-
-Status: NOT STARTED
-
-### W6.6 — disposable Ubuntu regressions
-
-Status: NOT STARTED
-
-### W6.7 — real installed GNOME/Wayland journey
-
-Status: NOT STARTED
-
-### W6.8 — Windows shared-code regression
-
-Status: NOT STARTED
-
-### W6.9 — operator workstation canary
-
-Status: NOT STARTED
-
-### W6.10 — evidence/tag/release without rebuild
-
-Status: NOT STARTED
