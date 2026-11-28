@@ -951,6 +951,12 @@ void RealCoreClient::handleSnapshot(const QJsonObject &snapshot, bool streamed, 
     // 09G-W5.9: the in-flight role configuration update closes every mutation
     // gate through safeToMutate.
     m_roleConfigUpdate = snapshot.value(QStringLiteral("role_config_update")).toString();
+    // 09G-W4.3: the snapshot carries the EFFECTIVE default owner, so the UI no
+    // longer depends on a GetRoutingLists round-trip having happened. Before
+    // this, a profile switch left m_bypassMode at the previous owner until some
+    // unrelated lists read refreshed it.
+    m_bypassMode = snapshot.value(QStringLiteral("bypass_mode")).toString(m_bypassMode);
+    if (m_bypassMode.isEmpty()) m_bypassMode = QStringLiteral("direct");
     // The active profile's stable role ids and the connected subset, so the
     // default-route row binds to ids and never to a display label (09G-W4.8).
     m_activeProfileRoleIds.clear();

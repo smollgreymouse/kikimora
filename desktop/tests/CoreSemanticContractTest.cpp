@@ -124,12 +124,14 @@ QStringList runContractRows(const SemanticBackend &backend)
 
     // --- row: remove loaded stopped role removes it live ---
     {
-        core->removeTunnel(backend.loadedStoppedRole);
+        const QString requestId = core->removeTunnel(backend.loadedStoppedRole);
         backend.settle();
-        record(QStringLiteral("remove-loaded-stopped-role-live"),
-               findRowById(core, backend.loadedStoppedRoleId).isNull(),
-               QStringLiteral("loaded stopped role %1 survived removeTunnel + settle (lane %2)")
-                   .arg(backend.loadedStoppedRoleId, backend.lane));
+        const bool removed = findRowById(core, backend.loadedStoppedRoleId).isNull();
+        record(QStringLiteral("remove-loaded-stopped-role-live"), removed,
+               QStringLiteral("loaded stopped role %1 survived removeTunnel + settle (lane %2; "
+                              "requestId=%3 lastCommandError=%4)")
+                   .arg(backend.loadedStoppedRoleId, backend.lane, requestId,
+                        core->lastCommandError()));
     }
 
     // --- row: command rejection produces a completion result ---
