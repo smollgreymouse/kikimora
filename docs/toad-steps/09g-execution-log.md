@@ -825,6 +825,11 @@ recovery note (state reconciliation):
     membership — the authoritative snapshot is the only writer), marked
     09G-W2.4 inside its tests; W2.4 execution verifies the remaining
     surface and closes the sub-step.
+    The same VM tree additionally holds the executor's uncommitted W2.5
+    start (drawer drafts keyed by the stable role id: KRoleDetailDrawer.qml,
+    ProfileDrawer.qml, AccessibilityUiTest.cpp, UiBehaviorTest.cpp), kept
+    intact as stash@{0} "w25-wip" in ~/w1-accept after the W2.3 gate ran on
+    the clean committed tree; W2.5 execution resumes from that stash.
 JRN findings advanced:
     JRN-08/JRN-15/JRN-16/JRN-23 groundwork: one generic request-scoped
         completion replaces profileCreationFinished and normal use of the
