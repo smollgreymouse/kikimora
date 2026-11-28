@@ -93,6 +93,10 @@ func (m *Manager) SetTunnelProfiles(name string, profiles []string) (string, err
 		m.policyMu.Unlock()
 		return "", err
 	}
+	if err := m.rejectConfigUpdateLocked("moving a role between profiles"); err != nil {
+		m.policyMu.Unlock()
+		return "", err
+	}
 	path, settlement, err := m.setTunnelProfilesPolicyLocked(name, profiles)
 	m.policyMu.Unlock()
 	if err == nil {
@@ -256,6 +260,10 @@ func (m *Manager) CreateProfile(profile string, roles []string) (int, error) {
 		m.policyMu.Unlock()
 		return 0, err
 	}
+	if err := m.rejectConfigUpdateLocked("creating a profile"); err != nil {
+		m.policyMu.Unlock()
+		return 0, err
+	}
 	added, settlement, err := m.setProfileRolesPolicyLocked(context.Background(), profile, roles, true)
 	m.policyMu.Unlock()
 	// R8A §1.5: a failed call must never start/stop roles per the rejected
@@ -274,6 +282,10 @@ func (m *Manager) CreateProfile(profile string, roles []string) (int, error) {
 func (m *Manager) SetProfileRoles(profile string, roles []string) error {
 	m.policyMu.Lock()
 	if err := m.rejectSwitchLocked("editing the profile roles"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
+	if err := m.rejectConfigUpdateLocked("editing the profile roles"); err != nil {
 		m.policyMu.Unlock()
 		return err
 	}
@@ -1045,6 +1057,27 @@ type policyFileSnapshot struct {
 	Mode    os.FileMode
 }
 
+// restorePolicyFile writes the exact captured image back: original bytes and
+// original mode when the file existed, durable removal when it did not. It is the
+// byte-for-byte rollback a failed edit needs (09G-W5.7); re-encoding a parsed
+// configuration would normalize formatting and could not claim an exact restore.
+func restorePolicyFile(snapshot policyFileSnapshot) error {
+	if !snapshot.Existed {
+		if err := fsutil.RemoveDurable(snapshot.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", snapshot.Path, err)
+		}
+		return nil
+	}
+	mode := snapshot.Mode
+	if mode == 0 {
+		mode = 0o600
+	}
+	if err := fsutil.WriteAtomicFile(snapshot.Path, snapshot.Data, mode); err != nil {
+		return fmt.Errorf("restore %s: %w", snapshot.Path, err)
+	}
+	return nil
+}
+
 // snapshotPolicyFile captures the exact state of one policy file. Any stat or
 // read error other than a clean absence is an error: a rollback that misclassifies
 // a pre-existing unreadable file as absent would durably delete user policy.
@@ -1157,6 +1190,9 @@ func (m *Manager) SetProfileDefault(ctx context.Context, profile, mode string) e
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
 	if err := m.rejectSwitchLocked("changing the profile default route"); err != nil {
+		return err
+	}
+	if err := m.rejectConfigUpdateLocked("changing the profile default route"); err != nil {
 		return err
 	}
 
@@ -1470,6 +1506,9 @@ func (m *Manager) SetBypassMode(mode string) error {
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
 	if err := m.rejectSwitchLocked("changing the default route"); err != nil {
+		return err
+	}
+	if err := m.rejectConfigUpdateLocked("changing the default route"); err != nil {
 		return err
 	}
 	m.mu.Lock()

@@ -20,6 +20,24 @@ const (
 	SecretToken    SecretKind = "token"
 )
 
+// RoleSecretPath derives the exact file WriteRoleSecret writes for one role and
+// kind (09G-W5.7). The edit path needs the same path W3 creation used so it can
+// snapshot the previous image and restore it on rollback. It returns an error
+// for an invalid role name or kind rather than guessing a path.
+func RoleSecretPath(dir, role string, kind SecretKind) (string, error) {
+	if !ValidateInstanceName(role) {
+		return "", fmt.Errorf("invalid role name %q", role)
+	}
+	switch kind {
+	case SecretPassword:
+		return filepath.Join(dir, role+".password"), nil
+	case SecretToken:
+		return filepath.Join(dir, role+".token"), nil
+	default:
+		return "", fmt.Errorf("unknown secret kind %q", kind)
+	}
+}
+
 // WriteRoleSecret persists one role secret durably and returns its path with
 // a cleanup closure. Rules: a valid role name, a nonempty value, a 0700
 // directory, an exact <role>.password / <role>.token file name, a 0600

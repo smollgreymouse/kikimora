@@ -114,10 +114,14 @@ type Snapshot struct {
 	// profile switch (09G-W4.4): the random transition id never reaches the
 	// UI, only the phase and the two profile names.
 	CompositionTransition CompositionTransitionSnapshot `json:"composition_transition"`
-	Observers             ObserverState                 `json:"observers"`
-	Roles                 []RoleSnapshot                `json:"roles"`
-	BackendKind           string                        `json:"backend_kind,omitempty"`
-	Diagnostics           *Diagnostics                  `json:"diagnostics,omitempty"`
+	// RoleConfigUpdate is the technical id of the role whose configuration is
+	// being applied right now (09G-W5.7). Empty means no edit is in flight. The
+	// UI closes its mutation gates from this field.
+	RoleConfigUpdate string         `json:"role_config_update,omitempty"`
+	Observers        ObserverState  `json:"observers"`
+	Roles            []RoleSnapshot `json:"roles"`
+	BackendKind      string         `json:"backend_kind,omitempty"`
+	Diagnostics      *Diagnostics   `json:"diagnostics,omitempty"`
 	// StartupReady is true only after ServeWithReady bound the control
 	// socket (08D1 §31.22). It is false/default in partial startup state
 	// and in tests that never serve.
@@ -308,6 +312,10 @@ type Manager struct {
 	// Active, every other policy transaction is rejected instead of
 	// interleaving with the staged target role.
 	compositionTransition compositionTransition
+	// roleConfigUpdate is the single in-flight connected-role configuration
+	// replacement (09G-W5.7); roleConfigUpdateSeq issues its token.
+	roleConfigUpdateSeq uint64
+	roleConfigUpdate    roleConfigUpdateState
 	// profileSwitchDeadline overrides the target-readiness window of a profile
 	// switch; zero means profileSwitchReadinessDeadline (tests only).
 	profileSwitchDeadline time.Duration
@@ -816,6 +824,10 @@ func (m *Manager) DisconnectAll() error {
 		m.policyMu.Unlock()
 		return err
 	}
+	if err := m.rejectConfigUpdateLocked("disconnecting every role"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
 	m.mu.Lock()
 	names := m.namesLocked()
 	previous := make(map[string]bool, len(names))
@@ -1095,6 +1107,10 @@ func (m *Manager) DisconnectRole(name string) error {
 	// R8B 2.10: the desired-state commit shares the policy transaction.
 	m.policyMu.Lock()
 	if err := m.rejectSwitchLocked("disconnecting a role"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
+	if err := m.rejectConfigUpdateLocked("disconnecting a role"); err != nil {
 		m.policyMu.Unlock()
 		return err
 	}
@@ -3028,6 +3044,7 @@ func (m *Manager) snapshotLocked() Snapshot {
 		LeshySupported:              leshyPlatformSupported(),
 		ProfileDefaults:             m.profileDefaultsSnapshotLocked(),
 		CompositionTransition:       m.compositionTransitionSnapshotLocked(),
+		RoleConfigUpdate:            m.roleConfigUpdateRoleLocked(),
 		Observers:                   obs,
 		Roles:                       rows,
 		StartupReady:                m.startupReady,
@@ -3441,6 +3458,15 @@ func replaceRoleAction(actions []string, from, to string) []string {
 		out = append(out, to)
 	}
 	return out
+}
+
+// roleConfigUpdateRoleLocked reports the role whose configuration is being
+// applied. Only the technical id is published, never a path or a credential.
+func (m *Manager) roleConfigUpdateRoleLocked() string {
+	if !m.roleConfigUpdate.Active {
+		return ""
+	}
+	return m.roleConfigUpdate.Role
 }
 
 // compositionTransitionSnapshotLocked is the non-secret UI view of the live

@@ -52,6 +52,9 @@ type Request struct {
 	// SetProfileDefault (09G-W4.3).
 	Mode string `json:"mode,omitempty"`
 
+	// RolePatch carries the explicit role edit for UpdateRole (09G-W5.4).
+	RolePatch *RolePatch `json:"role_patch,omitempty"`
+
 	// NewProfile carries the destination name of RenameProfile (09G-W4.5).
 	NewProfile string `json:"new_profile,omitempty"`
 
@@ -273,6 +276,10 @@ func subscriptionFingerprint(snapshot Snapshot) string {
 			strconv.FormatBool(role.Parking.Active),
 			strconv.FormatBool(role.LeshyIPv6))
 	}
+	// 09G-W5.7: an in-flight configuration update closes every mutation gate,
+	// so a transition into or out of it must push even before the replacement
+	// generation shows up in the role rows.
+	parts = append(parts, snapshot.RoleConfigUpdate)
 	// 09G-W5.2: every role's configured projection is rendered state — a
 	// display name, endpoint or MTU change must push even when runtime state is
 	// unchanged. ConfiguredRoleSnapshot holds deterministic structs/slices and no
@@ -503,6 +510,20 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 		err = m.SetProfileDefault(ctx, request.Profile, request.Mode)
 		if err == nil {
 			response.Message = fmt.Sprintf("profile %q default route: %s", request.Profile, request.Mode)
+		}
+	case "UpdateRole":
+		if request.RolePatch == nil {
+			err = fmt.Errorf("UpdateRole requires a role_patch")
+			break
+		}
+		err = m.UpdateRole(ctx, *request.RolePatch)
+		if err == nil {
+			response.Message = fmt.Sprintf("role %q configuration applied", request.RolePatch.Role)
+		} else {
+			var patchErr *RolePatchError
+			if errors.As(err, &patchErr) {
+				response.FieldErrors = fieldErrorsForPatch(patchErr.FieldErrors)
+			}
 		}
 	case "RenameProfile":
 		err = m.RenameProfile(ctx, request.Profile, request.NewProfile)
@@ -767,7 +788,24 @@ func (m *Manager) handshakeCapabilities() []string {
 		CapabilityProfileDefaultsV1, CapabilityProfileCRUDV1,
 		"SetProfileDefault", "RenameProfile", "RemoveProfile",
 		"DisconnectDefaultRole")
+	// 09G-W5.8: the transactional role edit with its forced config reload.
+	capabilities = append(capabilities, CapabilityRoleEditV1, "UpdateRole")
 	return capabilities
+}
+
+// fieldErrorsForPatch maps the internal field keys onto the wire map the
+// desktop form renders (09G-W2.3 field_errors).
+func fieldErrorsForPatch(fieldErrors []rolePatchFieldError) map[string]string {
+	if len(fieldErrors) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(fieldErrors))
+	for _, fieldError := range fieldErrors {
+		if _, exists := out[fieldError.Field]; !exists {
+			out[fieldError.Field] = fieldError.Message
+		}
+	}
+	return out
 }
 
 // 09G-W3.8 capability strings (exact wire values).
@@ -778,6 +816,8 @@ const (
 	// 09G-W4 capability strings.
 	CapabilityProfileDefaultsV1 = "profile-defaults-v1"
 	CapabilityProfileCRUDV1     = "profile-crud-v1"
+	// CapabilityRoleEditV1 gates the editable-role UI (09G-W5.8).
+	CapabilityRoleEditV1 = "role-edit-v1"
 )
 
 // authorizeLeshyRouteIntent is the D8 §8.4 strict validation order, steps 2-6
