@@ -279,6 +279,11 @@ type Manager struct {
 	// (09G-W3.1); empty means the platform default
 	// (Linux /etc/kikimora/secrets).
 	secretsDir string
+	// profileDefaults is the durable per-profile default-route preference
+	// (09G-W4.1): profile -> direct | role. The EFFECTIVE active owner stays
+	// in bypass.conf; this map is profile metadata loaded once and updated
+	// through the policy transactions.
+	profileDefaults map[string]string
 	// runtimePathsClosed freezes the path overrides once StartupManagedAuthority
 	// begins: transition recovery reads the generated config from them.
 	runtimePathsClosed bool
@@ -507,6 +512,35 @@ func newManagerWithDeps(paths []string, launcher Launcher, socketPath, legacyPat
 		m.declaredProfiles = declared
 	}
 	m.rebuildProfileMapLocked()
+	// 09G-W4.1: load the durable per-profile default preference and validate
+	// every entry against the loaded composition: the referenced profile
+	// exists, a non-direct role exists and belongs to that profile.
+	if m.configDir != "" {
+		defaults, defaultsErr := config.ReadProfileDefaults(m.configDir)
+		if defaultsErr != nil {
+			return nil, fmt.Errorf("load profile defaults: %w", defaultsErr)
+		}
+		for profile, mode := range defaults.Profiles {
+			if _, profileKnown := m.profileToRoles[profile]; !profileKnown && profile != "default" {
+				return nil, fmt.Errorf("profile default %q references unknown profile %q", mode, profile)
+			}
+			if mode == config.BypassDirect {
+				continue
+			}
+			roleKnown := false
+			if _, ok := m.roles[mode]; ok {
+				roleKnown = slices.Contains(m.roles[mode].cfg.Profiles, profile) ||
+					profile == "default"
+			}
+			if !roleKnown {
+				return nil, fmt.Errorf("profile default %q references role %q outside profile %q",
+					mode, mode, profile)
+			}
+		}
+		m.profileDefaults = defaults.Profiles
+	} else {
+		m.profileDefaults = map[string]string{}
+	}
 	specs := make([]core.RoleSpec, 0, len(names))
 	for _, name := range names {
 		r := m.roles[name]

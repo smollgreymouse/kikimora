@@ -986,6 +986,97 @@ func (m *Manager) bypassPath() string {
 
 // bypassModeLocked returns the cached global decision, loading it once from
 // disk. The caller holds m.mu.
+// ProfileDefaults returns the durable per-profile default preference map
+// (09G-W4.3 snapshot field). The caller must not mutate it.
+func (m *Manager) ProfileDefaults() map[string]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]string, len(m.profileDefaults))
+	for profile, mode := range m.profileDefaults {
+		out[profile] = mode
+	}
+	return out
+}
+
+// ProfileDefault resolves one profile's preference: an explicit entry, or
+// "direct" for a known profile without one.
+func (m *Manager) ProfileDefault(profile string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if mode, ok := m.profileDefaults[profile]; ok {
+		return mode
+	}
+	return config.BypassDirect
+}
+
+// ReconcileActiveProfileDefault makes the ACTIVE profile's durable
+// preference agree with whatever strict bypass.conf recovery proved as the
+// effective owner (09G-W4.1). Startup-only: it runs after
+// StartupManagedAuthority strict-loaded bypass.conf and before
+// ValidateStartupDesiredPolicy. Inactive profile preferences are untouched.
+//
+// policyMu spans the read-modify-write so a concurrent policy transaction
+// cannot interleave during startup; m.mu is taken only briefly.
+func (m *Manager) ReconcileActiveProfileDefault(desired PersistedDesiredState) error {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+
+	// 1. resolve the desired active profile exactly like startup validation.
+	profile := desired.ActiveProfile
+	if profile == "" {
+		profile = "default"
+	}
+	m.mu.Lock()
+	if _, exists := m.profileToRoles[profile]; !exists && profile != "default" {
+		if _, hasDefault := m.profileToRoles["default"]; !hasDefault {
+			m.mu.Unlock()
+			return fmt.Errorf("reconcile active profile default: persisted profile %q is not configured and no default profile exists", profile)
+		}
+		profile = "default"
+	}
+	// 2. the strict effective owner.
+	mode := m.bypassModeLocked()
+	// 3. a non-direct owner must exist and belong to the resolved profile.
+	if mode != "" && mode != config.BypassDirect {
+		role, known := m.roles[mode]
+		if !known {
+			m.mu.Unlock()
+			return fmt.Errorf("reconcile active profile default: bypass owner %q is not a loaded role", mode)
+		}
+		if !slices.Contains(role.cfg.Profiles, profile) && profile != "default" {
+			m.mu.Unlock()
+			return fmt.Errorf("reconcile active profile default: bypass owner %q does not belong to profile %q", mode, profile)
+		}
+	}
+	// 4. already agreed: nothing to do.
+	if current, ok := m.profileDefaults[profile]; ok && current == mode {
+		m.mu.Unlock()
+		return nil
+	}
+	// 5.-6. clone, assign, durably write with no m.mu held.
+	clone := make(map[string]string, len(m.profileDefaults)+1)
+	for p, entry := range m.profileDefaults {
+		clone[p] = entry
+	}
+	clone[profile] = mode
+	m.mu.Unlock()
+	if m.configDir == "" {
+		return fmt.Errorf("reconcile active profile default: the core has no configuration directory")
+	}
+	if err := config.WriteProfileDefaults(m.configDir, config.ProfileDefaults{
+		Schema:   config.ProfileDefaultsSchema,
+		Profiles: clone,
+	}); err != nil {
+		return fmt.Errorf("reconcile active profile default: %w", err)
+	}
+	// 7. publish in memory.
+	m.mu.Lock()
+	m.profileDefaults = clone
+	m.bumpLocked()
+	m.mu.Unlock()
+	return nil
+}
+
 func (m *Manager) bypassModeLocked() string {
 	if !m.bypassModeLoaded {
 		m.bypassMode = config.ReadBypassMode(m.bypassPath())

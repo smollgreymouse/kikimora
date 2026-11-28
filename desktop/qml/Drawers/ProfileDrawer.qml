@@ -273,7 +273,7 @@ KDrawer {
         }
 
         TextArea {
-            id: importField
+            id: legacyImportField
             objectName: "importField"
             Layout.fillWidth: true
             Layout.preferredHeight: 100
@@ -302,11 +302,11 @@ KDrawer {
                 Layout.preferredHeight: 40
                 text: "Добавить"
                 primary: true
-                enabled: Core.safeToMutate && importField.text.trim().length > 0
+                enabled: Core.safeToMutate && legacyImportField.text.trim().length > 0
                          && root.importRequestId.length === 0
                 onClicked: {
                     var spec = {}
-                    try { spec = JSON.parse(importField.text) } catch (e) { spec = {} }
+                    try { spec = JSON.parse(legacyImportField.text) } catch (e) { spec = {} }
                     root.importRequestId = Core.createTunnel(spec)
                     root.importError = ""
                     root.importMessage = ""
