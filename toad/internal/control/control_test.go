@@ -538,6 +538,13 @@ func (d *stableTransportPendingDriver) StartTransport(context.Context, string) e
 	d.record(core.RecoveryStartTransport)
 	return nil
 }
+
+// 09G-W5.6: this double records every recovery call, so the new step is
+// recorded rather than stubbed out.
+func (d *stableTransportPendingDriver) ReloadConfig(context.Context, string) error {
+	d.record(core.RecoveryReloadConfig)
+	return nil
+}
 func (d *stableTransportPendingDriver) Validate(context.Context, string) error {
 	d.record(core.RecoveryValidate)
 	return core.ErrValidationPending
@@ -1130,6 +1137,11 @@ func (d *routeTargetRecoveryDriver) StartTransport(context.Context, string) erro
 	d.startTransportOnce()
 	return core.ErrToadRestartPending
 }
+
+func (d *routeTargetRecoveryDriver) ReloadConfig(context.Context, string) error {
+	d.record(core.RecoveryReloadConfig)
+	return core.ErrToadRestartPending
+}
 func (d *routeTargetRecoveryDriver) Validate(context.Context, string) error {
 	d.record(core.RecoveryValidate)
 	return nil
@@ -1358,6 +1370,7 @@ func (d *parkingRetryDriver) Rebind(context.Context, string) error        { retu
 func (d *parkingRetryDriver) StartTransport(context.Context, string) error {
 	return nil
 }
+func (d *parkingRetryDriver) ReloadConfig(context.Context, string) error     { return nil }
 func (d *parkingRetryDriver) Validate(context.Context, string) error         { return nil }
 func (d *parkingRetryDriver) Publish(context.Context, string) error          { return nil }
 func (d *parkingRetryDriver) ResyncLeshy(context.Context, string) error      { return nil }
@@ -3675,6 +3688,10 @@ func (d *blockingRecoveryDriver) Rebind(context.Context, string) error {
 	defer d.endCall()
 	return nil
 }
+func (d *blockingRecoveryDriver) ReloadConfig(context.Context, string) error {
+	return core.ErrToadRestartPending
+}
+
 func (d *blockingRecoveryDriver) StartTransport(ctx context.Context, name string) error {
 	d.startCall()
 	defer d.endCall()
@@ -4099,6 +4116,11 @@ func (h *pendingValidationHandler) WaitForRevision(ctx context.Context, _ uint64
 // pending session.
 type staleSessionDriver struct {
 	routeTargetRecoveryDriver
+}
+
+func (d *staleSessionDriver) ReloadConfig(context.Context, string) error {
+	d.record(core.RecoveryReloadConfig)
+	return core.ErrToadRestartPending
 }
 
 func (d *staleSessionDriver) StartTransport(ctx context.Context, role string) error {

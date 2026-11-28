@@ -25,9 +25,10 @@ func (d *releaseRecordingDriver) Rebind(context.Context, string) error        { 
 func (d *releaseRecordingDriver) StartTransport(context.Context, string) error {
 	return nil
 }
-func (d *releaseRecordingDriver) Validate(context.Context, string) error    { return nil }
-func (d *releaseRecordingDriver) Publish(context.Context, string) error     { return nil }
-func (d *releaseRecordingDriver) ResyncLeshy(context.Context, string) error { return nil }
+func (d *releaseRecordingDriver) ReloadConfig(context.Context, string) error { return nil }
+func (d *releaseRecordingDriver) Validate(context.Context, string) error     { return nil }
+func (d *releaseRecordingDriver) Publish(context.Context, string) error      { return nil }
+func (d *releaseRecordingDriver) ResyncLeshy(context.Context, string) error  { return nil }
 func (d *releaseRecordingDriver) ObserveRestoration(context.Context, string) error {
 	return nil
 }

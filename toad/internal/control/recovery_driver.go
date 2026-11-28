@@ -391,6 +391,13 @@ func (d *recoveryDriver) ApplyEndpoint(ctx context.Context, role string) error {
 	return nil
 }
 
+// ReloadConfig replaces the Toad process so it reads the edited configuration
+// from disk (09G-W5.6). It never calls ConnectRole: desired=true is already
+// committed, and re-running the connect path would duplicate policy work.
+func (d *recoveryDriver) ReloadConfig(ctx context.Context, role string) error {
+	return d.manager.replaceRoleProcessForConfigReload(ctx, role)
+}
+
 func (d *recoveryDriver) StartTransport(ctx context.Context, role string) error {
 	r, _, err := d.role(role)
 	if err != nil {

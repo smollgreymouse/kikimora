@@ -30,6 +30,7 @@ func (d *endpointPendingDriver) Rebind(context.Context, string) error        { r
 func (d *endpointPendingDriver) StartTransport(context.Context, string) error {
 	return nil
 }
+func (d *endpointPendingDriver) ReloadConfig(context.Context, string) error     { return nil }
 func (d *endpointPendingDriver) Validate(context.Context, string) error         { return nil }
 func (d *endpointPendingDriver) Publish(context.Context, string) error          { return nil }
 func (d *endpointPendingDriver) ResyncLeshy(context.Context, string) error      { return nil }

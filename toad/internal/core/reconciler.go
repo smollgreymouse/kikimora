@@ -16,7 +16,12 @@ const (
 	ActionRebind           RecoveryAction = "rebind"
 	ActionRestartTransport RecoveryAction = "restart-transport"
 	ActionRestartToad      RecoveryAction = "restart-toad"
-	ActionNone             RecoveryAction = "none"
+	// ActionReloadConfig always REPLACES the Toad process so it reads the new
+	// configuration from disk (09G-W5.6). Ordinary RestartTransport may leave a
+	// process running with its old loaded TOML, which is why the config-edit
+	// path cannot reuse it.
+	ActionReloadConfig RecoveryAction = "reload-config"
+	ActionNone         RecoveryAction = "none"
 )
 
 func DecideRole(r RoleRuntime, underlay netstate.Snapshot, caps toadctl.Capabilities) RecoveryAction {

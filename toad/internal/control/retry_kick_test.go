@@ -26,9 +26,10 @@ func (d *retryKickDriver) Rebind(context.Context, string) error        { return 
 func (d *retryKickDriver) StartTransport(context.Context, string) error {
 	return nil
 }
-func (d *retryKickDriver) Validate(context.Context, string) error    { return nil }
-func (d *retryKickDriver) Publish(context.Context, string) error     { return nil }
-func (d *retryKickDriver) ResyncLeshy(context.Context, string) error { return nil }
+func (d *retryKickDriver) ReloadConfig(context.Context, string) error { return nil }
+func (d *retryKickDriver) Validate(context.Context, string) error     { return nil }
+func (d *retryKickDriver) Publish(context.Context, string) error      { return nil }
+func (d *retryKickDriver) ResyncLeshy(context.Context, string) error  { return nil }
 func (d *retryKickDriver) ObserveRestoration(context.Context, string) error {
 	return nil
 }

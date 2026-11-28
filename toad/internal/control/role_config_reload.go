@@ -1,0 +1,57 @@
+package control
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/smollgreymouse/kikimora/toad/internal/core"
+)
+
+// 09G-W5.6: the process replacement a configuration edit needs. Ordinary
+// RestartTransport may keep a live process running with its old loaded TOML, so
+// the edit path replaces the process outright and lets the normal
+// RouteReady -> validation -> activation pipeline bring it back.
+
+// replaceRoleProcessForConfigReload stops the current Toad and starts a new one
+// from the same TOML path. It returns core.ErrToadRestartPending on a successful
+// launch: the replacement has not yet published an authoritative Toad
+// generation, so the caller must wait for Ready instead of pretending the
+// Validate/Publish steps can run synchronously.
+func (m *Manager) replaceRoleProcessForConfigReload(ctx context.Context, name string) error {
+	m.mu.Lock()
+	r, ok := m.roles[name]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("unknown Toad %q", name)
+	}
+	if !r.enabled {
+		m.mu.Unlock()
+		return fmt.Errorf("role %q is not desired; a configuration reload needs it connected", name)
+	}
+	if r.process == nil {
+		// Nothing is running: there is no stale in-memory configuration to
+		// replace. The next ordinary start reads the new TOML anyway.
+		m.mu.Unlock()
+		return nil
+	}
+	r.process = nil
+	r.stateValid = false
+	r.streamed = false
+	r.validationPendingEpoch = 0
+	r.operation++
+	delete(m.restartHandoffPending, name)
+	m.roles[name] = r
+	m.bumpLocked()
+	m.mu.Unlock()
+
+	// Stop the old process OUTSIDE m.mu: a Toad teardown takes seconds and must
+	// never block a snapshot.
+	if err := m.stopRoleProcess(name); err != nil {
+		return fmt.Errorf("stop the previous Toad for %q: %w", name, err)
+	}
+	// Start directly (not ConnectRole): desired=true is already committed.
+	if err := m.startRoleProcess(ctx, name); err != nil {
+		return fmt.Errorf("start the reconfigured Toad for %q: %w", name, err)
+	}
+	return core.ErrToadRestartPending
+}

@@ -23,10 +23,13 @@ const (
 	RecoveryApplyEndpoint    RecoveryStep = "apply-endpoint"
 	RecoveryRebind           RecoveryStep = "rebind"
 	RecoveryStartTransport   RecoveryStep = "start-transport"
-	RecoveryValidate         RecoveryStep = "validate"
-	RecoveryPublish          RecoveryStep = "publish"
-	RecoveryResyncLeshy      RecoveryStep = "resync-leshy"
-	RecoveryObserveRestore   RecoveryStep = "observe-restoration"
+	// RecoveryReloadConfig replaces the Toad process so it loads the edited
+	// configuration (09G-W5.6). Distinct from start-transport on purpose.
+	RecoveryReloadConfig   RecoveryStep = "reload-config"
+	RecoveryValidate       RecoveryStep = "validate"
+	RecoveryPublish        RecoveryStep = "publish"
+	RecoveryResyncLeshy    RecoveryStep = "resync-leshy"
+	RecoveryObserveRestore RecoveryStep = "observe-restoration"
 	// Managed selected-route steps (08D §8): the freeze closes the
 	// ObserveRoutes→Park→Withdraw race by denying new Ensure calls and
 	// waiting for in-flight ones; the restore re-applies the explicit

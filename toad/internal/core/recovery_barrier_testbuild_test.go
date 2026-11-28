@@ -49,6 +49,9 @@ func (d *barrierRecordingDriver) Rebind(_ context.Context, _ string) error {
 func (d *barrierRecordingDriver) StartTransport(_ context.Context, _ string) error {
 	return d.record(RecoveryStartTransport)
 }
+func (d *barrierRecordingDriver) ReloadConfig(_ context.Context, _ string) error {
+	return d.record(RecoveryReloadConfig)
+}
 func (d *barrierRecordingDriver) Validate(_ context.Context, _ string) error {
 	return d.record(RecoveryValidate)
 }
@@ -260,6 +263,9 @@ func (d *failingDriver) Rebind(ctx context.Context, role string) error {
 }
 func (d *failingDriver) StartTransport(ctx context.Context, role string) error {
 	return d.call(ctx, role, RecoveryStartTransport)
+}
+func (d *failingDriver) ReloadConfig(ctx context.Context, role string) error {
+	return d.call(ctx, role, RecoveryReloadConfig)
 }
 func (d *failingDriver) Validate(ctx context.Context, role string) error {
 	return d.call(ctx, role, RecoveryValidate)

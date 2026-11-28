@@ -19,6 +19,10 @@ type RecoveryDriver interface {
 	ApplyEndpoint(context.Context, string) error
 	Rebind(context.Context, string) error
 	StartTransport(context.Context, string) error
+	// ReloadConfig replaces the Toad process so it reads the edited
+	// configuration from disk (09G-W5.6). It must never be implemented as a
+	// no-op that leaves the old in-memory configuration running.
+	ReloadConfig(context.Context, string) error
 	Validate(context.Context, string) error
 	Publish(context.Context, string) error
 	ResyncLeshy(context.Context, string) error
@@ -75,6 +79,24 @@ func (e Engine) Recover(ctx context.Context, role string, operation, epoch uint6
 	}
 	underlay := e.Controller.Snapshot().Underlay
 	action := SelectTransportAction(current, underlay, current.Toad.Capabilities)
+	return e.runRecovery(ctx, role, operation, epoch, action)
+}
+
+// runRecovery is the one recovery implementation: it selects the sequence for
+// the action (managed or legacy) and commits the resulting product state.
+func (e Engine) runRecovery(
+	ctx context.Context,
+	role string,
+	operation, epoch uint64,
+	action RecoveryAction,
+) error {
+	if e.Controller == nil || e.Driver == nil {
+		return fmt.Errorf("recovery engine is not configured")
+	}
+	current, ok := e.Controller.Role(role)
+	if !ok {
+		return fmt.Errorf("unknown role %q", role)
+	}
 	steps := RecoverySequenceForAction(action)
 	if e.ManagedSelectedRoutes != nil && e.ManagedSelectedRoutes(role) {
 		steps = ManagedRecoverySequenceForAction(action)
@@ -135,6 +157,19 @@ func (e Engine) Recover(ctx context.Context, role string, operation, epoch uint6
 	return nil
 }
 
+// RecoverAction runs one explicit recovery action for a role (09G-W5.6). It
+// shares the whole implementation with Recover so ordering, cancellation and
+// product-state commits cannot drift between a policy-driven recovery and an
+// operator-driven reconfiguration.
+func (e Engine) RecoverAction(
+	ctx context.Context,
+	role string,
+	operation, epoch uint64,
+	action RecoveryAction,
+) error {
+	return e.runRecovery(ctx, role, operation, epoch, action)
+}
+
 // dispatchRecoveryStep runs the one RecoveryDriver method the step names.
 func (e Engine) dispatchRecoveryStep(ctx context.Context, role string, step RecoveryStep) error {
 	switch step {
@@ -154,6 +189,8 @@ func (e Engine) dispatchRecoveryStep(ctx context.Context, role string, step Reco
 		return e.Driver.Rebind(ctx, role)
 	case RecoveryStartTransport:
 		return e.Driver.StartTransport(ctx, role)
+	case RecoveryReloadConfig:
+		return e.Driver.ReloadConfig(ctx, role)
 	case RecoveryValidate:
 		return e.Driver.Validate(ctx, role)
 	case RecoveryPublish:

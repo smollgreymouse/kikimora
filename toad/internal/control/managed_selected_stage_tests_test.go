@@ -280,6 +280,9 @@ func (d *managedSequenceDriver) Rebind(_ context.Context, _ string) error {
 func (d *managedSequenceDriver) StartTransport(_ context.Context, _ string) error {
 	return d.record(core.RecoveryStartTransport)
 }
+func (d *managedSequenceDriver) ReloadConfig(_ context.Context, _ string) error {
+	return d.record(core.RecoveryReloadConfig)
+}
 func (d *managedSequenceDriver) Validate(_ context.Context, _ string) error {
 	return d.record(core.RecoveryValidate)
 }

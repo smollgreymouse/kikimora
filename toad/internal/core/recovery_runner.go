@@ -60,6 +60,21 @@ func RecoverySequenceForAction(action RecoveryAction) []RecoveryStep {
 		}
 	case ActionRestartToad:
 		return RecoverySequence()
+	case ActionReloadConfig:
+		// 09G-W5.6: the same protective order as a transport restart, but the
+		// process is REPLACED so the new TOML reaches the protocol stack.
+		return []RecoveryStep{
+			RecoveryObserveRoutes,
+			RecoveryPark,
+			RecoveryWithdraw,
+			RecoveryQuiesce,
+			RecoveryApplyEndpoint,
+			RecoveryReloadConfig,
+			RecoveryValidate,
+			RecoveryPublish,
+			RecoveryResyncLeshy,
+			RecoveryObserveRestore,
+		}
 	default:
 		return nil
 	}
@@ -153,6 +168,27 @@ func ManagedRecoverySequenceForAction(action RecoveryAction) []RecoveryStep {
 			RecoveryQuiesce,
 			RecoveryApplyEndpoint,
 			RecoveryStartTransport,
+			RecoveryValidate,
+			RecoveryRestoreSelected,
+			RecoveryObserveRestore,
+			RecoveryPublish,
+			RecoveryResyncLeshy,
+			RecoveryUnfreezeSelected,
+		}
+	case ActionReloadConfig:
+		// 09G-W5.6 managed order: freeze closes the selected-route surface,
+		// the park/withdraw pair protects existing traffic, reload-config
+		// replaces the process so the edited TOML is the running one, and the
+		// restore/unfreeze tail proves the destinations came back.
+		return []RecoveryStep{
+			RecoveryFreezeSelected,
+			RecoveryObserveRoutes,
+			RecoveryPark,
+			RecoveryWithdrawSelected,
+			RecoveryWithdraw,
+			RecoveryQuiesce,
+			RecoveryApplyEndpoint,
+			RecoveryReloadConfig,
 			RecoveryValidate,
 			RecoveryRestoreSelected,
 			RecoveryObserveRestore,

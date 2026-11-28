@@ -40,6 +40,9 @@ func (d *recordingDriver) Rebind(context.Context, string) error { return d.call(
 func (d *recordingDriver) StartTransport(context.Context, string) error {
 	return d.call(RecoveryStartTransport)
 }
+func (d *recordingDriver) ReloadConfig(context.Context, string) error {
+	return d.call(RecoveryReloadConfig)
+}
 func (d *recordingDriver) Validate(context.Context, string) error { return d.call(RecoveryValidate) }
 func (d *recordingDriver) Publish(context.Context, string) error  { return d.call(RecoveryPublish) }
 func (d *recordingDriver) ResyncLeshy(context.Context, string) error {
