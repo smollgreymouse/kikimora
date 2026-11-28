@@ -1546,6 +1546,29 @@ W4.8 DONE 2e6645b              W5.8 DONE 1dc3251
 Next: W6 (release closure). W4 and W5 are complete; the remaining pre-release
 work is exactly the W6 packet.
 
+### Lab VM status for this run
+
+~~~text
+helper:   scripts/lab/vm.py (the canonical tracked helper, used as documented)
+discovery: python3 scripts/lab/vm.py discover ubuntu --source
+           -> documented fallback 192.168.3.74 (the host is on 192.168.1.0/24,
+              so the fallback cannot reach the guest)
+operator-reported guest: 192.168.1.51
+result:   SSH reaches the guest's sshd but authentication fails:
+          "cannot authenticate to greymouse@192.168.1.51: key/agent
+           authentication failed: Authentication failed.; LAB_PW is not set"
+          A second, operator-reported address was also tried earlier in the run
+          (192.168.1.113, VirtualBox Guest Additions discovery): the guest
+          answered on sshd and rejected the same key the same way.
+state:    BLOCKED on credentials, NOT on transport. The canonical helper is
+          working exactly as documented; it needs LAB_PW (or the guest's
+          authorized key) in the invoking environment.
+consequence for W6: every scope that needs a real Leshy or root on a disposable
+          guest is unrun: the Layer-C real-core Qt suites, G5/G6, the installed
+          desktop journey (U8e), C8R and the W6.6/W6.7 gates. They are recorded
+          as NOT RUN, never as passed.
+~~~
+
 ---
 
 ## W6
@@ -1842,3 +1865,47 @@ raw ctest is NOT the policy layer: `ctest --test-dir build/w6-desktop
 --output-on-failure` reports 7/12 because it does not export the Layer-C
 fixture environment the wrapper builds and exports (identical to the W2 entry
 above). The wrapper is the gate.
+
+### W6.4 — version 1.5.0 source freeze
+
+Status: NOT DONE — deliberately blocked
+
+~~~text
+reason: W6.4 may only run after W6.3 is FULLY green, and W6.3 is PARTIAL: the
+    package contracts need the pinned Leshy 0.6.0 build (this host has 0.4.0/
+    0.5.2 and no Leshy source tree), and the Layer-C suites need the lab VM.
+    Bumping VERSION now would create a candidate whose own pre-release gate is
+    known-red, which the packet forbids.
+what still must happen first:
+    1) a Leshy-capable runner produces the pinned 0.6.x binary so
+       test_release_packaging.sh and test_integrated_release_packaging.sh pass;
+    2) the Layer-C suites run green in the lab VM;
+    3) only then VERSION 1.4.0 -> 1.5.0 with S = git rev-parse HEAD.
+~~~
+
+### W6.5-W6.10
+
+Status: NOT DONE — downstream of W6.4 by construction
+
+~~~text
+W6.5 hosted CI on S + immutable artifacts   needs S from W6.4
+W6.6 disposable Ubuntu regressions          needs the candidate .deb AND the VM
+W6.7 real installed GNOME/Wayland journey    needs the VM (U8e)
+W6.8 Windows shared-code regression          needs the Windows guest (unavailable
+                                             this run: the operator reported the
+                                             Windows VM unreachable)
+W6.9 operator workstation canary             needs a human operator session
+W6.10 evidence/tag/release without rebuild   needs all of the above
+~~~
+
+### What is actually ready for the next executor
+
+~~~text
+product work:  W0-W5 DONE with green Go scopes and green Layer A/B desktop
+               matrices on a fresh RelWithDebInfo build
+release wiring: W6.1/W6.2 DONE (lane definitions, journey in the CI contract,
+               the corrected autostart assertion)
+the ONLY things standing between this head and a candidate are environmental:
+               a Leshy 0.6.0 build, a root-capable Ubuntu guest with a real
+               Leshy, and a Windows guest
+~~~
