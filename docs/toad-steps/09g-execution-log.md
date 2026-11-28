@@ -1549,3 +1549,91 @@ work is exactly the W6 packet.
 ---
 
 ## W6
+
+### W6.1 — acceptance wiring and the authoritative roadmap contract
+
+Status: DONE — ac3ce32
+
+~~~text
+step: W6.1
+files: .github/workflows/toad.yml, docs/roadmap.md, docs/ui-coverage-matrix.md,
+    desktop/CMakeLists.txt, desktop/tests/guest-run-suites.sh
+done criteria verified:
+    - linux/tests/toad/installed-desktop-journey-vm.sh is in the Linux
+      acceptance-harness contract list (exists, bash -n, ShellCheck 0.10.0) and
+      in the T1R2 identity contract list; the harness now prints its own
+      "harness sha256:" and "source sha:" lines
+    - desktop/tests/installed_desktop_journey.py is compiled in the same job
+    - core-semantic-contract stays a CTest target and is run by both the Linux
+      and Windows required-suite wrappers and by guest-run-suites.sh; its CMake
+      comment no longer calls the RealCore rows a designed red gate (W3 made
+      them required green) and forbids a whole-test QSKIP
+    - roadmap section 20 defines U8c / U8e / U9e as three different lanes and
+      states explicitly that U8c never substitutes for U8e
+commands:
+    host: bash -n + shellcheck on the journey harness (clean),
+        python3 -m py_compile on the journey driver (clean)
+remaining blockers: the hosted CI run on the candidate SHA is W6.5
+
+### W6.2 — obsolete G5/U8c acceptance assertions
+
+Status: DONE — ac3ce32
+
+~~~text
+step: W6.2
+files: linux/tests/toad/managed-package-lifecycle-vm.sh,
+    desktop/tests/guest-run-suites.sh
+done criteria verified:
+    - assert_ui_payload no longer REQUIRES /etc/xdg/autostart/kikimora.desktop;
+      it now requires that entry to be ABSENT (W1.6 made Linux autostart
+      per-user only)
+    - it asserts /usr/share/applications/kikimora.desktop, the shipped
+      first-run helper, its polkit policy by its real file name and the
+      root-owned /etc/kikimora/operators.d directory
+    - managed_smoke logs that its explicit core start is G5-only and NOT U8e
+      evidence
+    - guest-run-suites.sh documents the U8c terminology
+commands:
+    host: bash -n + shellcheck clean on both scripts
+notes:
+    - two real defects in the journey harness were fixed while satisfying the
+      ShellCheck gate: a dead UI_SESSION reassignment (SC2034) and a redirect
+      that would have created a root-owned journey log (SC2024; the log is now
+      pre-created as the desktop user)
+remaining blockers: none
+
+### W6.3 — exact source gate before the version bump
+
+Status: PARTIAL — the Go and targeted-regression scopes are GREEN; the desktop
+matrix is running on this host and the PACKAGE scopes cannot run here
+
+~~~text
+step: W6.3
+source SHA tested: ac3ce32 (the W0-W5 source head plus W6.1/W6.2, which change
+    no product behavior)
+commands (host, actually run):
+    cd toad
+    gofmt -l .                      -> no output
+    go vet ./...                    -> no output
+    go test -count=1 ./...          -> ALL PACKAGES GREEN
+    go test -race -count=1 ./internal/control -> ok (48.8s)
+    go test -race -count=1 ./cmd/kikimora-core -> ok
+    go test -count=1 -run
+      "Bypass|ProfileSwitch|ProfileMembership|StartupIntent|CommittedState|
+       SelectedRoute|ProfileComposition" ./internal/control
+        -> 52 passed, 0 failed (the existing strong regression scopes are
+           retained, not replaced by the new journeys)
+blocked scopes and why:
+    - bash linux/tests/test_release_packaging.sh FAILS at
+      "unexpected Leshy version in package: leshy 0.5.2": this host has the
+      locally built leshy 0.4.0/0.5.2, while the contract requires the 0.6.x
+      series pinned in .github/managed-routing-companion.env. No Leshy source
+      tree is present on this host, so the pinned build cannot be produced here.
+      This is an environment gap, NOT a regression: the same contract passes on
+      the hosted runner that checks out LESHY_REF=v0.6.0.
+    - bash linux/tests/test_integrated_release_packaging.sh needs a freshly
+      built dist/ artifact from that same pinned Leshy build.
+    - the Layer-C real-core Qt suites need the lab VM with a real Leshy
+      (see the VM section below).
+remaining blockers: the desktop matrix, the package scopes on a Leshy-capable
+runner, and the VM Layer-C run
