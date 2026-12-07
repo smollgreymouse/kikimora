@@ -667,13 +667,32 @@ later event-loop processing; after splitting those rows, the VM user's
 aggregate-state checks passed. Keep the Qt project pin at 6.8.3 and record the
 accepted 6.10.2 SDK risk.
 
-The current VM still has package 1.4.0+diag.20261207.12, Core active and Leshy
-failed. Its journal records the 45-second Leshy startup gate timing out; systemd
-then terminated the pending ExecStartPre. Root has 680 MiB free (96% used) after
-removing identified old diagnostic build outputs and Go build cache. The protected
-W6 backup at /var/tmp/kikimora-w6-20261207 remains intact (400 MiB). The
-canonical discovery helper still falls back to .74; use explicit --host
-192.168.1.51 for this bridged VM.
+The latest VM readback supersedes the earlier Leshy-failed state above. A full
+Core snapshot found `route_authority_ready=false` with the rollback-proof error
+`the default-route rollback is unproved: restore the Leshy reload: systemctl
+restart leshy.service: signal: killed`. Before one controlled Core restart,
+durable defaults were verified as direct, the absent Leshy bypass file meant
+direct mode, the durable marker and Core mode generation both equaled 1, the
+selected-route checkpoint had zero entries, and there were no transition
+journals, selected routes, or parks. No VPN profile or route configuration was
+changed. The restart restored route authority and both Core and Leshy became
+active.
+
+After recovery, `fra-amnwg` remained Recovering while awaiting an AWG2 handshake.
+One managed retry made no progress; the role still had no received handshake.
+A 40-second passive header-only capture on `enp0s3` observed 48 outbound UDP
+packets to `72.56.119.116:31912`, zero inbound packets, and zero drops. No packet
+payload was captured. This leaves the underlay/peer return path unresolved; it
+does not prove that the remote server is down. The endpoint route remains via
+the LAN gateway. Leshy system DNS is disabled, there is no active Leshy DNS
+interface, and the system resolver still points to the router; no current
+system-DNS-over-tunnel claim is supported. See the latest 2026-12-08 continuation
+in `docs/toad-steps/09g-execution-log.md`.
+
+The protected W6 backup at `/var/tmp/kikimora-w6-20261207` remains intact
+(400 MiB); the last post-cleanup disk read showed 680 MiB free (96% used). The
+canonical discovery helper still falls back to `.74`; use explicit
+`--host 192.168.1.51` for this bridged VM.
 
 R8B exact-final-source fault/restart/leak matrices, packaged Core five-failure
 and sixth-start checks, and exact-candidate reruns remain open. No 1.5.0 tag was

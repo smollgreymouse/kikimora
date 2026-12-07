@@ -2752,22 +2752,71 @@ does not change product code or close G2. ShellCheck and bash -n passed for that
 harness. The operator's OpenConnect password remains pending, so live coexistence
 with fra-amnwg and G2 sibling isolation were not attempted.
 
-Read-only VM recheck found package 1.4.0+diag.20261207.12, kikimora-core active,
-and leshy.service failed. systemctl reported one restart and an ExecStartPre
-terminated by SIGTERM; the journal records kikimora-core's 45-second
-Leshy-startup-gate timeout at 2026-12-07 21:09 UTC. This is a current VM
-readiness issue, not a change made by the read-only checks in this entry.
+VM recheck found package 1.4.0+diag.20261207.12, kikimora-core active, and
+leshy.service failed. sudo kk status reports Core Ready, aggregate Ready, and
+fra-amnwg Ready as a structurally ready managed route target. A controlled
+systemd start retried Leshy's startup gate twice; each attempt hit the same
+45-second timeout. The automatic retry was stopped to avoid continuing the
+retry loop; Core and the VPN profile were not restarted or changed. Leshy is
+failed with NRestarts=2. The exact permit/route-authority denial is not in the
+journal; Core gate traces are opt-in and were not enabled.
+
+After that start/stop check, resolvectl still showed system DNS on enp0s3 via
+192.168.1.1 and fe80::1; kk-fra-amnwg has no DNS scope. The default route is
+192.168.1.1 via enp0s3. Therefore the CLI Ready state does not prove that the
+Leshy DNS path is active.
 
 Cleanup removed the obsolete generated diagnostic .6 build directory, the .5
 diagnostic .deb/tarball and generated routeprobe.exe, two stale /tmp/go-build
 trees, and the Go build cache. The protected /var/tmp/kikimora-w6-20261207
 backup remains 400 MiB and untouched. Root free space increased from 584 MiB
 (97%) to 680 MiB (96%); /tmp is a 1.7 GiB tmpfs with 1.7 GiB free. No test
-network namespace remained. A subsequent read-only route query encountered an
-SSH protocol-banner reset, so that route was not re-read after cleanup.
+network namespace remained. One route query encountered an SSH protocol-banner
+reset; after reconnecting, the helper succeeded and confirmed the LAN default
+route and router DNS described above.
 
 R8B exact-final-source fault/restart/leak matrices and packaged Core
 five-failure/sixth-start checks remain open. The dirty worktree has no frozen
 candidate SHA; no 1.5.0 tag appeared in the read-only remote tag query. W6.6
 install/upgrade/purge and W6.7's 26-step GNOME/Wayland journey remain open, as
 do R8C/P1R2/X1R2/native C8R and Windows/workstation/publication acceptance.
+
+### 2026-12-08 — route-authority recovery and AWG handshake blocker
+
+A full read-only Core snapshot showed startup ready but `route_authority_ready`
+false. Its route-authority error was `the default-route rollback is unproved:
+restore the Leshy reload: systemctl restart leshy.service: signal: killed`.
+Before acting, the durable profile default was read as `direct`; the absent
+`/etc/kikimora/leshy/bypass.conf` represented direct bypass mode; the durable
+mode-generation marker and Core snapshot counter both equaled 1; the selected-
+route checkpoint contained zero entries; no durable transition journal was
+found; and there were no selected routes or parks. The protected VPN profile
+and route configuration were not changed.
+
+Following Asa's recommendation, one controlled `systemctl restart --no-block
+kikimora-core.service` recovered the gate: Core and `leshy.service` became
+active and `route_authority_ready=true`. After recovery, the managed
+`fra-amnwg` role was Recovering and waiting for an AWG2 handshake. One managed
+`kikimora-core retry -role fra-amnwg` made no progress. The post-retry snapshot
+still showed the same Toad PID and TUN ifindex, no received handshake, and
+recovery attempt 3. TX bytes reset during recovery reconfiguration, so those
+counters are not a continuous before/after measure. No further retry or service
+restart was made.
+
+Leshy system DNS remains disabled, with no active Leshy DNS interface;
+`resolvectl` still points to router `192.168.1.1` and `fe80::1`. The endpoint
+route for `72.56.119.116` resolves through `192.168.1.1` on `enp0s3`. A single
+40-second passive capture used `tcpdump -nn` without a write file or payload
+display. It observed 48 outbound UDP packets from the VM to
+`72.56.119.116:31912`, zero inbound packets, and zero kernel drops. No packet
+payload was stored. The observation establishes outbound attempts and no
+visible reply during that interval; it does not establish that the remote server
+is down. The unresolved blocker is the underlay/peer return path. No profile,
+route, DNS mode, or server configuration was changed during this capture.
+
+The protected W6 backup remains untouched. The route-authority and Leshy startup
+failure is recovered on the running VM, but the live AWG role is not connected,
+system DNS is not using Leshy, G2 still awaits the real OpenConnect password,
+and the exact source candidate, remaining R8B fault/restart/leak gates, W6.6
+package lifecycle, and W6.7 installed desktop journey remain open. Ubuntu
+production readiness is not confirmed.

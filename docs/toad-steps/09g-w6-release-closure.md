@@ -544,9 +544,15 @@ acceptance.
   coexistence plus sibling-isolation run. The synthetic Toad-only ocserv
   interop path passed; the synthetic Core path could not obtain a physical
   underlay and did not connect a role.
-- Current VM status is Core active and Leshy failed after its 45-second startup
-  gate timed out. Root has 680 MiB free (96% used); the protected 400 MiB W6
-  backup remains intact.
+- After a full snapshot showed route authority closed by an unproved Leshy reload
+  rollback, one controlled Core restart restored `route_authority_ready=true`
+  and brought Core and Leshy active. The AWG role is now Recovering while waiting
+  for handshake; a single managed retry did not help. A 40-second passive
+  header-only capture saw 48 outbound endpoint UDP packets and no inbound packets
+  (zero drops, no payload recorded). This does not prove a remote server outage;
+  it leaves the underlay/peer return path unresolved. Leshy system DNS remains
+  disabled and the resolver remains on the router. Root had 680 MiB free (96%
+  used) after cleanup, and the protected 400 MiB W6 backup remains intact.
 - W6.6 exact-candidate install/upgrade/purge and W6.7's 26-step installed
   GNOME/Wayland journey remain OPEN. No candidate SHA exists yet. Ubuntu
   production readiness is not confirmed. Windows W6.8, workstation W6.9, and
