@@ -11433,3 +11433,195 @@ This targeted stack refines the previous broad-timeout note above: Netlink
 receive goroutines appeared in the dump, but the blocking path is the test
 observer's `ReadUnitJob()` wait described here. Do not attribute this test
 timeout to a product Netlink defect without separate evidence.
+
+## 2026-12-07 04:49 UTC — Ubuntu Go, race and issue #31 follow-up
+
+### Startup-recovery observer correction and Go verification
+
+The focused startup-recovery case first stopped timing out after the observer
+signaled `waitingForStart` from `ReadUnitJob`, but then exposed that its injected
+`StopLeshyForStartupRecovery` only recorded the stop and continued reporting the
+old start job. The ConnectAll row also exercises a second scoped restart for
+zone promotion. The fixture now models stopped state, a fresh start generation,
+and permit completion for each generation. This is a test-observer correction;
+no product source or installed package was changed. The Go rerun closes the
+previously failing source-test lane; it is not another installed-Core/G6-G8
+acceptance run. The separate VM Qt 6.10.2 CTest matrix passed 12/12 on
+2026-12-03 with the project pin left at 6.8.3; exact-candidate UI and installed
+GNOME/Wayland acceptance remain open downstream.
+
+The fixture file SHA-256 is
+`a6f7774a4cda53f09d8f7b3cba63813792d4ee4ca1d43555494f7bc107d7abcb`.
+On Ubuntu VM `.51`, in isolated snapshot `ec32887e9fb779dd8441d2a58e95b131481069cac42d534d4466354f2351bdb1`:
+
+~~~text
+go test -count=1 -timeout=90s \
+  -run '^TestRunServeDirectOwnerConnectRoleStartupRecovery$' \
+  -v ./cmd/kikimora-core
+result: PASS; all 5 table cases; package 2.557s
+
+go test -p=2 -count=1 -timeout=600s ./...
+result: exit 0; all packages passed or had no test files
+internal/control: 57.199s
+
+go test -race -count=1 -timeout=600s ./internal/control
+result: exit 0; package 84.653s
+log: /var/tmp/kikimora-r8b-control-race-ec328-20261207.log
+exit marker: /var/tmp/kikimora-r8b-control-race-ec328-20261207.exit (0)
+~~~
+
+The first foreground race invocation lost its Paramiko output channel; it did
+not provide a test result. The detached rerun above completed with a retained log
+and exit marker 0. No race failure was reported.
+
+### Current issue #31 single-role run
+
+Ran the current tracked
+`linux/tests/toad/vm-disconnect-teardown-acceptance.sh` against the installed
+`Kikimora 1.4.0+diag.20261206.9`, with source snapshot
+`ec32887e9fb779dd8441d2a58e95b131481069cac42d534d4466354f2351bdb1`. Harness
+SHA-256 is `35d6afe662f14a096659d5bb75fa99254cf71994875a66a3cbb059bb9dd0464b`.
+The run used `VM_DISCONNECT_SINGLE_ROLE_SUBSET=1` and role `fra-amnwg`, so it is
+non-release evidence and cannot close G2 or G8.
+
+~~~text
+G0/G1: PASS
+G2: SKIP (no second real role profile)
+G3/G3b: PASS; synthetic bypass route/checkpoint drained; second DisconnectAll
+        produced no further mutation; bypass.conf stayed unchanged
+G4: PASS; ConnectAll restored the configured bypass owner after Ready
+G5: PASS; graceful stop drained owned state and stopped the DNS owner with Core
+G6: PASS; marker restart reached Ready; Leshy NRestarts 0 -> 0
+G7: PASS; TCP DNS resolved while upstream UDP/53 was blocked; fixture restored
+G8: SKIP (no second VPN peer)
+run exit: 0
+output: /var/tmp/kikimora-r8b-vm-disconnect-ec328-20261207-run2
+stdout: /var/tmp/kikimora-r8b-vm-disconnect-ec328-20261207-run2.log
+exit marker: /var/tmp/kikimora-r8b-vm-disconnect-ec328-20261207-run2.exit (0)
+~~~
+
+Post-cleanup `kk status` reported Core/aggregate and `fra-amnwg` Ready; Core,
+Leshy and `kikimora-leshy-dns.service` were active with `NRestarts=0`; the Core
+restart marker was absent. Root had approximately 298 MB free (99% used).
+G2 still needs a second working role and G8 a distinct authorized peer. The
+diagnostic package is not an exact frozen release candidate; exact-final-source
+R8B matrices and the selected-route restore/rebind boundary proof remain open.
+
+## 2026-12-07 05:00 UTC — Ubuntu live DNS state recheck
+
+Used the tracked VM helper with explicit source `KIKIMORA_UBUNTU_VM_HOST` to
+reach `.51`. This was read-only; no test, service restart, profile mutation or
+package change was performed.
+
+~~~text
+dpkg-query -W kikimora
+kikimora 1.4.0+diag.20261206.9
+
+systemctl is-active kikimora-core.service leshy.service kikimora-leshy-dns.service
+active / active / active
+
+sudo -n kk status
+Core state: Ready
+aggregate state: Ready
+fra-amnwg: Ready (amneziawg2) - recovery complete
+
+resolvectl dns
+Link enp0s3: 192.168.1.1 fe80::1
+Link kk-fra-amnwg: no DNS server
+
+resolvectl domain
+no search or routing domains on the links
+
+df -B1 /
+298250240 bytes available; 99% used
+~~~
+
+The helper found no active Go, CTest or acceptance process. Although the Core,
+Leshy and DNS owner services are active and the Core role is Ready, this live
+resolver snapshot does not show DNS assigned to the AWG link. The prior
+`1.1.1.1` address was a one-off direct-TUN DoH endpoint, not the system DNS
+setting. The earlier G7 run records a TCP DNS query with upstream UDP/53 blocked
+and restoration of its test fixture; that is run-specific evidence and does not
+establish persistent system-DNS routing now. The earlier reversible `kk dns
+enable` PASS also needs reconciliation against this live state and exact-candidate
+revalidation.
+
+## 2026-12-07 05:03 UTC — Reversible Leshy system-DNS round trip
+
+The earlier live resolver snapshot showed the expected baseline because system
+DNS mode was disabled. Verified the CLI contract first: `kk dns enable` switches
+system DNS to Leshy and remembers the mode; `kk dns disable` restores original
+routing and forgets the saved mode. On diagnostic package `.9`, ran the
+reversible round trip:
+
+~~~text
+before: kk dns status -> System DNS mode disabled; Leshy active;
+        Active Leshy DNS interface none
+
+kk dns enable -> leshy-dns: system DNS switched to Leshy
+kk dns status -> mode enabled; interface leshy-dns0;
+                DNS server 127.0.0.1:53053; DNS domain ~.; Default Route yes
+resolvectl query chatgpt.com -> 8.6.112.0, 8.47.69.0
+curl https://chatgpt.com -> HTTP 200
+ip route get 8.6.112.0 -> dev kk-fra-amnwg src 10.8.1.4
+
+kk dns disable -> leshy-dns: original DNS routing restored
+after: kk dns status -> System DNS mode disabled; Leshy active;
+       Active Leshy DNS interface none
+resolvectl dns -> router DNS 192.168.1.1 fe80::1 on enp0s3;
+                  no DNS server on kk-fra-amnwg
+~~~
+
+The original disabled mode was restored. This shows why the earlier snapshot
+used router DNS and confirms reversible system-DNS switching plus HTTPS routing
+through the AWG tunnel on diagnostic `.9`. It does not replace repetition on an
+exact release candidate. The earlier G7 test remains separate evidence for TCP
+DNS resolution while upstream UDP/53 was blocked.
+
+## 2026-12-07 05:10 UTC — Exact old VM build-artifact cleanup
+
+The VM had 298,250,240 bytes available (99% used). Inspected generated
+artifacts before removal and retained source snapshots and test evidence. Removed
+only these exact old build outputs:
+
+- `/var/tmp/kikimora-r8b-diagnostic-retryrole-20261206-inspect`, an extracted
+  diagnostic `1.4.0+diag.20261206.1` package. Its metadata identified source
+  snapshot SHA-256
+  `03dcd1572f142126fe11b002eec3bd5b09befc8365cd51486b1e4808451b63b8`, base
+  `0f46ea0be350c1020a46adb53e3ed009117c5545`, and Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. It was not the installed package;
+  the installed version remains `.9`.
+- `/var/tmp/kikimora-r8b-g4-binaries-20261206`, containing three generated test
+  binaries. Their SHA-256 values were captured before removal:
+  `kikimora-core-failpoints` `76b3c7763b6303f2dfbf70595962132153471761eac1c98b5526bfdc6f62e6e9`,
+  `routeprobe` `016cd0496f351095223e06f9ef8a7a3729d0dff2f088d33fb9c8892ce0e66e92`,
+  and `ready-toad` `1d27221f84b5d5e7a7db81798f44845800db7043996a67af5f95bce3b945b099`.
+- `/var/tmp/kikimora-r8b-sources-20261204-0f46ea0/dist-r8b-startupfix-v3`,
+  an old `kikimora 1.4.0 amd64` `.deb` and Linux tarball, with SHA-256 values
+  `2d7f03a33f90ab1bae9ef535a9fa0c1d1fbbcf1b086b61d52c0d70490b6dc01c` and
+  `97a90478366a854b8e273675d05322eed17900ddca6e5c2404d48f65c34bc4d2`.
+
+`df -B1 /` then reported 411,021,312 bytes available (98% used), a gain of
+112,771,072 bytes. `sudo -n kk status` still showed Core/aggregate and
+`fra-amnwg` Ready. Source snapshots were not deleted. The separate
+`/var/tmp/kikimora-r8b-awg-test` directory was preserved after inventory showed
+it contains `FraAmnWG.conf` and pre-test backups. The VM still does not have
+enough demonstrated free space for a release build; do not delete further
+diagnostic/evidence directories without establishing that they are obsolete and
+contain no profile or backup data.
+
+## 2026-12-07 05:11 UTC — 1.5.0 candidate lookup
+
+`harr status` reported the host Git service ready with SSH agent available.
+Remote tag lookup used the configured `origin` through Harr:
+
+~~~text
+harr git ls-remote --tags origin '*1.5.0*'
+result: exit 0; no matching tag refs
+~~~
+
+The direct GitHub Releases URL was inaccessible through the available web
+reader, and the connected GitHub tools do not expose release listing. No
+downloadable 1.5.0 candidate was confirmed from those sources. The VM build path
+still requires a clean frozen source SHA; the current local worktree is dirty
+and no candidate build has been started.

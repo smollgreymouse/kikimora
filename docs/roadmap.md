@@ -437,7 +437,7 @@ identified source/build.
 
 ### Current execution plan
 
-Latest continuation status (2026-12-07 04:15 UTC; supersedes the earlier
+Latest continuation status (2026-12-07 05:11 UTC; supersedes the earlier
 2026-12-06 snapshots below):
 
 - The installed diagnostic package was `1.4.0+diag.20261206.9`. Its tracked
@@ -468,20 +468,60 @@ Latest continuation status (2026-12-07 04:15 UTC; supersedes the earlier
   `cfd88b2582df7b5bef2dda9700c90074ed2e1fdf1070d86135d71ec86c0bc560`.
   D1-D18 and mode-transition evidence is retained in the VM run directories
   recorded in `docs/toad-steps/08d1-execution-log.md`.
-- A broad Ubuntu `go test -p=2 ./...` recheck on snapshot `ec328…` exited 1:
-  `cmd/kikimora-core` timed out after 600 seconds in
-  `TestRunServeDirectOwnerConnectRoleStartupRecovery/target_starts_under_closed_admission_and_completes_scoped_reload`.
-  A targeted 90-second VM reproduction identifies a deadlock in that test's
-  startup observer fixture: `ReadUnitJob` waits for `startJobReady` while the test
-  waits for `waitingForStart`, which the observer can signal only on a later
-  `ReadServiceIdentity` call. The test never reaches that call. This is a fixture
-  failure, not evidence of installed Leshy or product Netlink failure. The
-  snapshot is not source-green until the fixture is corrected and the suite passes.
-  The earlier R8A Go PASS applies to its recorded source, not automatically to
-  `ec328…`.
-- At 2026-12-07 04:15 UTC the VM's Core, Leshy and DNS owner were active; Core and
-  aggregate state were Ready, `fra-amnwg` was Ready, and both `NRestarts=0`.
-  Root had 419 MiB free (98% used).
+- The broad Ubuntu Go-suite recheck is now green on snapshot `ec328…` with the
+  startup-observer fixture correction (fixture SHA-256
+  `a6f7774a4cda53f09d8f7b3cba63813792d4ee4ca1d43555494f7bc107d7abcb`):
+  `go test -p=2 -count=1 -timeout=600s ./...` exited 0; all packages passed or
+  reported no test files. The full `TestRunServeDirectOwnerConnectRoleStartupRecovery`
+  matrix passed all five cases, and `go test -race -count=1 -timeout=600s
+  ./internal/control` exited 0 in 84.653s. Logs and exit marker are
+  `/var/tmp/kikimora-r8b-control-race-ec328-20261207.log` and
+  `/var/tmp/kikimora-r8b-control-race-ec328-20261207.exit`.
+- The 90-second timeout was a test-fixture deadlock, not a product Netlink defect.
+  The observer now signals at the simulated start boundary, models the stopped
+  old job, and handles a second scoped restart for ConnectAll zone promotion.
+  Only `serve_startup_order_test.go` changed for this correction; product source
+  and the installed package were not rebuilt by these Go tests.
+- This Go rerun closes the previously failing source-test lane; it is not a new
+  installed-Core or G6-G8 acceptance run. The separate VM Qt 6.10.2 CTest matrix
+  already passed 12/12 on 2026-12-03 with the project pin left at 6.8.3. Exact-
+  candidate UI and installed GNOME/Wayland acceptance remain open downstream.
+- A non-release single-role issue #31 run on installed
+  `1.4.0+diag.20261206.9`, with source snapshot `ec328…`, used harness SHA-256
+  `35d6afe662f14a096659d5bb75fa99254cf71994875a66a3cbb059bb9dd0464b` and exited
+  0. G0/G1, G3/G3b, G4, G5, G6 and G7 passed; G2 and G8 were explicitly skipped,
+  so this is not release acceptance. G6 kept Leshy `NRestarts=0`; G7 restored its
+  DNS fixture. Output is
+  `/var/tmp/kikimora-r8b-vm-disconnect-ec328-20261207-run2`.
+- Post-run, `kk status` reported Core/aggregate and `fra-amnwg` Ready; Core,
+  Leshy and the DNS owner were active with `NRestarts=0`, and the restart marker
+  was absent. Root had approximately 298 MB free (99% used).
+- A read-only live check at 05:00 UTC found package `1.4.0+diag.20261206.9`,
+  Core/aggregate and `fra-amnwg` Ready, and Core/Leshy/DNS owner services active.
+  However, `resolvectl dns` showed `192.168.1.1 fe80::1` on `enp0s3`, no DNS
+  server on `kk-fra-amnwg`, and `resolvectl domain` showed no routing domains.
+  No Go, CTest or acceptance process was running. Root still had about 298 MB
+  free (99% used). The live system resolver is not currently shown as attached
+  to Leshy; the earlier G7 PASS only proves its recorded temporary TCP-DNS test
+  path, not persistent current system-DNS integration.
+- A reversible DNS round trip on diagnostic `.9` then confirmed the feature:
+  baseline mode was disabled; `kk dns enable` assigned `leshy-dns0` with DNS
+  server `127.0.0.1:53053` and default domain `~.`. `resolvectl query
+  chatgpt.com` succeeded, HTTPS returned 200, and `ip route get` selected
+  `kk-fra-amnwg` with source `10.8.1.4`. `kk dns disable` restored the original
+  disabled mode and router DNS. This resolves the apparent discrepancy but
+  still needs repetition on the exact candidate.
+- Removed three identified old generated build artifacts from VM `/var/tmp`:
+  extracted diagnostic `1.4.0+diag.20261206.1`, the old `1.4.0` startupfix-v3
+  `.deb`/tarball, and the 2026-12-06 G4 test binaries. The source snapshots were
+  kept. Free space rose by 112,771,072 bytes to 411,021,312 bytes (98% used);
+  the installed `.9` package and Ready service/role state were unchanged.
+  Another old test directory contains a VPN profile and pre-test backups and was
+  preserved.
+- `harr git ls-remote --tags origin '*1.5.0*'` returned no matching tag. The
+  GitHub Releases page could not be verified through the available web reader,
+  so no downloadable 1.5.0 candidate has been confirmed; the clean-source build
+  path remains necessary unless the user supplies a candidate asset.
 
 1. **Keep the selected-route restart rebind as a release invariant.** Asa's chosen
    contract is one durable `restore_committed_owner` recovery with distinct
@@ -506,9 +546,14 @@ Latest continuation status (2026-12-07 04:15 UTC; supersedes the earlier
    must restore the original restart policy; packaged acceptance must verify the
    configured Core start limit and record every Core invocation.
 
-   System DNS integration also passed in a separate reversible check with
-   `kk dns enable`; repeat it against the exact release candidate and retain the
-   UDP/53-blocked TCP DNS fixture plus tunnel-bound DNS/HTTPS proof.
+   The VM's baseline DNS mode was disabled, so `resolvectl` showed router DNS
+   on `enp0s3` and none on `kk-fra-amnwg`. A reversible enable/disable round
+   trip on diagnostic `.9` assigned `leshy-dns0` at `127.0.0.1:53053`; system
+   `resolvectl` resolved `chatgpt.com`, HTTPS returned 200, and the route used
+   the AWG TUN (`10.8.1.4`). The original disabled mode was restored. The
+   earlier G7 PASS separately records TCP DNS while upstream UDP/53 was
+   blocked. Repeat both checks on the exact candidate, retaining the
+   tunnel-bound DNS/HTTPS proof.
 3. **Run full R8B issue #31 acceptance with both fixtures.** The single-role
    G6/G7 results are not release acceptance: G2 still needs a second working
    role and G8 a second external VPN client. No required row may be skipped in
@@ -540,18 +585,23 @@ Latest continuation status (2026-12-07 04:15 UTC; supersedes the earlier
    W6.8 Windows regressions, W6.9 operator-workstation canary and W6.10
    publication digest checks.
 
-**Immediate blockers (2026-12-07 04:15 UTC):** G2 still needs a second working
-role. The user confirmed no second authorized AWG profile is available, so G8 is
-blocked pending a distinct peer. G4 and D1-D18 pass on identified snapshot
-`ec328…`; remaining exact-head failure-injection, serialization, restart/reboot
-and leak rows remain. The broad Go recheck is blocked by a deadlock in the test
-observer fixture; fix it and rerun before treating this snapshot as source-green.
-Diagnostic `.9` is not a frozen release candidate and the dirty worktree has no
-frozen candidate SHA. The packaged Core start limit still needs five-failure and
-sixth-start validation. R8C/P1R2/X1R2/native C8R and exact 1.5.0 W6.6/W6.7 remain
-downstream. Root has 419 MiB free (98% used); remove only identified obsolete
-generated artifacts before candidate build. No calendar finish date is supportable;
-revise the estimate after R8B passes on one identified source/build.
+**Immediate blockers (2026-12-07 05:11 UTC):** G2 still needs a second working
+role; G8 needs a second authorized AWG peer, and the user confirmed none is
+available. Full Go and `internal/control -race` suites pass on the identified
+`ec328…` snapshot with the test-only observer correction. Issue #31 G3–G7 also
+passes on diagnostic `.9` in non-release single-role mode, with G2/G8 skipped.
+R8B still needs its exact-final-source fault/restart/leak matrices and exact
+candidate reruns; the selected-route restore/rebind boundary proof remains an
+explicit gate. Diagnostic `.9` is not a frozen release candidate and the dirty
+worktree has no frozen candidate SHA. The packaged Core start limit still needs
+five-failure and sixth-start validation. Reversible Leshy DNS switching and
+HTTPS through the AWG TUN passed on diagnostic `.9`, then the original disabled
+DNS mode was restored; repeat on the exact candidate.
+R8C/P1R2/X1R2/native C8R and exact 1.5.0 W6.6/W6.7 remain downstream. The VM
+has 411,021,312 bytes free (98% used) after removal of identified old builds;
+remove only identified obsolete generated artifacts before candidate build. No
+calendar finish date is supportable; revise the estimate after R8B passes on one
+identified source/build.
 
 Historical W0-W5 blocker inventory from 2026-11-27 (later W3-W5 closures above
 supersede these rows):
