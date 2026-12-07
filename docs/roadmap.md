@@ -163,9 +163,398 @@ docs/toad-steps/09g-linux-desktop-execution-plans.md
     44/0 over five consecutive runs, ui-accessibility 10/0 +DPR2, tray-menu
     12/0). The Layer-C real-core suites need the lab VM and a real Leshy; that
     run is NOT yet recorded.
-    Next: W6 release closure (W6.1 acceptance wiring/roadmap).
+    Current: W6.3 release closure remains PARTIAL. The operator accepts testing
+    on the VM's Qt 6.10.2 with the project pin left at Qt 6.8.3. On 2026-12-03,
+    nine linux-6.10.2 golden images were added; the fresh desktop build, required
+    suites, and full CTest matrix passed, including ui-visual-state. The visual
+    comparison subgate is GREEN under the accepted SDK-version risk. W6.3 still
+    needs an exact candidate source head/artifact; W6.4 remains downstream of
+    that candidate. See the latest W6 evidence in
+    docs/toad-steps/09g-execution-log.md.
 
-Highest-priority blocker groups now include:
+Current continuation status (2026-12-06 13:00 UTC; latest VM evidence is on the
+existing Ubuntu VM `.51`; full records are in
+`docs/toad-steps/08d1-execution-log.md`):
+
+~~~text
+Installed package: `1.4.0+diag.20261206.8`, diagnostic-only, not a release
+candidate. It includes the Core startup barrier and pinned Leshy
+`b87fea8d0145f9c5261b9854f8af2ac659fc0695`. Tracked diagnostic1 exercised the
+barrier but failed G6 while selected routes remained parked; G7 was not reached.
+
+Latest read-only live check on `.51` at 13:00 UTC: Core and Leshy active,
+`Restart=on-failure`, `NRestarts=0`, and root disk has 639 MiB free (96%). The
+barrier is installed and the last diagnostic cleanup left no Core drop-ins.
+
+Source tracing found that ordinary replacement startup validated Toad and then
+called `ObserveRestoration` without `RestoreSelected`. The dirty host source now
+restores selected routes before that proof, bound to the validated process,
+Toad generation, operation and underlay while `validationInFlight` excludes a
+competing recovery reservation. The focused regression and full
+`go test ./internal/control -count=1` pass on the host. This fix has not yet been
+built or installed on `.51`.
+
+The full VM `go test ./...` passed on 2026-12-03 against that run's existing
+dirty source tree; it was not run against today's startup-restore fix. The full
+VM Qt 6.10.2 CTest matrix also passed 12/12 with the project pin left at 6.8.3.
+These are completed test lanes, separate from the still-open tracked G6/G7 and
+exact candidate acceptance.
+
+Across the `.5` and `.6` diagnostic runs, the configured VPN profile SHA-256
+remained
+`1132d51a6cbcd1d7045636a53504c2a8a728a8c6776f76cb0cb12444c8dbf0de` and
+`bypass.conf` remained
+`797e1d8cb4dd887cd57ab7faa92b8fe4008975229bc4b638b187383f42674f77`.
+Installation completed, but the first post-install recovery is not accepted:
+at 08:26 UTC Core is Ready while aggregate/`fra-amnwg` remain Recovering,
+awaiting an AWG2 handshake. `kk-fra-amnwg` is UP at ifindex 93, but both
+selected `/32` routes are fail-closed as unreachable; the default route remains
+direct via LAN. Leshy is stuck in `start-pre`; its 45-second startup gate has
+timed out repeatedly (`NRestarts=7`) and the DNS integration unit is inactive.
+`ip route get 1.1.1.1` selects the LAN gateway, so a generic HTTPS 200 is not
+tunnel-egress evidence. Disk has 1.6 GiB free (89% used).
+
+Immediately before `.5`, diagnostic `.4` had one successful first-attempt
+StopRequest replay, but tracked issue #31 attempt 1 failed G4 after five Leshy
+starts hit systemd's start limit; attempt 2 had captured G6 state with the old
+checkpoint ifindex 91 and recreated TUN ifindex 92. A 07:48 live read showed
+eventual recovery and tunnel egress only after retries (`NRestarts=5`). These
+are historical `.4` results, not evidence that `.5` passes G6.
+
+At 08:26 UTC the post-install AWG2 handshake and Leshy gate were still pending;
+the routes remained fail-closed. Do not infer success from Core Ready, a generic
+LAN HTTPS response, or an interface being UP. The canonical helper's `discover
+ubuntu --source` still returns fallback `.74`; continue using explicit
+`--host 192.168.1.51` for the existing VM.
+
+Read-only recheck at 08:36–08:40 UTC: `.5` recovered automatically after nine
+Leshy restarts. Core and aggregate are Ready; startup and route authority are
+open; `fra-amnwg` validation is healthy, connected, and published at generation
+7. The AWG session reports a fresh handshake and nonzero RX/TX. The endpoint
+`72.56.119.116:31912` resolves to itself and its lookup uses `enp0s3` via the LAN
+gateway; both selected test `/32`s use `kk-fra-amnwg` from `10.8.1.4`. A direct
+`curl --resolve` with proxy use disabled to the G7 endpoint returned HTTP 200
+from local `10.8.1.4`.
+The role checkpoint is schema 2, route generation 7/mode generation 1; both
+entries are Active with `Desired == Owned` on ifindex 93, and no park remains.
+`profile-switch.json` is absent, so the schema-6 rebind is durably complete on
+this run after retries. This proves current tunnel egress and eventual rebind,
+not first-attempt G6. Leshy is active with `NRestarts=9`; the initial nine 45s
+gate timeouts recorded only the generic timeout, not the exact denied-permit
+reason. There is still no evidence of a Leshy/handshake dependency cycle. The
+recovery counter is 1675; code increments it per `RunRecoverySteps` invocation,
+so the high count remains unexplained. The tracked single-role G3–G7 run on
+diagnostic `.5` completed at 08:50 UTC: G0/preflight, G1, G3, G3b, G4 and G5
+PASS; G2 SKIP for no second real role; G6 FAIL after its standard 180-second
+deadline; G7 was not reached and G8 is unavailable without a second VPN client.
+The failure timeline showed the role awaiting an AWG2 handshake with route
+authority closed and selected routes parked; three 45-second Leshy startup-gate
+timeouts preceded the harness deadline. The journal contains only the generic
+timeout, not the exact permit-denial reason. Harness SHA-256
+`69102040fb04dd7e71cf399b0df4f994093b566b1641443de1169164670b3270`; output is
+`/var/tmp/kikimora-r8b-vm-disconnect-diag5-20261206`.
+
+Harness cleanup completed: at 08:54 UTC Core/aggregate/role and Leshy were
+Ready/active, the DNS owner unit was active/exited, the restart marker was absent,
+and the profile and `bypass.conf` hashes matched their pre-run values. Route
+lookup for `8.47.69.0` again used `kk-fra-amnwg`; disk remained at 1.6 GiB free
+(89%). This eventual cleanup/recovery does not turn G6 green. The separate
+direct tunnel-egress proof above remains valid but does not satisfy marker-restart
+acceptance. G6 failure is confirmed; a Leshy/handshake dependency cycle remains
+unproven.
+
+Diagnostic `.6` trace on 2026-12-06: the tracked G3–G7 rerun again reached the
+G6 marker restart but did not prove recovery within its 180-second window. At
+09:29:11 the Core snapshot had `startup_ready=true`, `route_authority_ready=false`
+in managed mode and the Leshy gate returned `permit-absent`. The role first
+reported selected routes still parked, then awaited an AWG2 handshake while
+route authority stayed closed. Leshy `ExecStartPre` timed out after 45 seconds
+three times. The vm.py Paramiko stdout reader timed out before returning the
+harness exit status, so do not mark this run PASS. The safe trace is retained at
+`/var/tmp/kikimora-r8b-vm-disconnect-diag6-20261206/selected-route-debug.log`.
+Tracked harness SHA-256 remains
+`69102040fb04dd7e71cf399b0df4f994093b566b1641443de1169164670b3270`.
+
+The debug-capture cleanup removed its systemd drop-in, reloaded systemd and
+restarted Core; the post-cleanup Ready check passed. The current `.6` read shows
+Core, Leshy and DNS owner active, Core `NRestarts=0`, restart markers absent,
+profile SHA-256 `1132d51a6cbcd1d7045636a53504c2a8a728a8c6776f76cb0cb12444c8dbf0de`
+and `/etc/kikimora/leshy/bypass.conf` SHA-256
+`797e1d8cb4dd887cd57ab7faa92b8fe4008975229bc4b638b187383f42674f77`, matching
+their protected baseline. Root disk has 1.1 GiB free (93%). The first denied
+decision is now known (`permit-absent`); the reason route authority never
+finishes is still open.
+~~~
+
+Previous continuation snapshot (before installing the diagnostic retry build;
+historical and superseded by the snapshot above):
+
+~~~text
+R8A source acceptance is GREEN on the Ubuntu VM: full Go tests, control race,
+  vet, profile-journal rows, staged-add/retirement rows, strict generator and
+  role-zone acceptance pass. This is source acceptance, not package closure.
+R8B supporting VM matrices on the earlier source identity: selected-routes
+  netns PASS; mode-transition failpoint matrix 27/27 PASS; managed dual-profile
+  D1-D18 PASS; managed reboot matrix passed all seven boundaries with an actual
+  VM reboot after each. These remain separate from issue #31 and need final-head
+  reruns where the packet requires exact source identity.
+Latest tracked issue #31 run on diagnostic source archive
+  `cf38be67d2016e3698863c3261632919d3ab0d3bca4d2757ac1602fe0519a2d8`:
+  G0/G1 PASS, G2 SKIP (one configured role), G3/G3b PASS, G4 PASS, G5 PASS,
+  G6 PASS after two 45-second Leshy startup-gate timeouts and systemd retry,
+  G7 PASS (TCP DNS while UDP/53 is blocked and after fixture revert), G8 SKIP
+  (no second external VPN client). The tracked harness exited 0 in its
+  non-release single-role mode; its SHA-256 is
+  `a764d94e5b8ad7117b7b308f9786e841f3d45d12d6434315abb41a7a1a24cbac`.
+The previous G4 blocker is resolved. Asa's invariant is implemented: first
+  direct-owner reload remains unpublished-only; ConnectAll promotion has its
+  own permit bound to role, zone, interface, publication generation and
+  ToadGeneration. The empty-list render is checked as one exact `bypass` zone
+  targeting the `fra-amnwg` publication; a role zone is required only when the
+  checked routing snapshot is non-empty. The recovery journal completed through
+  the normal path and is now absent; no route, checkpoint, or profile was
+  manually changed.
+The installed diagnostic package is version 1.4.0, not a release candidate:
+  base commit `0f46ea0be350c1020a46adb53e3ed009117c5545`, pinned Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`, and .deb SHA-256
+  `eeef3eb848ec63f41cedb845b84a92a156eb7e05468bea24444dc34375e7b893`.
+  `go test ./internal/control` passed on the host and on `.51`. The VM harness
+  output is retained at
+  `/var/tmp/kikimora-r8b-final-acceptance-20261206-v7-harness.log` and
+  `/var/tmp/kikimora-r8b-final-acceptance-20261206-v7-run`.
+Application egress is now proven on `.51`: an unprivileged `curl` to
+  `https://api.ipify.org` returned HTTP 200 and public IP `72.56.119.116`;
+  curl connected to `8.47.69.0` from tunnel address `10.8.1.4`, and
+  `ip route get 8.47.69.0` selected `kk-fra-amnwg`. At the post-run check,
+  Core, Leshy and the DNS owner were active; `fra-amnwg` was Ready with a
+  connected handshake and two active selected routes.
+After v7, a separate diagnostic marker restart reached `leshy.service`
+  `NRestarts=5`; Core recovered with `NRestarts=0`, and Core, Leshy, aggregate
+  state, and role state are currently Ready/active. The role status still
+  carries `selected-route integrity: ... unauthorized park row` as its last
+  diagnostic. A fresh live kernel read shows only the expected unicast routes
+  for `8.47.69.0/32` and `8.6.112.0/32`; route lookup and HTTPS egress still use
+  `kk-fra-amnwg`. This LastError alone does not establish a current kernel
+  conflict or active quarantine: `SetRoleDiagnostic` records LastError without
+  changing role state. Before accepting route recovery, capture one coherent
+  exact snapshot of kernel rows, selected-route registry, durable checkpoint,
+  publication/generations, route authority, pending recovery and quarantine.
+  If quarantine is active, use the product's full-snapshot retry path; if
+  ownership is clean, require a healthy validation report to clear LastError.
+  Do not manually alter routes or checkpoints.
+Latest exact readbacks show route authority ready, healthy role validation,
+  two registered/active selected routes with zero parks, and a durable
+  checkpoint whose two Desired/Owned identities match the live unicast kernel
+  rows. HTTPS egress still uses `kk-fra-amnwg`. `RetryRole` was not invoked on
+  the installed VM package. The read-only status does not expose whether the
+  in-memory integrity quarantine remains set; the old `LastError` alone cannot
+  establish that state. The source fix makes the shared exact
+  `PlanSelectedRoute` proof read-only, reserves one managed recovery task, and
+  runs `Validate -> RestoreSelected -> ObserveRestoration` without committing
+  Ready. The manager verifies current publication and identity, then atomically
+  commits the next product publication generation and Ready state while the
+  selected-route admission lock is held; only that successful finalization
+  advances the route generation and opens admission. A new regression blocks at
+  `ObserveRestoration`, proves the product stays Recovering and Ensure is denied,
+  and proves a failed final commit leaves generation/freeze unchanged. Duplicate
+  retries join the reservation; stale identity, missing publication, and foreign
+  parks keep admission closed. Host `go test ./internal/core ./internal/control`
+  and focused control race tests pass. The correction is included in diagnostic
+  `.2` on `.51`, but that package is not a release candidate; `RetryRole` was not
+  invoked, so its candidate-level recovery verification remains open.
+G6 passed on the latest `.2` run with no Leshy retry, but a preceding run on the
+  same package failed after five startup-gate timeouts and 180 seconds. Restart
+  reliability remains OPEN; repeat with the corrected tracked timeline before
+  claiming it stable. G2 and G8 are skipped, so issue #31 is not a complete
+  release acceptance run. R8B still requires the remaining failure-injection,
+  serialization, restart/reboot, leak, and exact-head D1-D18 rows; G2 needs a
+  second working role and G8 needs a second external VPN client.
+R8C -> P1R2 -> X1R2 remain before native C8R; none is accepted by inference
+  from an earlier source head.
+W6.3 visual comparison is GREEN on VM Qt 6.10.2 under the operator-accepted
+  SDK-version risk; the project pin remains Qt 6.8.3. `ui-visual-state` passed
+  11/0 against restored goldens.
+GitHub has no 1.5.0 release or matching tag as of 2026-12-06; the latest published
+  release is 1.4.0. The host worktree is dirty, and the passing diagnostic
+  snapshot is not release evidence. W6.6 exact-candidate install/upgrade/purge
+  and W6.7's installed 26-step GNOME/Wayland journey remain OPEN. The exact
+  candidate's own purge result must prove Kikimora-owned cleanup before any
+  manual intervention.
+Use the existing Ubuntu VM at `192.168.1.51`; do not create a disposable VM.
+  Discovery still returns fallback `.74`, so pass explicit `--host` or set
+  `KIKIMORA_UBUNTU_VM_HOST`. All non-unit acceptance tests run only on this VM.
+Ubuntu production readiness is not confirmed. A live read on `.51` at 10:04 UTC
+showed diagnostic `.6`, Core and Leshy active/running with
+`NRestarts=0`, and 1.1 GiB free (93%). Discovery still returns the documented
+fallback `.74`; the canonical helper succeeds with explicit `--host
+192.168.1.51` as `greymouse`. The `.6` G6 trace remains a failure: after marker
+restart, startup was ready but route authority was closed, the Leshy gate said
+`permit-absent`, selected routes stayed parked and the role awaited an AWG2
+handshake. Three 45-second Leshy start-pre attempts timed out. The VM helper's
+stdout reader timed out before it returned the harness exit status, so `.6` is
+not a passing harness result. Debug-capture cleanup succeeded; protected profile
+and bypass hashes matched their baseline. The trace still does not establish why
+Core route proof remains closed or prove a Leshy/handshake dependency cycle.
+
+A later tracked diagnostic on the same VM (`diagnostic1`, 12:19–12:20 UTC)
+again failed G6. G0/G1 and G3–G5 passed; G2 was skipped because only one role
+was available. The installed `1.4.0+diag.20261206.8` package includes and
+exercised the Core startup barrier. Core reported `Leshy startup gate did not
+become ready within 1m15s`; the barrier correctly kept Leshy's systemd start
+closed while route authority was false. The last timeline sample said the AWG
+role awaited a handshake, but the selected-route debug trace later records a
+healthy handshake and validation followed by repeated `selected routes still
+parked`. G7 was not reached. Evidence is retained at
+`/var/tmp/kikimora-r8b-awgtrace-diagnostic1`. Cleanup restored
+`Restart=on-failure`, removed all Core drop-ins, and left Core and Leshy active.
+
+Source tracing found the missed step in ordinary replacement startup:
+`scheduleValidation -> ValidateRole -> activateReadyRole` observed restoration
+after endpoint publication and Leshy resync without first calling
+`RestoreSelected`. The tracked control regression now requires
+`RestoreSelected -> ObserveRestoration`, checks a failed restore keeps the role
+recovering with its park, and the host `go test ./internal/control -count=1`
+passes. This source fix has not yet been built or installed on `.51`; G6 remains
+open until the tracked VM run passes.
+
+Leshy itself was present and answered the harness's local DNS query. Its system
+DNS integration was intentionally disabled (`Active Leshy DNS interface:
+none`), so the run did not prove system DNS routing or G7's tunnel-bound
+DNS/HTTPS behavior. The `1.1.1.1` address was a one-off direct-TUN DoH endpoint;
+system DNS was still pointed at router `192.168.1.1`, not Leshy. The full VM
+CTest matrix passed 12/12 on Qt 6.10.2; the project Qt pin remains 6.8.3.
+
+Full host `go test ./...` timed out after 600 seconds and is not a pass; full VM
+`go test ./...` remains unverified after disk pressure and the helper SSH timeout.
+The dirty worktree has no frozen candidate SHA. G2/G8 fixtures, the remaining
+exact-head R8B matrices, R8C/P1R2/X1R2/native C8R and exact 1.5.0 acceptance
+remain open. The exact candidate must still prove W6.6 install/upgrade/purge
+cleanup and all 26 W6.7 GNOME/Wayland steps. Disk is tight; remove only
+identified obsolete generated artifacts before a candidate build. A finish date
+is not supportable; estimate after G6 and the remaining R8B rows pass on one
+identified source/build.
+~~~
+
+### Current execution plan
+
+Latest continuation status (2026-12-07 04:15 UTC; supersedes the earlier
+2026-12-06 snapshots below):
+
+- The installed diagnostic package was `1.4.0+diag.20261206.9`. Its tracked
+  single-role G6 and G7 fixture checks passed. G2 still needs a second real
+  role. The user confirmed 2026-12-07 that no second authorized AWG profile is
+  available; G8 remains open until a distinct peer identity is supplied.
+- The tracked dual-profile D1-D18 matrix was rerun on source snapshot
+  `ec32887e9fb779dd8441d2a58e95b131481069cac42d534d4466354f2351bdb1` against
+  the pinned installed Leshy and passed. The installed `/etc/kikimora/leshy`
+  digest was unchanged. The Core mode-transition crash/reboot matrix passed
+  27/27 on its earlier identified source and still needs exact-head revalidation.
+- Leshy system DNS was explicitly enabled for a separate end-to-end check:
+  `leshy-dns0` resolved `chatgpt.com`, ordinary HTTPS returned 200, and ordinary
+  egress used the AmneziaWG public IP. DNS was then disabled again, restoring the
+  baseline router resolver. The earlier router DNS observation was from the
+  disabled baseline.
+- All seven G4 actual-reboot cases passed: `prepared`, `config-written`,
+  `marker-written`, `generation-committed`, `selected-active`, `park-applying`,
+  and `park-retiring`. The user restarted the VM after the transport outage;
+  both pending verify phases then passed. Final live check: Core, Leshy and the
+  Leshy DNS service active; Core/aggregate/AmneziaWG role Ready; Core and Leshy
+  `NRestarts=0`. The AmneziaWG profile and bypass hashes match their baselines.
+  Root has 1017 MiB free (94% used).
+- The G4 snapshot source SHA is
+  `ec32887e9fb779dd8441d2a58e95b131481069cac42d534d4466354f2351bdb1`; harness
+  SHA is `7793cd8ebef883facfbdf911ef61e40deaf3f204106851b3a46b9c4fd49e6341`.
+  The exact-snapshot D1-D18 harness SHA is
+  `cfd88b2582df7b5bef2dda9700c90074ed2e1fdf1070d86135d71ec86c0bc560`.
+  D1-D18 and mode-transition evidence is retained in the VM run directories
+  recorded in `docs/toad-steps/08d1-execution-log.md`.
+- A broad Ubuntu `go test -p=2 ./...` recheck on snapshot `ec328…` exited 1:
+  `cmd/kikimora-core` timed out after 600 seconds in
+  `TestRunServeDirectOwnerConnectRoleStartupRecovery/target_starts_under_closed_admission_and_completes_scoped_reload`.
+  A targeted 90-second VM reproduction identifies a deadlock in that test's
+  startup observer fixture: `ReadUnitJob` waits for `startJobReady` while the test
+  waits for `waitingForStart`, which the observer can signal only on a later
+  `ReadServiceIdentity` call. The test never reaches that call. This is a fixture
+  failure, not evidence of installed Leshy or product Netlink failure. The
+  snapshot is not source-green until the fixture is corrected and the suite passes.
+  The earlier R8A Go PASS applies to its recorded source, not automatically to
+  `ec328…`.
+- At 2026-12-07 04:15 UTC the VM's Core, Leshy and DNS owner were active; Core and
+  aggregate state were Ready, `fra-amnwg` was Ready, and both `NRestarts=0`.
+  Root had 419 MiB free (98% used).
+
+1. **Keep the selected-route restart rebind as a release invariant.** Asa's chosen
+   contract is one durable `restore_committed_owner` recovery with distinct
+   schema-6 `RestoreIdentity` and `RestoreToadGeneration` fields; keep source-only
+   `TargetIdentity` zero. Preserve the old checkpoint identity and exact park.
+   Before mutation prove the same committed owner, enabled durable desired state,
+   no pending stop, matching activation/mode generation, and the new Toad
+   runtime/publication/ifindex. A fresh kernel snapshot must show the old selected
+   row absent and exactly the park owned by the checkpoint or journal. Bind the
+   one-shot route-write permit to journal revision and current `ToadGeneration`.
+   Read back the exact new route, persist its `Owned` identity, prove lookup selects
+   it, remove only the exact park through the protected path, verify, then finalize
+   the journal and open admission. Legacy journals without restore identity keep
+   their exact old-identity behavior; older binaries must reject schema 6 before
+   mutation. Add failure-injection coverage for each durable boundary. Any stale
+   generation, revision, foreign/missing park, or TUN recreation keeps the fence.
+2. **Revalidate G6 on the exact release source.** The tracked single-role G6
+   passed on diagnostic `.9` after the ordinary startup restore fix. Preserve
+   the real Leshy systemd dependency, exact route/checkpoint/kernel identity,
+   zero Core/Leshy restart-count increase, and 180-second contract. Keep the
+   45-second Leshy gate and 90-second unit timeout unchanged. Diagnostic runs
+   must restore the original restart policy; packaged acceptance must verify the
+   configured Core start limit and record every Core invocation.
+
+   System DNS integration also passed in a separate reversible check with
+   `kk dns enable`; repeat it against the exact release candidate and retain the
+   UDP/53-blocked TCP DNS fixture plus tunnel-bound DNS/HTTPS proof.
+3. **Run full R8B issue #31 acceptance with both fixtures.** The single-role
+   G6/G7 results are not release acceptance: G2 still needs a second working
+   role and G8 a second external VPN client. No required row may be skipped in
+   release mode. Rerun G6/G7 on the exact source candidate and capture all
+   route, checkpoint, DNS, egress and restart-count evidence.
+4. **Finish the exact-head R8B matrix.** Run remaining failure-injection,
+   serialization, restart/reboot and leak rows on `.51`. D1-D18 already passed
+   on the recorded source snapshot, but must be repeated on the final exact
+   source SHA. G4 passed on the recorded snapshot; rerun it only if the exact
+   source or packaged units change. Capture kernel, registry, checkpoint,
+   publication, DNS and egress evidence for the final source.
+5. **R8C:** Complete the native PC8C/C8R phase matrix with exact source,
+   harness, MSI, failpoint-core and pinned-Leshy identities.
+6. **P1R2:** Rebuild and recheck integrated Linux/Windows artifacts and package
+   install contracts.
+7. **X1R2:** Run exact-combined-source local and hosted revalidation, including
+   the repaired Windows validation harness and required CI gates.
+8. **Native C8R:** Run after R8A, R8B, R8C, P1R2 and X1R2 pass on the same
+   corrected source SHA.
+9. **Ubuntu 1.5.0 candidate acceptance:** Freeze the exact candidate from
+   GitHub or build a clean frozen source SHA on `.51`; diagnostic `.5` is not a
+   candidate. Check disk and remove only exact obsolete generated artifacts.
+   On identical candidate bytes, run W6.6 install/upgrade and package-owned purge
+   cleanup while preserving the real profile/operator data, then all 26 W6.7
+   installed GNOME/Wayland steps. Keep Qt pinned at 6.8.3; test with the
+   operator-accepted VM Qt 6.10.2 and record that SDK risk.
+
+   This closes Ubuntu VM acceptance only. Full 1.5.0 release closure also needs
+   W6.8 Windows regressions, W6.9 operator-workstation canary and W6.10
+   publication digest checks.
+
+**Immediate blockers (2026-12-07 04:15 UTC):** G2 still needs a second working
+role. The user confirmed no second authorized AWG profile is available, so G8 is
+blocked pending a distinct peer. G4 and D1-D18 pass on identified snapshot
+`ec328…`; remaining exact-head failure-injection, serialization, restart/reboot
+and leak rows remain. The broad Go recheck is blocked by a deadlock in the test
+observer fixture; fix it and rerun before treating this snapshot as source-green.
+Diagnostic `.9` is not a frozen release candidate and the dirty worktree has no
+frozen candidate SHA. The packaged Core start limit still needs five-failure and
+sixth-start validation. R8C/P1R2/X1R2/native C8R and exact 1.5.0 W6.6/W6.7 remain
+downstream. Root has 419 MiB free (98% used); remove only identified obsolete
+generated artifacts before candidate build. No calendar finish date is supportable;
+revise the estimate after R8B passes on one identified source/build.
+
+Historical W0-W5 blocker inventory from 2026-11-27 (later W3-W5 closures above
+supersede these rows):
 
 ~~~text
 FIRST RUN / AUTH
@@ -207,7 +596,7 @@ fail-closed invariant it stays mandatory; 09f identifies which historical
 GREENs protected incomplete desktop contracts and which additional journey
 gates must be added.
 
-The post-c709710 residual audit is executed and closed. The chain
+Historical 2026-11-25/26 post-c709710 evidence recorded the chain
 R8A → R8B → R8C → P1R2 → X1R2 → C8R is GREEN on one corrected source head:
 
 ~~~text
@@ -227,6 +616,7 @@ Leshy companion pin:
 61786d4 for the 931faea chain; v0.6.0 / b87fea8 now
 ~~~
 
+That historical acceptance does not close the 2026-12-05 R8B continuation above.
 Current authority:
 
 ~~~text
@@ -648,7 +1038,7 @@ local audit/remediation planning already rebased above origin/master:
     08bf120 docs(08d1): fold phase-g investigation into remediation
 
 pinned managed-routing Leshy companion:
-    61786d489da2acf50d6b4b53a77a39184d746852
+    b87fea8d0145f9c5261b9854f8af2ac659fc0695
 ~~~
 
 Core status:
