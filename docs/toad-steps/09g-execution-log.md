@@ -1909,3 +1909,865 @@ the ONLY things standing between this head and a candidate are environmental:
                a Leshy 0.6.0 build, a root-capable Ubuntu guest with a real
                Leshy, and a Windows guest
 ~~~
+
+
+### W6.3 — Ubuntu VM continuation — 2026-11-29
+
+Status: PARTIAL — required desktop suites and package contracts are GREEN;
+the full CTest matrix still has the pinned-Qt visual lane open.
+
+~~~text
+source SHA tested: 0f46ea0be350c1020a46adb53e3ed009117c5545
+guest: Ubuntu 26.04, 192.168.1.51, Qt 6.10.2
+source tree: /tmp/kikimora-w6-0f46ea0 on the guest; its Git HEAD was verified
+             as the exact source SHA above. The existing local changes in
+             api.go/control.go and the desktop test edit were included.
+
+desktop build:
+    fresh RelWithDebInfo configure and build -> PASS
+    desktop/tests/run-required-suites.sh build/w6-desktop
+        -> all required suites GREEN; 0 failures, 0 mandatory skips
+        real-core-client 36/0; role-list-model 13/0; system-theme 5/0;
+        ui-behavior 44/0; ui-accessibility 10/0 (+DPR2 10/0);
+        tray-menu 12/0; real-core-e2e 4/0; real-core-ui 6/0;
+        real-core-matrix 14/0; tray-live 4/0;
+        core-semantic-contract 4 passed / 0 failed
+    CoreSemanticContractTest now explicitly DisconnectAll+settles before
+        its loaded-stopped-role removal row. The earlier membership edit joins
+        active default and correctly reconciles the whole composition, so alpha
+        was connected before the old test attempted removal.
+
+CTest with the fixture environment exported:
+    11/12 passed. The sole failure is ui-visual-state: this guest resolves
+    golden directory linux-6.10.2, while the committed references and the
+    workflow both pin Qt 6.8.3. No new goldens were captured and no CTest gate
+    was skipped or weakened. This exact visual lane remains open.
+
+package contracts (pinned smollgreymouse/leshy v0.6.0,
+SHA b87fea8d0145f9c5261b9854f8af2ac659fc0695):
+    test_release_packaging.sh -> PASS
+    canonical UI-present build-release.sh -> PASS, version 1.4.0,
+        build-info source SHA and Leshy SHA verified by the integrated check
+    test_integrated_release_packaging.sh /tmp/kikimora-w6-0f46ea0/dist
+        -> GREEN: checksums, deb/tar payload, Qt dependencies, polkit/service
+        integration and provenance all match
+    bash -n installed-desktop-journey-vm.sh -> PASS
+    shellcheck --shell=bash --exclude=SC1091 ... -> PASS after updating the
+        cleanup trap's narrow SC2317/SC2329 annotation
+    python3 -m py_compile installed_desktop_journey.py -> PASS
+
+Go scopes:
+    gofmt, vet, full Go tests and race scopes from the preceding W6.3 run
+        remain GREEN (see above); targeted strong regression scope rerun on
+        host -> PASS
+    git diff --check -> clean
+
+environment notes:
+    Cargo emitted a cache-database-full warning, but both package builds exited
+    0. The guest root filesystem ended with 16 MiB free; no further installs
+    or package builds were attempted.
+
+remaining gates:
+    - W6.3 needs the ui-visual-state compare on the pinned Qt 6.8.3 lane.
+    - W6.4 (VERSION 1.5.0) remains downstream of a fully green W6.3.
+    - W6.5-W6.10 remain downstream. W6.8 requires Windows tests, contrary to
+      the current instruction to run non-unit tests only on the Ubuntu guest;
+      W6.9 requires an operator workstation session; W6.10 requires explicit
+      commit/publish authorization and all prior evidence.
+~~~
+
+
+### W6.3 evidence clarification — 2026-11-29
+
+The CTest summary above is not sufficient to attribute every visual-lane
+failure to the missing Qt 6.10.2 goldens. In the recorded `ui-visual-state`
+output, the missing `linux-6.10.2` references were followed by several failed
+`aggregateState() != transient` assertions. Their cause remains open and must
+be diagnosed on the pinned lane; capturing reference images alone is not proof
+that this target passes.
+
+The package checks were also diagnostic, not immutable candidate evidence:
+the VM tree was based at HEAD `0f46ea0be350c1020a46adb53e3ed009117c5545` but
+included uncommitted source edits. `build-info.json` records `git rev-parse
+HEAD`, so its source SHA does not identify those working-tree edits. No exact
+release candidate SHA/artifact pair was produced by this run.
+
+
+### W6.3 Qt 6.10.2 aggregateState failure cascade — 2026-11-29
+
+Status: the transition assertion cascade is fixed in the visual test harness and
+verified on the Ubuntu 26.04 guest. The Qt 6.10.2 visual comparison remains
+open because this lane has no version-specific reference images.
+
+Cause:
+    VisualStateTest previously ran all nine captures inside one QtTest slot.
+    The first missing linux-6.10.2 reference called QFAIL and resolved that test
+    invocation. Qt 6.10.2 QTRY_LOOP_IMPL stops polling when
+    QTest::currentTestResolved() is true, so later iterations immediately
+    reported aggregateState() == Connecting before FakeCore's 850 ms timer
+    could finish. Those later failures were a cascade, not evidence that the
+    FakeCore transition or production aggregate state was stuck.
+
+Fix:
+    desktop/tests/VisualStateTest.cpp now runs each capture as a separate
+    QtTest data row. A failure in one capture no longer suppresses the next
+    row's event-loop wait. The timer, wait predicate and image tolerance were
+    left unchanged.
+
+Ubuntu verification:
+    guest: ubuntu2604, 192.168.1.51, Qt 6.10.2
+    source: HEAD 0f46ea0be350c1020a46adb53e3ed009117c5545 plus the working
+        VisualStateTest.cpp change
+    CMake configure -> PASS
+    ui-visual-state-test build -> PASS
+    ctest -R '^ui-visual-state$' -> 11.20 s; 9 rows each failed only for its
+        missing linux-6.10.2 golden; no aggregateState/transient failures.
+    No Qt 6.10.2 goldens were captured. The pinned Qt 6.8.3 comparison remains
+    required, so W6.3 and production acceptance remain open.
+
+
+### W6.3 continuation and Ubuntu AWG diagnostic — 2026-11-29
+
+Current worktree: HEAD `0f46ea0be350c1020a46adb53e3ed009117c5545` plus the
+existing uncommitted edits. These results do not identify an immutable release
+candidate.
+
+Go gates:
+    `go test -count=1 ./...` on the host -> PASS, all packages green
+    `go test -race -count=1 ./internal/control` on the host -> PASS
+    `go test -race -count=1 ./cmd/kikimora-core` on the host -> PASS
+    `gofmt -l .` in the Ubuntu guest -> no output
+    `go vet ./...` in the Ubuntu guest -> PASS
+
+Operator AmneziaWG diagnostic, explicitly not W6.7 or release acceptance:
+    The installed 1.4.0 package does not implement the current `ImportTunnel`
+    API, so it was left untouched. A temporary core and Toad were built from
+    the current Go source in `/tmp` and used an isolated socket/config/state
+    root with system Leshy reload disabled. The supplied AWG profile imported
+    successfully, connected to `Ready` with `session.connected=true`, endpoint
+    `ready`, and `last_handshake_age_ms=33194`; disconnect returned the test core to
+    `Stopped`. The default route returned to `192.168.1.1`, the temporary
+    interface disappeared, and the installed core/Leshy services stayed active.
+    The profile, temporary binaries, source tree and generated config were
+    removed; no profile contents or endpoint were recorded.
+
+Disk after cleanup:
+    Ubuntu `/` -> 2.4 GiB available; `/tmp` -> 1.7 GiB available.
+    The installed 1.4.0 service remains active and the default profile has zero
+    test roles.
+
+Additional W6.7 implementation gap confirmed:
+    `installed_desktop_journey.py` and its VM wrapper only exercise W0.2/W1
+    first-run authorization and same-session Ready. They do not implement the
+    26-step W6.7 installed journey (including AWG import, profile switching,
+    edit/removal, restart/reboot and UI-driven autostart). W6.7 therefore needs
+    a tracked harness expansion before a green VM run can satisfy its contract.
+
+Remaining W6.3 gate: pinned Qt 6.8.3 visual comparison. The other package and
+required-suite passes above were run on a dirty worktree, not an immutable SHA.
+W6.4-W6.10 remain downstream in order. Ubuntu production readiness remains
+revoked.
+
+
+
+
+### W6.3 full Qt 6.10.2 desktop run — 2026-11-29
+
+VM verification:
+    ubuntu2604, 192.168.1.51, system Qt 6.10.2, CMake 4.2.3.
+    A fresh source snapshot of HEAD 0f46ea0be350c1020a46adb53e3ed009117c5545
+    plus the existing working-tree edits was built in
+    /home/greymouse/kikimora-w6-current; the snapshot and build were removed
+    after verification.
+
+    cmake -S desktop -B build/w6-desktop -DCMAKE_BUILD_TYPE=RelWithDebInfo
+        -> PASS (configure; Qt 6.10.2 emitted QML plugin target-scope CMake
+           warnings, while the required-suite runtime warning filter passed)
+    cmake --build build/w6-desktop --parallel 2
+        -> PASS, all desktop targets
+    desktop/tests/run-required-suites.sh build/w6-desktop
+        -> PASS, all 11 required suites, zero failed, zero skipped; the DPR2
+           accessibility rerun also passed 10/0
+    ctest --test-dir build/w6-desktop --output-on-failure with the fixture
+    binaries produced by the required-suite wrapper in KIKIMORA_CORE_BINARY
+    and KIKIMORA_FAKE_TOAD_BINARY
+        -> 11/12 CTest targets passed. The sole failure was ui-visual-state:
+           all nine data rows reached image comparison and each lacked its
+           linux-6.10.2 golden. No aggregateState/transient assertion failed.
+
+Pinned Qt 6.8.3 remains unavailable from the guest network:
+    aqtinstall 3.3.0 metadata dry-run against its default source timed out at
+    60 seconds; a direct request to download.qt.io timed out at 15 seconds;
+    the documented OCF mirror dry-run timed out at 30 seconds. Qt 6.8.3 was
+    not installed and no goldens were captured on Qt 6.10.2.
+
+Cleanup and post-run state:
+    The temporary source/build tree and transfer archive were deleted and the
+    Go module cache was cleaned. Ubuntu / has 3.1 GiB available; /tmp has
+    1.7 GiB. kikimora-core and leshy remain active, default route is direct via
+    192.168.1.1, and no temporary AWG probe interface remains.
+
+W6.3 and Ubuntu production acceptance remain open until the pinned Qt 6.8.3
+visual comparison is green on an immutable source SHA.
+
+
+### 2026-11-29 — QML credential logging and AT-SPI role identity
+
+Security/UI corrections on the current dirty source tree:
+    `desktop/qml/Controls/KRoleDetailDrawer.qml` no longer logs the complete
+    role patch before `Core.updateRole`; that object can contain a newly entered
+    `private_key`. The update path itself is unchanged. `ui-behavior` passed
+    1/1 on the Ubuntu VM with a synthetic sentinel credential; the test asserts
+    the sentinel never reaches Qt messages and the write-only field clears.
+
+    `desktop/qml/Controls/RoleRow.qml` now exposes its display label as the
+    accessible name of its button. A regression in
+    `desktop/tests/AccessibilityUiTest.cpp` checks that AT-SPI reports the
+    primary row as a named button and that its accessible press action opens
+    the role drawer. The field-name test now opens the create dialog and
+    profile drawer before checking their lazy controls. The focused
+    `ui-accessibility` CTest passed 1/1 on host Ubuntu 25.10 / Qt 6.9.2. This is
+    a unit result, not the pinned Qt 6.8.3 release gate.
+
+Additional W6.7 contract gap confirmed with Asa:
+    step 13 requires setting an inactive profile's future default while another
+    profile remains active. The current UI sends `Core.activeProfile` to its
+    only `setProfileDefault` call, so that action cannot satisfy the row. The
+    placement/contract for this control is pending user decision. No W6.7
+    acceptance was claimed.
+
+Post-verification Ubuntu VM state (read-only checks):
+    installed package is still 1.4.0; kikimora-core and leshy are active;
+    IPv4 default route remains direct via 192.168.1.1; IPv4 rules contain only
+    the built-in local/main/default tables; `/` has 3.3 GiB available. The
+    production warning at roadmap.md remains in force.
+
+Host unit diagnostics for the changed Go control package (dirty source tree):
+    `go test -count=1 ./internal/control` -> PASS (20.751s);
+    `go test -race -count=1 ./internal/control` -> PASS (34.313s).
+    These do not replace W6.3's exact-source full Go gate.
+
+Qt 6.8.3 acquisition recheck on the Ubuntu VM:
+    `qmake6 -query QT_VERSION` -> 6.10.2; apt candidates for qt6-base-dev and
+    qt6-declarative-dev are also 6.10.2. A temporary aqtinstall 3.3.0 was
+    installed under `/tmp` and its checked `--dry-run` against
+    `https://qt.mirror.constant.com` remained in TCP SYN-SENT to port 443 for
+    more than 148 seconds. The exact dry-run PID was stopped; no Qt archive was
+    downloaded, no hash check was bypassed, and the temporary aqt installation
+    was removed. Ubuntu `/` remains at 3.3 GiB free.
+
+Qt official mirror / checksum-source follow-up:
+    VM HEAD requests to JAIST and dotsrc both returned HTTP 200. The official
+    Qt mirror list (https://download.qt.io/static/mirrorlist/) includes both.
+    However, `aqtinstall` dry-run through JAIST still waited on the trusted
+    checksum source `download.qt.io`; `ss -tpn` showed its connection in
+    SYN-SENT. Host access to the official Updates.xml also timed out, and the
+    web reader could not retrieve that XML. `aqtinstall` 3.3.0 documents
+    download.qt.io as the default `trusted_mirrors` source and JAIST/dotsrc as
+    fallbacks (https://aqtinstall.readthedocs.io/en/stable/configuration.html).
+    No trust-list change or hash-verification bypass was made. User decision
+    is pending before using an official mirror as the reference SHA source.
+
+
+### 2026-11-29 — W6.7 inactive-profile default contract clarified
+
+Asa reviewed the current implementation against W6.7 step 13 and confirmed that
+no additional placement/API decision is needed. `ProfileDrawer.qml` lets the
+operator select an inactive profile and set its future default; the selected
+profile and role ID are passed to `setProfileDefault`. The row allows a stopped
+role for an inactive profile while preserving the active-profile restriction.
+The Core path stores that preference without activating the selected profile or
+changing the current bypass/roles. `UiBehaviorTest` covers the behavior, but this
+is not installed desktop journey evidence. The earlier note at lines 2132–2137
+is superseded; W6.7 remains open until the exact candidate passes all 26
+accessible UI steps, including step 13, on the Ubuntu GNOME/Wayland VM.
+
+Qt 6.8.3 acquisition remains blocked at canonical Qt metadata access. Per the
+user's choice, continue waiting for canonical access; do not use a mirror as a
+reference checksum source or weaken hash verification.
+
+
+### 2026-11-29 — W6.7 harness coverage and VM transport recheck
+
+Read the current W6.7 driver and wrapper. `desktop/tests/installed_desktop_journey.py`
+still covers the W1 first-run authorization flow only; it does not exercise
+the W6.7 profile/tunnel lifecycle or the 26 required UI steps. The shell wrapper
+supports `fresh` and `post-reboot` first-run/autostart phases, so it also does
+not yet run the W6.7 lifecycle acceptance. This is a harness coverage gap, not
+a product pass; W6.7 remains open.
+
+Canonical Ubuntu helper recheck:
+    discovery still returns the documented fallback `192.168.3.74`; an explicit
+    `KIKIMORA_UBUNTU_VM_HOST=192.168.1.51` reaches `greymouse@192.168.1.51`, but
+    Paramiko reports key/agent authentication failure and `LAB_PW` is unset.
+    `ssh-add -l` in the LeanCTX shell reports no connection to an authentication
+    agent. `harr status` reports its separate Host Git SSH-agent service ready;
+    that service is not visible to this helper process. No VM test was run.
+
+Repository checks after this entry: `git diff --check` -> PASS. No tests were
+run on the host in this continuation; all non-unit validation remains VM-only.
+
+
+### 2026-11-29 — W6.7 package desktop-entry launch path
+
+Asa confirmed that GNOME autostart of the product UI does not satisfy step 3,
+but a harness-only session dispatcher whose command is exactly
+`gtk-launch kikimora` preserves the existing acceptance contract while the
+product's own autostart remains off. The Ubuntu wrapper now has a draft of that
+path: it compares the installed desktop file with the candidate payload,
+checks the process XDG paths resolve the candidate entry, requires an active
+local GNOME/Wayland session, and ties the UI PID to that session scope. This
+draft has not run on the VM; step 3 remains unverified. The W6.7 profile/tunnel
+journey driver is still absent, so the 26-step gate remains open.
+
+
+### 2026-11-29 — canonical VM access recheck
+
+Before VM work, `discover ubuntu --source` returned the documented fallback
+`192.168.3.74` and `discover windows --source` returned `192.168.3.72`. The
+explicit canonical-helper command
+`python3 scripts/lab/vm.py run ubuntu "id && hostname && df -h /" --host 192.168.1.51`
+resolved `greymouse@192.168.1.51` but failed authentication: key/agent
+authentication failed and `LAB_PW` is not set. `ssh-add -l` in LeanCTX still
+reports no connection to an authentication agent; `harr status` reports only
+the separate Host Git SSH-agent service as ready. No VM command or test ran.
+
+The user chose to wait for canonical Qt access instead of using an official
+mirror as the reference checksum source. Qt 6.8.3 verification remains open;
+W6.3 and W6.7 are not green and Ubuntu production readiness is unconfirmed.
+
+
+### 2026-11-29 — canonical Qt metadata visibility recheck
+
+The official `download.qt.io` Linux x64 Qt 6.8.3 catalogue is visible through
+the web reader. Its official MirrorBrain details page publishes SHA-256
+`5fee50b836f9f75d538c0e6c66e32693c1c5c47d13c44fbfc9da1c41e05a58f6` for the
+102 KiB `Updates.xml`. This is only the catalogue checksum; the XML bytes and
+its component package hashes were not obtained. The web reader rejected the
+XML response as unsupported `application/xml`, and a direct canonical `curl`
+from the host timed out at 5 seconds. No mirror was used. Per user choice,
+continue waiting for direct canonical access; pinned Qt 6.8.3 is still untested.
+
+
+### 2026-12-02 — resumed W6.3 unit gates and W6.7 fixture contract
+
+Current source is still HEAD `0f46ea0be350c1020a46adb53e3ed009117c5545`,
+branch `master` ahead of `origin/master` by 41 commits, with the pre-existing
+large dirty worktree preserved. No commit was created.
+
+Go formatting and host unit gates:
+    `gofmt -l .` first found only indentation in the existing dirty
+    `toad/internal/control/api.go` changes. `gofmt -w internal/control/api.go`
+    corrected it; the final `gofmt -l .` produced no output.
+    `go test -count=1 ./...` from `toad/` -> PASS after formatting.
+    `go test -race -count=1 ./internal/control` from `toad/` -> PASS (46.708s).
+    `go test -race -count=1 ./cmd/kikimora-core` from `toad/` -> PASS (1.180s).
+    The `toad/tests/netns` package included by `./...` uses fake managers and
+    model state; these tests do not create or enter operating-system network
+    namespaces. `git diff --check` -> clean.
+
+Ubuntu access recheck after resuming:
+    `discover ubuntu --source` -> documented fallback `192.168.3.74`;
+    `discover windows --source` -> documented fallback `192.168.3.72`.
+    `python3 scripts/lab/vm.py run ubuntu "id && hostname && df -h /" --host
+    192.168.1.51` still fails `greymouse` key/agent authentication; `LAB_PW`
+    is not set and `ssh-add -l` cannot connect to an agent. No VM command or
+    non-unit test ran in this resumed turn.
+
+Qt canonical recheck:
+    direct `curl` to the canonical Linux Qt 6.8.3 `Updates.xml` timed out at
+    5 seconds. No mirror was used and no component SHA was obtained. W6.3's
+    pinned Qt 6.8.3 visual gate and VM desktop/package gates remain open.
+
+W6.7 fixture contract, Asa review:
+    duplicating one client key across two role objects does not prove an
+    independent B warmup or traffic handover. The acceptance fixture needs two
+    synthetic AWG identities with distinct keys, tunnel addresses and
+    interfaces. A single local reference AWG server can serve both if the
+    harness proves the target handshake, route owner and traffic path on each
+    A->B and B->A switch. No second real VPN profile is required. The current
+    Python journey remains first-run-only; the tracked 26-step lifecycle
+    driver and persistent two-peer server fixture are still outstanding.
+
+
+### 2026-12-02 — post-restart Ubuntu access recheck
+
+After the user restarted the disposable VM, both canonical discoveries were
+rerun: Ubuntu still resolves to documented fallback `192.168.3.74`, and Windows
+to `192.168.3.72`. The Ubuntu helper attempt through the fallback timed out
+during authentication. Repeating through the previously reported bridged
+address `192.168.1.51` reached `greymouse` but key/agent authentication failed;
+the helper's password fallback was also rejected when retried. `ssh-add -l`
+inside LeanCTX still reports that no authentication agent is available. No VM
+command completed and no non-unit test ran.
+
+The host-only W6.3 Go/static checks completed: `go vet ./...` returned zero,
+`gofmt -l .` printed nothing, and `git diff --check` returned zero. These do not
+replace Ubuntu desktop/package acceptance.
+
+The user-selected canonical Qt source was rechecked directly:
+`curl --head --max-time 10` to Qt's Linux x64 6.8.3 `Updates.xml` timed out
+after 10 seconds. No mirror was used and no pinned Qt package SHA was obtained.
+W6.3 Qt visual verification, W6.6 Ubuntu package regressions and W6.7's
+26-step installed GNOME/Wayland journey remain open; production readiness is
+not confirmed.
+
+
+### 2026-12-02 — R8A retirement crash/restart matrix progress
+
+The focused retirement matrix now covers process exit and startup replay at
+nine durable boundaries, including partial teardown. Its hermetic resource
+ledger includes retiring and foreign IPv4/IPv6 route and park rows; replay must
+remove only the retiring role's rows while preserving the foreign rows and the
+sibling role/configuration. The sibling fixture now has valid unique endpoint
+priorities. The related reload-failure retry test also remains green.
+
+Allowed host Go unit checks:
+    `go test ./internal/control -run TestManagedRoleRetirementCrashRestartMatrix -count=1 -v`
+    -> PASS (9 crash/restart subtests)
+    `go test ./internal/control -run TestFinishManagedRoleRetirementRetriesAfterReloadFailure -count=1 -v`
+    -> PASS
+    `go test -count=1 ./...` -> PASS
+    `go test -race -count=1 ./internal/control` -> PASS (58.530s)
+    `go test -race -count=1 ./cmd/kikimora-core` -> PASS (1.200s)
+    `go vet ./...` -> PASS
+    `gofmt -l .` -> no output
+    `git diff --check` -> clean
+
+These are unit results only; the matrix has not yet run on the Ubuntu VM, and
+the hermetic ledger does not replace the required Ubuntu kernel/runtime route
+acceptance.
+
+Post-restart VM transport recheck:
+    VirtualBox reports the running VM as `ubuntu-desktop-vm`, with Guest
+    Additions IPv4 `192.168.1.113`. Canonical discovery still falls back to
+    `192.168.3.74` because the bridged address is outside its documented
+    discovery subnet. The canonical helper with `--host 192.168.1.113` cannot
+    connect to TCP port 22; the previously reported `192.168.1.51` rejects the
+    supplied authentication. The current credential has therefore not been
+    checked against an SSH service at the current guest address. No Ubuntu
+    command or non-unit test completed.
+
+R8A and Ubuntu production acceptance remain open. The pinned Qt 6.8.3 gate,
+W6.6 Ubuntu package regressions and W6.7 installed GNOME/Wayland journey also
+remain unverified on one artifact SHA.
+
+Canonical Qt recheck from the host:
+    `curl --head --max-time 10 https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_683/Updates.xml`
+    -> timed out after 10 seconds. No mirror was used and no pinned package SHA
+    was obtained.
+
+
+### 2026-12-02 — access to the correct Ubuntu VM and R8A crash/restart recheck
+
+After the user's clarification, the remote Ubuntu guest `192.168.1.51` was
+reached through the canonical `scripts/lab/vm.py --host` helper and SSH login
+as `greymouse` succeeded with the user-provided credentials. This is not the
+local VirtualBox guest at `192.168.1.113` referenced in the preceding entry.
+
+Guest state:
+    installed `kikimora` package -> 1.4.0
+    `kikimora-core`, `leshy` -> active
+    `/` -> 16 GiB total, 12 GiB used, 2.6 GiB available
+    Qt -> 6.10.2
+
+R8A unit crash/restart verification on Ubuntu:
+    SHA-256 for local and VM copies of `managed_role_retirement_test.go` and
+        `role_remove.go` matches
+    `go test -count=1 -v ./internal/control -run
+        'TestManagedRoleRetirementCrashRestartMatrix|TestFinishManagedRoleRetirementRetriesAfterReloadFailure'`
+        -> PASS; nine crash/restart boundaries and reload-failure retry
+
+This is Go unit evidence; it does not replace Ubuntu kernel/runtime route
+acceptance. The canonical Qt 6.8.3 `Updates.xml` request from the VM again timed
+out after 10 seconds. No mirror was used, consistent with the decision to wait
+for the canonical source. The guest still has only package 1.4.0; no exact
+1.5.0 candidate is available. W6.3 therefore remains open, as do W6.4-W6.10
+and production acceptance.
+
+
+### 2026-12-02 — isolated AmneziaWG reference interop on Ubuntu
+
+On the correct Ubuntu VM `192.168.1.51`, the tracked
+`linux/tests/toad/run-isolated.sh awg2-interop` harness built the current
+checked-out Toad and pinned official AmneziaWG reference, then ran the client
+and server in isolated network namespaces:
+    result -> PASS
+    client ifindex -> 2
+    reference server restart recovery -> 15788 ms
+    underlay recovery -> 16 ms
+
+Post-run checks:
+    no test network namespaces remain; `awg-ref0` is absent from the root
+        namespace
+    default route remains direct via `192.168.1.1` on `enp0s3`
+    `kikimora-core` and `leshy` remain active
+    `/` has 2.7 GiB available
+    this run's `/tmp/.../build/toad-smoke` and uploaded harness copies were
+        removed; no VPN profile or key was used
+
+This verifies the isolated Toad/official-reference AmneziaWG interop path. It
+does not validate the installed 1.4.0 desktop import path, the full W6.7 UI
+journey or an immutable 1.5.0 candidate.
+
+
+### 2026-12-03 — W6 Ubuntu continuation on the correct VM
+
+All non-Go build and test commands below ran on the separate Ubuntu VM
+`greymouse@192.168.1.51` through `scripts/lab/vm.py --host 192.168.1.51`.
+Source identity is `0f46ea0be350c1020a46adb53e3ed009117c5545`; the working tree
+was dirty and no commit was created. The uploaded full source archive, including
+nonignored untracked source and excluding `.git`, `.gigacode/` and known personal
+files, had SHA-256
+`e28c98494d255ccdd18abb7f50c5a583b13e33df5c030d32086a357897393f32`.
+
+Build and UI acceptance on Qt 6.10.2:
+    full `cmake --build build/w6-desktop --parallel 2` -> PASS
+    `desktop/tests/run-required-suites.sh build/w6-desktop` -> 11/11 suites
+        PASS, zero skips
+    CTest with the required binary fixture environment -> 11/12 targets PASS;
+        `ui-visual-state` has nine independent rows, all failing only because
+        the Qt 6.10.2 golden images are absent. No aggregate-state assertion
+        failures remain; each row still runs the `aggregateState() != Connecting`
+        wait before capture and golden comparison. These images must be
+        generated/compared on pinned Qt 6.8.3 before this gate can close.
+
+Packaging checks, built only in the isolated source tree and not installed:
+    `linux/tests/test_release_packaging.sh` -> PASS; Debian package
+        `kikimora_1.4.0_amd64.deb`, SHA-256
+        `5c0839ebe0242d479ebeb89a46ff95c678ae174ef261a6341c3c501dc5ed4b01`
+    UI-integrated `packaging/linux/build-release.sh` -> PASS; version 1.4.0
+    `linux/tests/test_integrated_release_packaging.sh dist` -> PASS;
+        checksums and integrated payloads verified, Qt dependency exact, and
+        build-info matched source `0f46ea0be350c1020a46adb53e3ed009117c5545`
+        plus pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`
+    `bash -n` and ShellCheck for `installed-desktop-journey-vm.sh`, plus
+        `python3 -m py_compile desktop/tests/installed_desktop_journey.py`
+        -> PASS
+
+The VM's canonical Qt 6.8.3 `Updates.xml` request timed out again after 10
+seconds. No mirror was used and no alternate checksum source was accepted.
+The generated packages are version 1.4.0, not a 1.5.0 release candidate. The
+installed package remains 1.4.0; `kikimora-core` and `leshy` remain active, the
+default route remains direct via `192.168.1.1`, and no test network namespace
+remained after the tests. The test did not install or reset the live VM.
+
+Space recovery for this run: the generated Go cache in `/tmp/kikimora-toad-gocache`
+was removed after its use exhausted the tmpfs during package compilation. Cargo
+and Go caches used for the successful retry were confined to the temporary test
+trees. W6.3 remains open on the pinned Qt gate; W6.7 still requires a disposable
+Ubuntu VM for the installed GNOME/Wayland journey. Production readiness is not
+confirmed.
+
+
+### 2026-12-03 — W6.3 on installed Qt 6.10.2 with accepted risk
+
+The user explicitly accepted running the Ubuntu checks on its installed Qt
+6.10.2, asked to keep the repository's Qt pin unchanged, and accepted the
+version-difference risk. The Qt 6.10.2 lane below is recorded as PASS with that
+risk accepted. The repository and CI pin remains Qt 6.8.3; its reference-image
+comparison was not performed, and temporary 6.10.2 images do not satisfy that
+separate comparison. No Qt pin or committed reference was changed.
+
+The isolated source copy on `greymouse@192.168.1.51` used HEAD
+`0f46ea0be350c1020a46adb53e3ed009117c5545` plus the existing dirty worktree.
+No commit was created. All tests and non-Go build commands in this entry ran
+on that Ubuntu VM through `scripts/lab/vm.py --host 192.168.1.51`.
+
+Go checks after formatting the three reported files:
+    `gofmt -l .` -> no output
+    `go test ./...` -> PASS
+    `go vet ./...` -> PASS
+    `go test -race -count=1 ./internal/control` -> PASS (52.219s)
+    `go test -race -count=1 ./cmd/kikimora-core` -> PASS (1.186s)
+
+Fresh desktop build on Qt 6.10.2:
+    removed only the prior generated `build/w6-desktop` (431 MiB) in the
+    isolated source copy, then ran
+    `cmake -S desktop -B build/w6-desktop -DCMAKE_BUILD_TYPE=RelWithDebInfo`
+    and `cmake --build build/w6-desktop --parallel 2` -> PASS. An initial
+    configure attempt with `-S .` found no root CMakeLists and made no source
+    changes; the correct `desktop/` source root was then used.
+    `desktop/tests/run-required-suites.sh build/w6-desktop` -> 11/11 suites
+    PASS, 156 passed, 0 failed, 0 skipped; the DPR2 accessibility rerun also
+    passed 12/0.
+    Full CTest with the wrapper's fixture binaries, offscreen environment and
+    `KIKIMORA_UI_CAPTURE_GOLDEN` unset -> 12/12 PASS (72.23s), including all
+    nine `ui-visual-state` rows against the temporary Qt 6.10.2 references.
+
+Package contracts used the exact pinned Leshy source
+`b87fea8d0145f9c5261b9854f8af2ac659fc0695`:
+    `linux/tests/test_release_packaging.sh` -> PASS
+    UI-present `packaging/linux/build-release.sh` -> PASS, version 1.4.0
+    `linux/tests/test_integrated_release_packaging.sh dist` -> GREEN; checksums,
+    Debian/tar payloads, exact Qt dependencies and build-info provenance passed
+    for source `0f46ea0be350c1020a46adb53e3ed009117c5545` and pinned Leshy above.
+    `bash -n`, ShellCheck, and Python `py_compile` for the installed journey
+    wrapper/driver -> PASS.
+
+The tracked `linux/tests/toad/selected-routes-netns.sh` initially exposed a
+path error: its relative `cd` left Go in the repository root, outside the
+`toad` module. The script now enters the `toad/` module. Rerun as root on the
+Ubuntu VM -> `TestManagedSelectedRoutesNetns` PASS. Its temporary namespace
+and dummy device were removed by the harness; the production default route
+remained direct via `192.168.1.1`, and `kikimora-core` and `leshy` remained
+active.
+
+After saving the required-suite logs, CTest log and package checksum manifest
+under the isolated copy's `.evidence/w6-qt6102-20261203/`, removed its generated
+desktop build, `dist/` packages, temporary Git metadata, pinned Leshy checkout,
+transfer archives, and Python bytecode. The installed package remains 1.4.0;
+no package was installed and the live VM was not reset. Final `/` availability
+was 1.3 GiB; no test namespace or dummy device remained. `git diff --check` on
+the host worktree -> clean.
+
+This establishes a green W6.3 Qt 6.10.2 lane with the user's accepted SDK risk;
+it does not establish a 1.5.0 candidate or production readiness. Still open:
+the pinned Qt 6.8.3 comparison; R8B real-route crash/restart handover matrix;
+exact 1.5.0 source/artifact and hosted CI evidence; W6.6 installed-package
+regressions; W6.7's 26-step installed GNOME/Wayland journey on a disposable
+Ubuntu VM; Windows regression, operator canary, and final release evidence.
+~~~
+
+
+### 2026-12-03 — W6.6 clean purge/reinstall check on the designated Ubuntu VM (1.4.0 only)
+
+The user explicitly authorized using `greymouse@192.168.1.51` for uninstall/reinstall instead of requiring a disposable VM. All VM operations used `scripts/lab/vm.py` with the discovered `KIKIMORA_UBUNTU_VM_HOST=192.168.1.51` route. No secret contents were read or logged.
+
+Candidate discovery:
+- GitHub `releases/latest` is still tag `1.4.0`; repository `VERSION` is `1.4.0`; tag ref `1.5.0` returned 404. There is no published 1.5.0 candidate.
+- Downloaded the exact official `kikimora_1.4.0_amd64.deb`; its SHA-256 matched the GitHub asset digest: `65904655fd8099bbb0dbc4abe31f9d40b17db5eed7f9cfdeaf00895d5363e079`.
+- The installed package has no `/usr/share/kikimora/build-info.json`, so this artifact cannot satisfy the exact-source provenance requirement for W6.7 and is not a release candidate for the reopened Linux acceptance.
+
+Before cleanup, the installed 1.4.0 core and Leshy services were active, with the direct default route via `192.168.1.1`. The Kikimora UI was closed. A bounded metadata inventory found app-owned state/config plus the per-user Kikimora autostart, logs and cache; no symlinks were found in the selected paths. Services were stopped and confirmed inactive, with zero IPv4 routes on Kikimora tunnel devices and the direct default route unchanged.
+
+Before `dpkg --purge kikimora`, created a recovery archive at `/var/backups/kikimora-purge-1.4.0-20261203/pre-purge.tar` on the VM. The directory is `root:root 0700`; the archive is `root:root 0600`, 12,666,880 bytes, SHA-256 `4e3288b86197fead02145487ca403a8d4acf8be24b77ea15f6e084f8d7be0e0e` (64 tar entries). It contains only the inventoried Kikimora state/config and per-user Kikimora XDG paths for recovery.
+
+`sudo dpkg --purge kikimora` removed the package, `/var/lib/kikimora/core`, `/var/lib/kikimora/leshy`, and the generated `/etc/kikimora/leshy/config.toml`. As designed by `packaging/linux/stage-release.sh` `postrm purge`, it preserved Toad role state, the operator registry, and Leshy seed/config files; the shared `/etc/kikimora/leshy/orchestration-ownership.conf` guard also remained. After verifying the archive, removed only the inventoried old role state, operator registration, old Leshy seed/config files, and Kikimora per-user autostart/log/cache paths. The shared ownership guard and unrelated system, network and SSH data were left intact.
+
+Reinstalled the same checksum-verified GitHub 1.4.0 package with `dpkg -i`. Fresh-install checks:
+- `dpkg-query` and `kk version` report 1.4.0;
+- old role state, operator registration, autostart entry, user data/logs and cache are absent from active paths;
+- package-generated `routing.conf`, bypass seed and both endpoint seeds compare equal to their `/usr/share/kikimora/leshy` package sources;
+- the ownership guard remains present;
+- `kikimora-core` and `leshy` are inactive and disabled (network-inert fresh install);
+- zero IPv4/IPv6 routes on Kikimora-named interfaces; direct defaults remain via `192.168.1.1` and `fe80::1` on `enp0s3`;
+- `/` remains at 2.4 GiB available.
+
+The final network audit found `kk-alpha0` and `kk-beta0`, both Linux dummy devices created by `desktop/tests/support/LiveCoreFixture.cpp`; no Kikimora services, UI or tests were running. Removed only those two named test fixtures. Post-cleanup there are no `kk`/`amn`/`xray` interfaces or matching IPv4/IPv6 routes, and both default routes still use `enp0s3`.
+
+This proves the 1.4.0 package purge semantics and a manually reset fresh-install baseline on `.51`. It does not close W6.6 on the exact 1.5.0 candidate, does not run the 26-step W6.7 installed GNOME/Wayland journey, and does not restore production acceptance. The protected recovery archive remains on the VM until the old state is no longer needed for rollback.
+
+### Ubuntu Go verification after clean reinstall — 2026-12-03
+
+Rechecked the source copy at `/home/greymouse/kikimora-w6-qt6102-visual-20261203` on the designated VM. SHA-256 matched the host working tree for the R8A profile, managed-role lifecycle, renderer, and strict generator source/test files. All commands below ran through `scripts/lab/vm.py --host 192.168.1.51` on Ubuntu; no Go tests ran on the host:
+
+~~~text
+go test ./... -> PASS (all packages; internal/control 25.575s)
+go test -race -count=1 ./internal/control -> PASS (52.906s)
+go test -race -count=1 ./cmd/kikimora-core -> PASS (1.249s)
+go vet ./... -> PASS (no diagnostics)
+gofmt -l toad -> no output
+~~~
+
+After the tests, only `lo`, `enp0s3`, and the unrelated-down `docker0` link remained; IPv4 and IPv6 default routes still use `enp0s3`. `kikimora-core.service` remains inactive on the fresh, network-inert 1.4.0 install. These reruns validate the current copied Go source but do not make a release candidate or close the installed-package and GNOME/Wayland gates.
+
+### R8A API-boundary regression assertion — 2026-12-03
+
+Strengthened `TestHandleCreateTunnelAndProfile` to verify the compatibility `CreateTunnel` API reports a live stopped role and publishes it in the running core snapshot with `DesiredEnabled=false`, in addition to writing its TOML. This checks the public dispatch into `CreateTunnelLive` rather than inferring live registration from the file alone. The updated test file was uploaded to the Ubuntu VM source copy and the focused test passed there:
+
+~~~text
+go test ./internal/control -run '^TestHandleCreateTunnelAndProfile$' -count=1 -> PASS (0.007s)
+go test ./... -> PASS (all packages; internal/control 25.593s)
+~~~
+
+### W6.3/W6.7 continuation — desktop fixture, package lifecycle and AmneziaWG — 2026-12-03
+
+The host worktree remains at `0f46ea0be350c1020a46adb53e3ed009117c5545`, 41 commits ahead of `origin/master`, with the existing dirty work preserved. No commit or publish was made. Ubuntu work used the existing VM `greymouse@192.168.1.51`; canonical discovery still reports the documented `.74` fallback, so VM helper calls used explicit `--host 192.168.1.51`.
+
+The real-core Qt fixture failure was traced to `LiveCoreFixture` passing `--state-dir` but not temporary `--role-state-dir` and `--secrets-dir`. DisconnectAll then attempted to write its ownership checkpoint under production `/var/lib/kikimora/toads` and failed with permission denied. The fixture now creates and passes both temporary roots. On the Ubuntu VM, `bash desktop/tests/run-required-suites.sh build-codex-qt6102` completed with all required Layer A/B/C suites green and zero skips; core semantic contract was 4/0 and DPR2 accessibility 12/0.
+
+Qt 6.10.2 remains an accepted SDK-version risk for this run; the project pin remains Qt 6.8.3. The compare-only `ui-visual-state` run still has eight missing `linux-6.10.2` golden rows. The reported aggregate-state failures were follow-on QtTest failures after those missing-golden assertions; the current compare run has no independent aggregate-state failure. Capture mode passed 11/0/0, but its captures were not promoted to checked-in baselines. Thus the pinned Qt visual gate is not recorded green.
+
+GitHub's latest Kikimora release is still 1.4.0 (`b386e71cfde2c35858a0d3e959dfe38749d958e7`), not the planned 1.5.0 candidate. The Linux `.deb` digest matched GitHub's published digest `65904655fd8099bbb0dbc4abe31f9d40b17db5eed7f9cfdeaf00895d5363e079`. On the existing VM, purging that package removed its generated Leshy `config.toml` and product binaries. Five operator configuration files retained their pre-purge SHA-256 values. Reinstall regenerated `config.toml`; `dpkg-query`, `kk version`, and `sudo kk verify` all passed for 1.4.0. Fresh-install units are loaded but inactive/disabled, consistent with the package's inert fresh-install contract. The direct IPv4/IPv6 defaults and stock policy rules were intact. This is 1.4.0 lifecycle evidence, not acceptance of current source or a 1.5.0 candidate.
+
+AmneziaWG diagnostic on the VM: the original `FraAmnWG.conf` passed `awg-quick strip`, while the PPA kernel backend rejected its empty `I2` directive. A temporary copy with `Table=off`, DNS/hooks removed, and empty `I2`–`I5` directives omitted (non-empty `I1` retained) ran through official `amneziawg-go` commit `457d920a1a7d103fc7354e0ca3979e493a681d5e`. The tunnel returned HTTP 200 from the test endpoint with a recent handshake and nonzero RX/TX. After teardown, the saved default route and IPv4 policy rules matched, and the temporary interface was absent. The PPA, temporary profile, and test binary were removed. This validates the VM's AWG userspace path with the normalized test copy; it does not replace the exact-profile Kikimora import and installed lifecycle gates.
+
+Removed the 115 MiB `build-codex-qt6102` test build and the two `LiveCoreFixture` dummy interfaces (`kk-alpha0`, `kk-beta0`). Final VM state is Kikimora 1.4.0 installed, services inactive/disabled, direct defaults via `enp0s3`, no AWG module/PPA or test profile, and 1.9 GiB available on `/`.
+
+W6 remains open: no immutable 1.5.0 source candidate/artifacts exist on GitHub, the pinned Qt visual comparison is unresolved, the tracked 26-step GNOME/Wayland journey and persistent two-peer AWG fixture are still outstanding, and W6.8/W6.9/W6.10 remain downstream. The existing VM was used as requested; no disposable VM was created. The earlier protected rollback archive under `/var/backups/kikimora-purge-1.4.0-20261203` remains untouched.
+
+### 2026-12-03 — W6.3 Qt visual comparison and Layer-C fixture cleanup
+
+The host worktree remains at `0f46ea0be350c1020a46adb53e3ed009117c5545` with its pre-existing dirty changes preserved. The Qt 6.8.3 project pin was not changed; the operator accepts the Qt 6.10.2 test lane for this run. The nine `desktop/tests/golden/linux-6.10.2/` images are the comparison baselines.
+
+All non-unit tests below ran on the designated Ubuntu VM through `scripts/lab/vm.py --host 192.168.1.51`:
+
+~~~text
+clean CMake desktop build with Qt 6.10.2 -> PASS
+desktop/tests/run-required-suites.sh -> PASS, 11/11 suites, 156 passed, 0 failed, 0 skipped
+    DPR2 accessibility -> 12 passed, 0 failed, 0 skipped
+full CTest -> PASS, 12/12, 0 failed (76.54s)
+    ui-visual-state -> PASS (11.22s)
+~~~
+
+The first rerun exposed a fixture issue: unique dummy-interface names were being managed by NetworkManager, leaving real-core tests in `Recovering`. `LiveCoreFixture` now marks only its newly created interface unmanaged through NetworkManager's runtime `nmcli` API before launching the core; it does not edit persistent NetworkManager configuration. The fixture tracks ownership and removes only interfaces it created. After this correction, both Layer-C suites passed. This closes the independent `aggregateState` failures observed in the earlier UI run as well as the missing-golden comparison failure.
+
+The post-test audit found two old leaked dummy devices (`kk-alpha0`, `kk-beta0`) from the earlier fixture naming scheme. They were unmanaged, had only fixture addresses, and were absent from both default routes; only those two devices were deleted. No generated `kka…`/`kkb…` interface remained after the new tests. The IPv4 default via `192.168.1.1` and IPv6 default via `fe80::1` on `enp0s3` were unchanged.
+
+The VM still has the official Kikimora 1.4.0 package installed; both product services remain inactive and disabled as in the clean-install baseline. No release package was installed from the dirty source tree. The generated Qt build, staging source/archive, pinned Leshy target/source, and temporary selected-routes test binary were removed after evidence collection; `/tmp` is a tmpfs with 1.6 GiB available. The protected rollback archive remains untouched.
+
+GitHub's current latest release is still stable tag 1.4.0; no 1.5.0 candidate was published. W6.3's Qt visual-comparison subgate is GREEN under the accepted Qt SDK risk, but W6.3 release closure, the exact 1.5.0 candidate/artifacts, W6.7 installed GNOME/Wayland journey, and R8A -> R8B -> R8C -> P1R2 -> X1R2 remain open. Production readiness is not established.
+
+### 2026-12-04 — Ubuntu UI-present package contract continuation
+
+All commands below ran on the existing Ubuntu VM `greymouse@192.168.1.51` through `scripts/lab/vm.py --host 192.168.1.51`; the Qt project pin remains 6.8.3, and the accepted Qt 6.10.2 SDK was used for this run.
+
+~~~text
+cmake --build /tmp/kikimora-w6-ui-20261204 --parallel 2 --target kikimora-ui -> PASS
+packaging/linux/build-release.sh with KIKIMORA_REQUIRE_UI=1 and pinned Leshy SHA -> PASS
+linux/tests/test_integrated_release_packaging.sh <test-dist> -> PASS
+    checksums, UI-present .deb/tar payloads, exact Qt dependencies,
+    helper/policy/service hook/postinst registry, build-info provenance
+bash -n linux/tests/toad/installed-desktop-journey-vm.sh -> PASS
+shellcheck --shell=bash --exclude=SC1091 installed-desktop-journey-vm.sh -> PASS
+python3 -m py_compile desktop/tests/installed_desktop_journey.py -> PASS
+~~~
+
+The generated test package reports version 1.4.0 and records base Git HEAD `0f46ea0be350c1020a46adb53e3ed009117c5545`. It was built from the dirty source snapshot whose archive SHA-256 is `f39b181f73d26c493725ce75d970260c680af6e8024170909e682c097e08b076`; build-info matches HEAD but does not identify that dirty delta. The package was not installed and is not a candidate. No 1.5.0 source freeze or immutable release artifacts exist.
+
+The journey driver does not implement a `--self-test` mode. Passing that argument starts the live AT-SPI journey and treats the argument as its step-log path. The mistaken invocation hit the VM helper's 30-second timeout; a follow-up found no Python driver process and `kikimora-core` remained inactive. This invocation is not W6.7 evidence. The 1.5.0 install/upgrade test and full installed GNOME/Wayland journey remain open.
+
+### 2026-12-04 — VM visual and required-suite retest
+
+The `realCoreEventsReachQml` row in `RealCoreUiTest` was made to wait for the
+DisconnectAll completion and the post-transition `safeToMutate` gate before
+issuing the second ConnectAll. On the Ubuntu VM, the focused real-core UI suite
+passed 6/6 and `desktop/tests/run-required-suites.sh` passed all 11 suites with
+zero skips (156 tests total).
+
+The full VM CTest matrix passed 12/12 with the Qt 6.10.2 SDK and HOME/XDG paths
+set to the greymouse desktop profile. After restoring all nine
+`linux-6.10.2` golden images from the repository and confirming matching
+SHA-256 values, `ui-visual-state` was rerun and passed 1/1 against those
+original images. The Qt pin remains 6.8.3; this run accepts the previously
+recorded 6.10.2 SDK-version risk and does not change the pin.
+
+### 2026-12-06 — R8B tracked G6 restart diagnostic
+
+The tracked `linux/tests/toad/vm-disconnect-teardown-acceptance.sh` ran on the
+existing Ubuntu VM through `scripts/lab/vm.py --host 192.168.1.51`. The working
+tree base HEAD was `0f46ea0be350c1020a46adb53e3ed009117c5545`; the uploaded
+harness SHA-256 was
+`35d6afe662f14a096659d5bb75fa99254cf71994875a66a3cbb059bb9dd0464b`. It ran a
+single-role `fra-amnwg` diagnostic, so G2 was skipped.
+
+G0/G1 and G3–G5 passed. G6 failed during marker restart: Core logged
+`Leshy startup gate did not become ready within 1m15s`; systemd then failed
+Leshy's start dependency. The last timeline sample had `route_authority=false`,
+the role in `Recovering`, and `awaiting AWG2 handshake`. G7 was not reached, so
+this is not a passing acceptance run. The harness evidence is retained in
+`/var/tmp/kikimora-r8b-awgtrace-diagnostic1` on the VM.
+
+After the run, the exact temporary `Restart=no` override was removed and
+systemd reloaded. Verification showed Core active with `Restart=on-failure`, no
+drop-ins, and `NRestarts=0`; Leshy was active. `leshy-dns status` still reports
+system DNS mode disabled and no active Leshy DNS interface, while the Leshy
+service answered the harness's local DNS query. The run's temporary uploaded
+source and diagnostic Toad binary were removed; `/` had 639 MiB free afterward.
+
+### 2026-12-06 — R8B startup selected-route restore regression
+
+Further inspection of the retained selected-route debug log showed that the AWG
+handshake and validation later became healthy, but recovery repeatedly returned
+`selected routes still parked`; route authority remained closed. Source tracing
+identified the ordinary replacement-start path:
+`scheduleValidation -> ValidateRole -> activateReadyRole` called
+`ObserveRestoration` after endpoint publication and Leshy resync without first
+calling `RestoreSelected`. The Core engine's managed `ActionValidate` sequence
+already includes that step, but this direct validation path does not enter the
+engine.
+
+The dirty host source now calls `RestoreSelected` before final
+`ObserveRestoration` only in ordinary startup validation. It rechecks the
+validated process, Toad generation, operation and underlay while the existing
+`validationInFlight` owner excludes a competing managed recovery reservation.
+Profile-switch promotion keeps its journal-owned path. The tracked control
+regression asserts the exact restore/proof order and that a restore error leaves
+the role Recovering with the park active. Both the focused test
+`go test ./internal/control -run '^TestStartupValidationRestoresInheritedSelectedRoutesBeforeObserve$' -count=1`
+and the full `go test ./internal/control -count=1` pass on the host. This patch
+has not yet been built or installed on the Ubuntu VM; G6 and G7 remain open.
+
+### 2026-12-08 — Ubuntu R8B, UI and cleanup continuation
+
+The tracked VM helper discovered the documented fallback 192.168.3.74, so all
+Ubuntu commands below used the explicit --host 192.168.1.51 override. The
+canonical helper identified the guest as ubuntu2604, user greymouse. Local
+branch master and origin/master both resolve to
+28ea40a4cd1f87f54117f95208058a438e2f4eff; the worktree remains dirty and
+contains unrelated code/test WIP. Nothing from that WIP was staged.
+
+The latest uploaded source snapshot was identified by archive SHA-256:
+
+- Toad: d5ca2dda0ce4bf4ef3a8eb4cefa2787b5c28703e71c579a3cda09058dc7697fd
+- Desktop: 9860a0b5734b7dd3ce37bc3997792f5fd2fe414c63d2f9b96b224bffa2cab9d6
+
+On the Ubuntu VM, go test ./... passed; the internal/control race suite passed
+with go test -race -v -count=1 -timeout=600s ./internal/control; and go vet
+./... exited 0 with no diagnostics. Preserved outputs are in
+/var/tmp/kikimora-ubuntu-acceptance-20261208:
+
+- kikimora-control-race.log SHA-256
+  85b6902d1ea49d5d3f755c95a8b0a959534c7fcfd4d064e320d80049ef71d03f;
+- kikimora-control-race.exit contains 0;
+- kikimora-go-vet.log is empty and kikimora-go-vet.exit contains 0.
+
+Focused VM tests passed for checkpoint-only bypass recovery after TUN recreation,
+startup selected-route restore before ObserveRestoration (restore success and
+restore failure), and SetProfileDefault rollback after forward Leshy reload
+failure. The tracked linux/tests/toad/selected-routes-netns.sh harness passed
+TestManagedSelectedRoutesNetns against the real VM kernel: dual-stack selected
+route install/readback, 50 zero-mutation replays, restoration after external
+deletion, foreign-row conflict protection, and managed park/checkpoint
+invariants. Its namespace and test binary were removed afterward.
+
+The required desktop suite script passed all 11 suites with zero mandatory
+skips. ui-visual-state passed 11/11 when run as greymouse using the restored
+Qt 6.10.2 goldens. Full CTest as root was 11/12: the image contained
+/root/.config/autostart/kikimora.desktop while the greymouse golden contained
+/home/greymouse/.config/autostart/kikimora.desktop. The earlier aggregate-state
+assertion cascade followed a same-slot missing-golden QFAIL that suppressed
+later event-loop processing; after splitting those rows, the VM user's
+aggregate-state checks passed. The project Qt pin remains 6.8.3.
+
+OpenConnect interop was tested only against a synthetic local ocserv. The
+Toad-only path passed, including local private HTTP payload, underlay down/up
+recovery, stable TUN ifindex, and RX/TX counters. No real profile or password was
+used. The optional Core path did not connect: its snapshot reported physical
+network unavailable, underlay epoch 0, and unhealthy underlay observers; the
+role remained Stopped. The local working-copy harness was adjusted to isolate
+state paths and disable Leshy reload, but this test-only edit is uncommitted and
+does not change product code or close G2. ShellCheck and bash -n passed for that
+harness. The operator's OpenConnect password remains pending, so live coexistence
+with fra-amnwg and G2 sibling isolation were not attempted.
+
+Read-only VM recheck found package 1.4.0+diag.20261207.12, kikimora-core active,
+and leshy.service failed. systemctl reported one restart and an ExecStartPre
+terminated by SIGTERM; the journal records kikimora-core's 45-second
+Leshy-startup-gate timeout at 2026-12-07 21:09 UTC. This is a current VM
+readiness issue, not a change made by the read-only checks in this entry.
+
+Cleanup removed the obsolete generated diagnostic .6 build directory, the .5
+diagnostic .deb/tarball and generated routeprobe.exe, two stale /tmp/go-build
+trees, and the Go build cache. The protected /var/tmp/kikimora-w6-20261207
+backup remains 400 MiB and untouched. Root free space increased from 584 MiB
+(97%) to 680 MiB (96%); /tmp is a 1.7 GiB tmpfs with 1.7 GiB free. No test
+network namespace remained. A subsequent read-only route query encountered an
+SSH protocol-banner reset, so that route was not re-read after cleanup.
+
+R8B exact-final-source fault/restart/leak matrices and packaged Core
+five-failure/sixth-start checks remain open. The dirty worktree has no frozen
+candidate SHA; no 1.5.0 tag appeared in the read-only remote tag query. W6.6
+install/upgrade/purge and W6.7's 26-step GNOME/Wayland journey remain open, as
+do R8C/P1R2/X1R2/native C8R and Windows/workstation/publication acceptance.

@@ -574,8 +574,10 @@ in the ordered plan below):
    AnyConnect/OpenConnect profile for `ve.ad-tech.ru`; a local managed-role `oc`
    TOML and separate TOTP secret file are prepared under the git-excluded
    `.local-vm-fixtures/ve-ad-tech/`, but have not been uploaded or connected.
-   Upload it to the existing Ubuntu VM, prove it works alongside `fra-amnwg`,
-   then execute G2's sibling-isolation checks before changing its status. G2 is
+   The password is pending; do not upload the fixture or attempt an
+   empty-password connection. After it is provided, upload it to the existing
+   Ubuntu VM, verify coexistence with fra-amnwg, and run G2's sibling-isolation
+   checks before changing its status. G2 is
    mandatory: disconnecting either managed role must leave its sibling Ready.
    External system-wide VPN handoff is outside current R8B and Ubuntu 1.5.0
    acceptance. Rerun G6/G7 on the exact source candidate and capture all route,
@@ -614,7 +616,7 @@ type, explicit role configuration, and a defined publication/handoff contract
 to Leshy. Track and design that feature separately; it is not an R8B, Ubuntu
 1.5.0, or workstation-cutover blocker.
 
-**Immediate blockers (2026-12-07 12:12 UTC):** G2 remains open pending a live
+**Historical blockers snapshot (2026-12-07 12:12 UTC; superseded below):** G2 remains open pending a live
 managed OpenConnect `oc` connection alongside `fra-amnwg` and sibling-isolation
 proof. The fixture is prepared locally but not uploaded or tested on the VM.
 Full Go tests and `internal/control -race` pass on the identified
@@ -637,6 +639,51 @@ the generated Go cache;
 remove only identified obsolete generated artifacts before candidate build. No
 calendar finish date is supportable; revise the estimate after R8B passes on one
 identified source/build.
+
+**Current blockers (2026-12-08 UTC):** G2 remains open because the real
+OpenConnect password is pending. The prepared profile was not uploaded or
+connected; live managed-role coexistence and sibling-isolation checks remain
+unrun. A synthetic local ocserv run passed the Toad-only interop path, but the
+optional Core path did not start a role: its snapshot reported physical network
+unavailable, underlay epoch 0 and unhealthy observers. This synthetic result
+does not close G2.
+
+On the current dirty source snapshot uploaded to the Ubuntu VM, go test ./...,
+the internal/control race suite and go vet ./... passed. Toad and Desktop source
+archives had SHA-256
+d5ca2dda0ce4bf4ef3a8eb4cefa2787b5c28703e71c579a3cda09058dc7697fd and
+9860a0b5734b7dd3ce37bc3997792f5fd2fe414c63d2f9b96b224bffa2cab9d6. Focused
+profile-default/recovery tests and the tracked selected-routes netns test also
+passed on the VM. These hashes identify archive bytes, not a clean Git commit
+or release candidate.
+
+The required desktop suites passed 11/11 with zero mandatory skips.
+ui-visual-state passed 11/11 as greymouse against the restored Qt 6.10.2
+goldens. Full CTest as root was 11/12 because its screenshot path contained
+/root/.config/autostart/kikimora.desktop while the greymouse golden contains
+/home/greymouse/.config/autostart/kikimora.desktop. The earlier aggregate-state
+assertion cascade followed a same-slot missing-golden QFAIL that suppressed
+later event-loop processing; after splitting those rows, the VM user's
+aggregate-state checks passed. Keep the Qt project pin at 6.8.3 and record the
+accepted 6.10.2 SDK risk.
+
+The current VM still has package 1.4.0+diag.20261207.12, Core active and Leshy
+failed. Its journal records the 45-second Leshy startup gate timing out; systemd
+then terminated the pending ExecStartPre. Root has 680 MiB free (96% used) after
+removing identified old diagnostic build outputs and Go build cache. The protected
+W6 backup at /var/tmp/kikimora-w6-20261207 remains intact (400 MiB). The
+canonical discovery helper still falls back to .74; use explicit --host
+192.168.1.51 for this bridged VM.
+
+R8B exact-final-source fault/restart/leak matrices, packaged Core five-failure
+and sixth-start checks, and exact-candidate reruns remain open. No 1.5.0 tag was
+found in the read-only remote tag check, and the dirty worktree has no frozen
+candidate SHA. W6.6 install/upgrade/purge and W6.7's 26-step GNOME/Wayland
+journey therefore remain open until one exact candidate exists. R8C/P1R2/X1R2/
+native C8R, Windows W6.8, workstation W6.9 and publication digest W6.10 remain
+downstream. Do not claim Ubuntu production readiness or estimate a finish date
+until the remaining acceptance gates pass on identified source and package
+bytes.
 
 Historical W0-W5 blocker inventory from 2026-11-27 (later W3-W5 closures above
 supersede these rows):

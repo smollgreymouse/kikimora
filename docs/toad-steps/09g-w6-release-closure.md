@@ -11,11 +11,13 @@ Depends on: W0-W5 all green.
 
 The next integrated production candidate version is **1.5.0**.
 
-There is exactly one candidate build for final acceptance:
+There is exactly one source SHA `S` and one immutable candidate artifact set for
+final acceptance. The candidate may come from an already-published GitHub build,
+or be built on the existing Ubuntu VM from the frozen clean source SHA:
 
 ~~~text
 source SHA S (VERSION=1.5.0)
-  -> hosted Build packages
+  -> exact GitHub candidate OR pinned-source build on existing Ubuntu VM
   -> immutable candidate .deb/MSI/tar/zip + checksums
   -> every installed/VM/real-host acceptance runs those exact bytes
   -> tag 1.5.0 points to S
@@ -249,7 +251,18 @@ artifacts/acceptance-1.5.0/
 
 Do not edit artifact bytes.
 
-## W6.6 — disposable Ubuntu package/runtime regressions on exact candidate
+## W6.6 — existing Ubuntu VM package/runtime regressions on exact candidate
+
+Use the existing user-authorized VM `greymouse@192.168.1.51`; do not create or
+reset a disposable VM. Before destructive package lifecycle rows, record package
+and service state and save any required recovery material in a protected
+root-only location. Do not copy VPN credential contents into repository
+evidence or manually remove files before checking the package's purge result.
+
+Use an exact GitHub candidate if one is available. Otherwise, build the
+candidate on this existing VM from a clean, identified source SHA. A dirty
+worktree or source snapshot without immutable source provenance is diagnostic
+input only and cannot be accepted as the release candidate.
 
 Use the documented VM transport only:
 
@@ -259,8 +272,10 @@ python3 scripts/lab/vm.py run ubuntu "<command>"
 python3 scripts/lab/vm.py run ubuntu --sudo "<command>"
 ~~~
 
-Do not use hardcoded IP unless discovery fails; fallback remains documented in
-`docs/lab-vms.md`.
+For this bridged VM, discovery currently returns the documented fallback
+`192.168.3.74`; use the verified explicit address `192.168.1.51` or set
+`KIKIMORA_UBUNTU_VM_HOST=192.168.1.51` for each helper invocation. Do not treat
+the fallback as this VM's address.
 
 Upload exact candidate + versioned harnesses.
 
@@ -278,6 +293,20 @@ Required:
 - managed_smoke green when that harness explicitly starts core;
 - no system XDG autostart entry;
 - helper/polkit/registry package contract present.
+- purge leaves no application-owned `/etc/kikimora` configuration or runtime
+  state; capture the directory state before and after without manual cleanup.
+
+Known old-artifact result: the 2026-12-04 GitHub 1.4.0 purge removed `toads`
+and `secrets` but retained `/etc/kikimora/operators.d` and
+`/etc/kikimora/leshy` (domains, endpoints, orchestration ownership, and routing
+data). This proves that the 1.4.0 artifact did not meet the requested
+clean-after-purge result; it does not establish current-source behavior.
+Current `packaging/linux/stage-release.sh` explicitly removes all
+`/etc/kikimora` on `apt purge`, and `linux/tests/test_release_packaging.sh`
+checks that package script. The exact candidate still needs package-level and
+installed-VM before/after verification without manual cleanup. The requested
+purge outcome includes Kikimora configuration; preserve any real recovery data
+outside the purge paths before the VM run.
 
 ### G6 upgrade rows
 
@@ -303,7 +332,10 @@ not only unit tests.
 
 ## W6.7 — real installed GNOME/Wayland journey on exact candidate
 
-Reset the disposable Ubuntu GUI VM to its clean snapshot.
+Run on the same existing Ubuntu VM after the exact-candidate package lifecycle
+has established the clean starting state. Do not use a disposable VM or a
+snapshot reset; preserve the protected recovery material until the journey and
+post-reboot checks finish.
 
 Run:
 
@@ -379,10 +411,14 @@ change Windows socket authorization.
 
 Record MSI/zip hashes and test totals.
 
-## W6.9 — operator workstation clean-install canary
+## W6.9 — operator workstation clean-install canary (full-release gate)
 
-Only after disposable VM and Windows gates are green, run the same accepted
-Linux .deb on the operator-designated workstation.
+This is a full-release gate beyond the Ubuntu VM acceptance result. The current
+operator instruction is to run non-unit acceptance only on the existing Ubuntu
+VM `192.168.1.51`; do not run this canary on the host workstation as part of the
+current task. Do not create a disposable VM. If full publication is requested
+later, schedule this canary separately after the exact candidate has passed the
+Ubuntu and Windows gates.
 
 This is the final proof for:
 - actual GNOME/Wayland desktop identity/icon;
@@ -457,8 +493,10 @@ Only after all gates above:
 5. verify uploaded asset digests equal the recorded acceptance digests;
 6. no rebuild and no asset replacement after publication.
 
-Production-ready status in roadmap changes from revoked to accepted only after
-this digest verification.
+Full 1.5.0 release-ready status changes from revoked to accepted only after this
+digest verification. The narrower Ubuntu VM acceptance result is recorded
+separately after W6.6 and W6.7 pass on the same exact candidate; it does not
+claim Windows or operator-workstation acceptance.
 
 ## W6 DONE definition
 
@@ -474,3 +512,42 @@ W6 is complete only when one immutable 1.5.0 source/artifact identity has:
 
 A green offscreen Qt suite by itself can never restore Linux desktop production
 acceptance.
+
+## Historical status — 2026-12-06 (superseded below)
+
+- The project Qt pin remains 6.8.3. The operator accepts the Ubuntu VM's Qt
+  6.10.2 for this run; `ui-visual-state` passed 11/0 against its restored
+  6.10.2 goldens. Record the SDK risk without changing the pin.
+- GitHub's latest published Kikimora release is 1.4.0, and a read-only remote
+  tag check found no `1.5.0*` tag. The diagnostic 1.4.0 package used for the
+  R8B VM run is not an immutable candidate.
+- W6.6 exact-candidate install/upgrade/purge and W6.7's 26-step installed
+  GNOME/Wayland journey remain OPEN. The exact candidate must be selected from
+  GitHub or built on the existing Ubuntu VM from a clean, identified source SHA.
+- This W6 work has not confirmed Ubuntu production readiness. Windows W6.8,
+  workstation W6.9, and publication digest W6.10 remain separate full-release
+  gates.
+
+## Current status — 2026-12-08
+
+- Keep the project Qt pin at 6.8.3. The operator accepts the Ubuntu VM's Qt
+  6.10.2 for this run; ui-visual-state passed 11/11 as greymouse against its
+  restored 6.10.2 goldens. Full CTest as root was 11/12 because its screenshot
+  included the root user's autostart path instead of greymouse's path. The
+  aggregate-state rows pass in the greymouse run; record the SDK risk without
+  changing the pin.
+- The read-only remote tag check found no 1.5.0 tag. The installed package is
+  1.4.0+diag.20261207.12, not an immutable release candidate. Current VM source
+  tests passed on identified archive bytes, but those archives do not establish
+  a clean Git source SHA or frozen candidate.
+- G2 remains open pending the real OpenConnect password and a live managed-role
+  coexistence plus sibling-isolation run. The synthetic Toad-only ocserv
+  interop path passed; the synthetic Core path could not obtain a physical
+  underlay and did not connect a role.
+- Current VM status is Core active and Leshy failed after its 45-second startup
+  gate timed out. Root has 680 MiB free (96% used); the protected 400 MiB W6
+  backup remains intact.
+- W6.6 exact-candidate install/upgrade/purge and W6.7's 26-step installed
+  GNOME/Wayland journey remain OPEN. No candidate SHA exists yet. Ubuntu
+  production readiness is not confirmed. Windows W6.8, workstation W6.9, and
+  publication digest W6.10 remain separate full-release gates.
