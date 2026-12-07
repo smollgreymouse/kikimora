@@ -437,13 +437,15 @@ identified source/build.
 
 ### Current execution plan
 
-Latest continuation status (2026-12-07 05:16 UTC; supersedes the earlier
-2026-12-06 snapshots below):
+Execution evidence snapshot (2026-12-07 05:16 UTC; current gate scope is updated
+in the ordered plan below):
 
 - The installed diagnostic package was `1.4.0+diag.20261206.9`. Its tracked
-  single-role G6 and G7 fixture checks passed. G2 still needs a second real
-  role. The user confirmed 2026-12-07 that no second authorized AWG profile is
-  available; G8 remains open until a distinct peer identity is supplied.
+  single-role G6 and G7 fixture checks passed. At that time G2 still needed a
+  second managed role and no second AWG profile was available. The subsequently
+  supplied OpenConnect `oc` fixture is prepared locally but not live-tested, so
+  G2 remains open. This snapshot recorded G8 as open; the current scope decision
+  below defers external-client handoff as future work.
 - The installed package build info reports source snapshot
   `f514b29a143e79c13fe3eb1eb29f3343ec1d3ea6d4bae9ab5b3905222e4d30e4`, base
   `0f46ea0be350c1020a46adb53e3ed009117c5545`, and pinned Leshy
@@ -499,7 +501,8 @@ Latest continuation status (2026-12-07 05:16 UTC; supersedes the earlier
   harness SHA-256 was
   `35d6afe662f14a096659d5bb75fa99254cf71994875a66a3cbb059bb9dd0464b`; run exit
   was 0. G0/G1, G3/G3b, G4, G5, G6 and G7 passed; G2 and G8 were explicitly
-  skipped, so this is not release acceptance. G6 kept Leshy `NRestarts=0`; G7
+  skipped. The G2 skip means this is not release acceptance; G8 was logged under
+  the now-deferred external-handoff scope. G6 kept Leshy `NRestarts=0`; G7
   restored its DNS fixture. Output is
   `/var/tmp/kikimora-r8b-vm-disconnect-ec328-20261207-run2`.
 - Post-run, `kk status` reported Core/aggregate and `fra-amnwg` Ready; Core,
@@ -566,11 +569,17 @@ Latest continuation status (2026-12-07 05:16 UTC; supersedes the earlier
    earlier G7 PASS separately records TCP DNS while upstream UDP/53 was
    blocked. Repeat both checks on the exact candidate, retaining the
    tunnel-bound DNS/HTTPS proof.
-3. **Run full R8B issue #31 acceptance with both fixtures.** The single-role
-   G6/G7 results are not release acceptance: G2 still needs a second working
-   role and G8 a second external VPN client. No required row may be skipped in
-   release mode. Rerun G6/G7 on the exact source candidate and capture all
-   route, checkpoint, DNS, egress and restart-count evidence.
+3. **Run R8B issue #31 acceptance over Kikimora-managed roles.** The single-role
+   G6/G7 results are not release acceptance. The operator supplied an
+   AnyConnect/OpenConnect profile for `ve.ad-tech.ru`; a local managed-role `oc`
+   TOML and separate TOTP secret file are prepared under the git-excluded
+   `.local-vm-fixtures/ve-ad-tech/`, but have not been uploaded or connected.
+   Upload it to the existing Ubuntu VM, prove it works alongside `fra-amnwg`,
+   then execute G2's sibling-isolation checks before changing its status. G2 is
+   mandatory: disconnecting either managed role must leave its sibling Ready.
+   External system-wide VPN handoff is outside current R8B and Ubuntu 1.5.0
+   acceptance. Rerun G6/G7 on the exact source candidate and capture all route,
+   checkpoint, DNS, egress and restart-count evidence.
 4. **Finish the exact-head R8B matrix.** Run remaining failure-injection,
    serialization, restart/reboot and leak rows on `.51`. D1-D18 already passed
    on the recorded source snapshot, but must be repeated on the final exact
@@ -593,15 +602,26 @@ Latest continuation status (2026-12-07 05:16 UTC; supersedes the earlier
    installed GNOME/Wayland steps. Keep Qt pinned at 6.8.3; test with the
    operator-accepted VM Qt 6.10.2 and record that SDK risk.
 
-   This closes Ubuntu VM acceptance only. Full 1.5.0 release closure also needs
+    This closes Ubuntu VM acceptance only. Full 1.5.0 release closure also needs
    W6.8 Windows regressions, W6.9 operator-workstation canary and W6.10
    publication digest checks.
 
-**Immediate blockers (2026-12-07 05:16 UTC):** G2 still needs a second working
-role; G8 needs a second authorized AWG peer, and the user confirmed none is
-available. Full Go and `internal/control -race` suites pass on the identified
+**Deferred future work — external VPN clients:** Current Kikimora acceptance
+covers only roles managed by Kikimora; it does not start, configure, or hand off
+to an external system-wide VPN client. Leshy currently receives publications
+for Kikimora-managed roles. A future integration needs a new external-client role
+type, explicit role configuration, and a defined publication/handoff contract
+to Leshy. Track and design that feature separately; it is not an R8B, Ubuntu
+1.5.0, or workstation-cutover blocker.
+
+**Immediate blockers (2026-12-07 12:12 UTC):** G2 remains open pending a live
+managed OpenConnect `oc` connection alongside `fra-amnwg` and sibling-isolation
+proof. The fixture is prepared locally but not uploaded or tested on the VM.
+Full Go tests and `internal/control -race` pass on the identified
 `ec328…` snapshot with the test-only observer correction. Issue #31 G3–G7 also
-passes on diagnostic `.9` in non-release single-role mode, with G2/G8 skipped.
+passes on diagnostic `.9` in non-release single-role mode; G2 was skipped, so
+that run is not release acceptance. G8 was recorded as skipped before its
+external-client scope was deferred.
 R8B still needs its exact-final-source fault/restart/leak matrices and exact
 candidate reruns; the selected-route restore/rebind boundary proof remains an
 explicit gate. Installed `.9` is built from `f514b29a…`; Go/race PASS is from
