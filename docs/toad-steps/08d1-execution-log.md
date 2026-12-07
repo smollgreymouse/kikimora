@@ -11477,10 +11477,11 @@ and exit marker 0. No race failure was reported.
 ### Current issue #31 single-role run
 
 Ran the current tracked
-`linux/tests/toad/vm-disconnect-teardown-acceptance.sh` against the installed
-`Kikimora 1.4.0+diag.20261206.9`, with source snapshot
-`ec32887e9fb779dd8441d2a58e95b131481069cac42d534d4466354f2351bdb1`. Harness
-SHA-256 is `35d6afe662f14a096659d5bb75fa99254cf71994875a66a3cbb059bb9dd0464b`.
+`linux/tests/toad/vm-disconnect-teardown-acceptance.sh` against installed
+`Kikimora 1.4.0+diag.20261206.9` with live Core and Leshy. The harness source
+snapshot was `ec32887e9fb779dd8441d2a58e95b131481069cac42d534d4466354f2351bdb1`;
+the installed package build info instead reports `f514b29a143e79c13fe3eb1eb29f3343ec1d3ea6d4bae9ab5b3905222e4d30e4`.
+Harness SHA-256 is `35d6afe662f14a096659d5bb75fa99254cf71994875a66a3cbb059bb9dd0464b`.
 The run used `VM_DISCONNECT_SINGLE_ROLE_SUBSET=1` and role `fra-amnwg`, so it is
 non-release evidence and cannot close G2 or G8.
 
@@ -11625,3 +11626,29 @@ reader, and the connected GitHub tools do not expose release listing. No
 downloadable 1.5.0 candidate was confirmed from those sources. The VM build path
 still requires a clean frozen source SHA; the current local worktree is dirty
 and no candidate build has been started.
+
+## 2026-12-07 05:16 UTC — Installed-package provenance and cache cleanup
+
+The live `.9` package build metadata reports:
+
+~~~text
+version: 1.4.0+diag.20261206.9
+source_snapshot_sha256: f514b29a143e79c13fe3eb1eb29f3343ec1d3ea6d4bae9ab5b3905222e4d30e4
+source_base_sha: 0f46ea0be350c1020a46adb53e3ed009117c5545
+leshy_sha: b87fea8d0145f9c5261b9854f8af2ac659fc0695
+~~~
+
+The full Go/race rerun used source snapshot
+`ec32887e9fb779dd8441d2a58e95b131481069cac42d534d4466354f2351bdb1`; these
+snapshot hashes differ, and their equivalence is not established. Therefore the
+Go/race PASS is evidence for its source-test snapshot only, not the installed
+`.9` binary. The issue #31 single-role runtime run is separate evidence from
+installed `.9` with live Core and Leshy. Qt CTest and installed UI acceptance are
+separate lanes as recorded above.
+
+Before a future VM build, `go env GOCACHE` identified
+`/home/greymouse/.cache/go-build` at 732 MB. Ran `go clean -cache` on the Ubuntu
+VM; `du -sh` then reported 12 KB. `df -B1 /` reported 1,177,927,680 bytes free
+(93% used). This only cleared regenerable Go build cache; no source, profile or
+test-result directories were removed. The installed package and services were
+not changed by this cleanup.

@@ -437,13 +437,20 @@ identified source/build.
 
 ### Current execution plan
 
-Latest continuation status (2026-12-07 05:11 UTC; supersedes the earlier
+Latest continuation status (2026-12-07 05:16 UTC; supersedes the earlier
 2026-12-06 snapshots below):
 
 - The installed diagnostic package was `1.4.0+diag.20261206.9`. Its tracked
   single-role G6 and G7 fixture checks passed. G2 still needs a second real
   role. The user confirmed 2026-12-07 that no second authorized AWG profile is
   available; G8 remains open until a distinct peer identity is supplied.
+- The installed package build info reports source snapshot
+  `f514b29a143e79c13fe3eb1eb29f3343ec1d3ea6d4bae9ab5b3905222e4d30e4`, base
+  `0f46ea0be350c1020a46adb53e3ed009117c5545`, and pinned Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. The Go/race rerun used a different
+  snapshot, `ec32887e9fb779dd8441d2a58e95b131481069cac42d534d4466354f2351bdb1`;
+  equivalence is not established, so that PASS cannot certify installed `.9`.
+  The separate issue #31 runtime results on `.9` did run with live Core and Leshy.
 - The tracked dual-profile D1-D18 matrix was rerun on source snapshot
   `ec32887e9fb779dd8441d2a58e95b131481069cac42d534d4466354f2351bdb1` against
   the pinned installed Leshy and passed. The installed `/etc/kikimora/leshy`
@@ -486,12 +493,14 @@ Latest continuation status (2026-12-07 05:11 UTC; supersedes the earlier
   installed-Core or G6-G8 acceptance run. The separate VM Qt 6.10.2 CTest matrix
   already passed 12/12 on 2026-12-03 with the project pin left at 6.8.3. Exact-
   candidate UI and installed GNOME/Wayland acceptance remain open downstream.
-- A non-release single-role issue #31 run on installed
-  `1.4.0+diag.20261206.9`, with source snapshot `ec328…`, used harness SHA-256
-  `35d6afe662f14a096659d5bb75fa99254cf71994875a66a3cbb059bb9dd0464b` and exited
-  0. G0/G1, G3/G3b, G4, G5, G6 and G7 passed; G2 and G8 were explicitly skipped,
-  so this is not release acceptance. G6 kept Leshy `NRestarts=0`; G7 restored its
-  DNS fixture. Output is
+- A non-release single-role issue #31 run exercised installed
+  `1.4.0+diag.20261206.9` with live Core and Leshy. The harness source snapshot
+  was `ec328…` (the package build info instead reports `f514…`), and the tracked
+  harness SHA-256 was
+  `35d6afe662f14a096659d5bb75fa99254cf71994875a66a3cbb059bb9dd0464b`; run exit
+  was 0. G0/G1, G3/G3b, G4, G5, G6 and G7 passed; G2 and G8 were explicitly
+  skipped, so this is not release acceptance. G6 kept Leshy `NRestarts=0`; G7
+  restored its DNS fixture. Output is
   `/var/tmp/kikimora-r8b-vm-disconnect-ec328-20261207-run2`.
 - Post-run, `kk status` reported Core/aggregate and `fra-amnwg` Ready; Core,
   Leshy and the DNS owner were active with `NRestarts=0`, and the restart marker
@@ -522,6 +531,9 @@ Latest continuation status (2026-12-07 05:11 UTC; supersedes the earlier
   GitHub Releases page could not be verified through the available web reader,
   so no downloadable 1.5.0 candidate has been confirmed; the clean-source build
   path remains necessary unless the user supplies a candidate asset.
+- `go clean -cache` cleared the VM's 732 MB generated Go build cache; available
+  root space then rose to 1,177,927,680 bytes (93% used). The cache is now
+  effectively empty (12 KB); no candidate build has started.
 
 1. **Keep the selected-route restart rebind as a release invariant.** Asa's chosen
    contract is one durable `restore_committed_owner` recovery with distinct
@@ -585,20 +597,23 @@ Latest continuation status (2026-12-07 05:11 UTC; supersedes the earlier
    W6.8 Windows regressions, W6.9 operator-workstation canary and W6.10
    publication digest checks.
 
-**Immediate blockers (2026-12-07 05:11 UTC):** G2 still needs a second working
+**Immediate blockers (2026-12-07 05:16 UTC):** G2 still needs a second working
 role; G8 needs a second authorized AWG peer, and the user confirmed none is
 available. Full Go and `internal/control -race` suites pass on the identified
 `ec328…` snapshot with the test-only observer correction. Issue #31 G3–G7 also
 passes on diagnostic `.9` in non-release single-role mode, with G2/G8 skipped.
 R8B still needs its exact-final-source fault/restart/leak matrices and exact
 candidate reruns; the selected-route restore/rebind boundary proof remains an
-explicit gate. Diagnostic `.9` is not a frozen release candidate and the dirty
-worktree has no frozen candidate SHA. The packaged Core start limit still needs
+explicit gate. Installed `.9` is built from `f514b29a…`; Go/race PASS is from
+different `ec32887e…` source, so no equivalence claim is established. `.9` is
+not a frozen release candidate and the dirty worktree has no frozen candidate
+SHA. The packaged Core start limit still needs
 five-failure and sixth-start validation. Reversible Leshy DNS switching and
 HTTPS through the AWG TUN passed on diagnostic `.9`, then the original disabled
 DNS mode was restored; repeat on the exact candidate.
 R8C/P1R2/X1R2/native C8R and exact 1.5.0 W6.6/W6.7 remain downstream. The VM
-has 411,021,312 bytes free (98% used) after removal of identified old builds;
+has 1,177,927,680 bytes free (93% used) after removing identified old builds and
+the generated Go cache;
 remove only identified obsolete generated artifacts before candidate build. No
 calendar finish date is supportable; revise the estimate after R8B passes on one
 identified source/build.
