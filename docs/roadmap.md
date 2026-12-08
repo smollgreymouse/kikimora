@@ -436,7 +436,7 @@ Source continuation and Asa review (2026-12-08 19:07 UTC; existing Ubuntu VM
   consistency, and exact-current-tree acceptance gates remain open. Ubuntu
   production readiness is not established.
 
-Latest continuation and Asa review (2026-12-08 19:30 UTC; Ubuntu VM `.51`):
+Previous continuation and Asa review (2026-12-08 19:30 UTC; Ubuntu VM `.51`):
 
 - The opt-in v18 recovery trace was added to the existing partial VM overlay.
   `go test -p=1 ./internal/control ./internal/core -count=1` passed there. The
@@ -462,9 +462,37 @@ Latest continuation and Asa review (2026-12-08 19:30 UTC; Ubuntu VM `.51`):
   frozen with no barrier. Preserve the existing process-exit proof, one-shot
   replacement permission, reservation and epoch fences; do not accept a
   premature Ready or weaken finalization checks.
-- No functional replacement fix has been made yet. The evidence and identities
-  are recorded in the dated continuation below and the audit packet. R8A remains
-  current; Ubuntu production readiness is not established.
+- The replacement continuation is implemented in the dirty working tree but is
+  not closed: the current overlay passes row 12, while row 13 fails its exact
+  ownership proof. R8A remains current; Ubuntu production readiness is not
+  established.
+
+Latest continuation and Asa review (2026-12-08 20:10 UTC; Ubuntu VM `.51`):
+
+- The working tree now contains the managed replacement continuation under its
+  exact deferred-validation reservation. Healthy validation retains proof while
+  the role stays Recovering; the final UnfreezeSelected step performs the single
+  generation/Ready/admission commit. That same atomic product commit clears the
+  completed recovery step and error.
+- On the VM, gofmt -d, bash -n, and go test -p=1 ./internal/control
+  ./internal/core -count=1 passed; ordinary and tagged Core binaries built in
+  /dev/shm. The current full harness passed rows 1–11 and row 12, including
+  Ready plus empty recovery.step at the unfreeze barrier.
+- Row 13 did not reach its park barrier. The second Toad replacement was refused
+  because selected route 2001:db8:dead::10/128 had no exact ownership proof for
+  the exiting generation. The interface-replacement step was not reached.
+- Asa reviewed the current result: row 12 matches the agreed contract; row 13
+  is a separate ownership/proof blocker, and no causal link to recovery-status
+  cleanup is established. Next, compare row-12 commit, BeginToadGeneration,
+  row-13 pre-kill state, and Process.Wait for the same IPv6 identity, including
+  PID/generations, publication and route generations, registry/checkpoint
+  Desired/Owned, ifindex, and kernel row.
+- The current harness SHA is
+  c3e9bcafebbbd4e8e776df3b635f588bd6074ead7372963a5c505294c76f423d and its
+  source SHA is unknown because the VM uses a partial overlay. Earlier results
+  from a different harness revision are not combined with this run. R8A remains
+  the cursor; row 13, remaining audit gates, exact-current-tree acceptance, and
+  Ubuntu production readiness remain open.
 
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):

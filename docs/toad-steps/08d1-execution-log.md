@@ -11726,3 +11726,57 @@ remain Recovering and frozen with no barrier. Preserve process-exit proof,
 one-shot replacement permission and reservation/epoch fences. Do not weaken the
 finalizer or accept a premature Ready. No functional fix has been made; R8A and
 Ubuntu production readiness remain open.
+
+## 2026-12-08 20:10 UTC — R8B finalization retest and Asa review
+
+The managed replacement continuation and the deferred-validation path are in the
+working tree. CommitManagedRecoveryReady now also clears the completed
+Recovery.Step and Recovery.LastError under the same controller lock as the
+publication-generation and Ready update. Added
+toad/internal/core/managed_recovery_ready_test.go to verify generation 6 to 7,
+Ready, and empty recovery progress in one commit. The current harness rows 12
+and 13 assert Ready plus an empty recovery.step at the unfreeze-selected barrier
+while retaining selected-route and park checks.
+
+Ubuntu VM 192.168.1.51 evidence:
+
+- Host/VM SHA-256 matched for controller.go
+  (6087a757a40c6cea566266fec1687bd9d6f74c2841667a8550cc2d587f538101),
+  managed_recovery_ready_test.go
+  (56091ea48657512f47500b9f39caeaf27f86edc0ac4d134a690a787e9d243c66), and
+  managed-leshy-routing-netns.sh
+  (c3e9bcafebbbd4e8e776df3b635f588bd6074ead7372963a5c505294c76f423d).
+- gofmt -d and bash -n were clean. go test -p=1 ./internal/control
+  ./internal/core -count=1 passed (56.129s, 0.027s respectively).
+- Ordinary Core SHA-256:
+  6766d64744d438694e8c4366561009e08252dca0735714d632390968f7415324.
+  Tagged failpoint Core SHA-256:
+  60baa1b574de0aba7d8d2e405a2a685ff5a90a7cc2bad6eca726105d5b863fec.
+- The full harness passed rows 1, 1b, 2–11 and row 12. Row 12 reached the
+  unfreeze-selected barrier with Ready, empty recovery.step, selected routes
+  present, and no parks; the replacement PID changed.
+- Row 13 failed before its park barrier. After the second Toad kill, the
+  existing guard rejected IPv6 2001:db8:dead::10/128 because no exact ownership
+  proof existed for the exiting Toad generation. The ifindex replacement step
+  was not reached.
+
+The harness announced source SHA unknown because the VM used a partial overlay.
+This run's harness SHA is c3e9bcafebbbd4e8e776df3b635f588bd6074ead7372963a5c505294c76f423d;
+it differs from the earlier
+d0b84e765854c7637bb38ebdb8e1d1b583cbf3fb729067a9250549ecea2c8b8d run, so their
+results are not merged. After the run, both installed units remained active, no
+test network namespace remained, and / had 545,685,504 bytes free (97% used).
+No package installation or VPN-profile change occurred.
+
+Asa reviewed this snapshot and confirmed row 12 is consistent with the accepted
+contract. Asa treats row 13 as a separate ownership/proof blocker; no causal
+connection to clearing recovery progress is established. The next bounded
+investigation compares four points for that same IPv6 prefix: row-12 final
+commit, BeginToadGeneration, row-13 pre-kill state, and Process.Wait. Compare
+PID/ToadGeneration, publication and route generations, registry/checkpoint
+Desired and Owned, ifindex, and the exact kernel route. Preserve the fail-closed
+ownership guard and barrier-after-commit ordering. No architecture decision is
+pending.
+
+R8A remains the roadmap cursor. Row 13, remaining audit gates,
+exact-current-tree acceptance, and Ubuntu production readiness remain open.
