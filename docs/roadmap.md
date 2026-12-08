@@ -351,6 +351,27 @@ Source continuation (2026-12-08 15:34 UTC; existing Ubuntu VM `.51`):
   plus strict generator gates remain open. No stage or Ubuntu production-ready
   claim is made.
 
+Source continuation (2026-12-08 15:47 UTC; existing Ubuntu VM `.51`):
+
+- A focused 16-file archive overlay was applied to the same VM test tree; archive
+  SHA-256 `f1db4ee99de3755b5084b9068bdf5339ad7f48d257c88b6b147f2d80cbb1791a`
+  matched on host and VM. The overlay contains the current routing-list renderer,
+  strict generator, selected-route identity, desired-policy source and related
+  tests. Together with the earlier three-file overlay, the tested tree remains
+  partial and does not identify a complete current checkout.
+- Focused stable-zone, unknown-list, duplicate-zone, zoneless default-owner and
+  strict-generator checks passed. Full `go test -p=1 ./internal/config
+  ./cmd/kikimora-core ./internal/control -count=1` also passed on `.51`.
+- The old §6.3 implementation defects are now corrected in the dirty worktree:
+  no disk-only `SetRoutingList`, role lists render through validated `RoleZones`,
+  managed default owners require a loaded unique zone, and standalone generation
+  fails closed on malformed bypass policy. These unit results do not prove the
+  runtime custom-zone route path or the full crash/restart matrix.
+- R8A remains the cursor. Profile-journal crash acceptance, full managed-add and
+  retirement replay/cleanup, desired/default consistency across startup and
+  runtime, custom-zone route proof, and exact-current-tree acceptance remain.
+  Production readiness is not established.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 

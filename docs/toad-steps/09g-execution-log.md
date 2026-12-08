@@ -3377,3 +3377,32 @@ because VM `sudo` authentication is currently rejected.
   R8A remains current: profile-journal crash acceptance, full managed-add and
   retirement replay/cleanup, and desired/default-route consistency remain open.
   Ubuntu production readiness is not established.
+
+### 2026-12-08 15:47 UTC — role-zone and strict-generator gates on Ubuntu `.51`
+
+- The canonical helper continued to discover fallback `.74`; all VM commands
+  used explicit `--host 192.168.1.51` and the existing `ubuntu2604` guest.
+- Packed a focused overlay of 16 current source/test files in
+  `/tmp/kikimora-r8a-zone-overlay-20261208.tar`, SHA-256
+  `f1db4ee99de3755b5084b9068bdf5339ad7f48d257c88b6b147f2d80cbb1791a`.
+  The uploaded archive hash matched. It was extracted into the existing dirty
+  test tree `/var/tmp/kikimora-r8b-recovery-trace-20261208`; the earlier exact
+  `config_api_test.go` overlay remains there. This is a focused overlay, not a
+  full current-worktree source archive or clean Git identity.
+- Focused command:
+  `go test -p=1 ./internal/config ./cmd/kikimora-core ./internal/control -run '^(TestBuildLeshyZonesForRolesUsesStableZoneAndRolePublication|TestBuildLeshyZonesForRolesRejectsOrphanEmptyAndDuplicateZones|TestGenerateLeshyRejectsInvalidBypassWithoutReplacingConfig|TestGenerateLeshyAcceptsMissingOrEmptyBypassAsDirect|TestGenerateLeshyPreservesManagedModeIdentity|TestSetRoutingListLiveRejectsUnknownRoleWithoutMutation|TestSetBypassModeRejectsZonelessRoleInManagedMode|TestValidateStartupDesiredPolicyRejectsZonelessManagedBypassOwner|TestConnectAllPromotionConfigSnapshotMatchesRenderedRoutingLists|TestEnableRejectsDuplicateManagedZones)$' -count=1`.
+  Passed in all three packages.
+- Full package command:
+  `go test -p=1 ./internal/config ./cmd/kikimora-core ./internal/control -count=1`.
+  Passed: `internal/config` 0.021s, `cmd/kikimora-core` 2.821s,
+  `internal/control` 56.112s.
+- This verifies source/unit cases for stable zone mapping, unknown/orphan list
+  rejection, duplicate and empty zones, zone-less managed default owners, strict
+  bypass parsing and preservation of generated config on invalid input. It does
+  not run the runtime custom-zone route harness or the full crash/restart matrix.
+- No package installation, VPN profile edit, service action or system
+  configuration change was made. Open R8A gates remain the profile journal
+  crash matrix, complete staged-add/retirement replay and cleanup, desired/
+  default policy consistency across startup/runtime, runtime custom-zone route
+  proof and exact-current-tree acceptance. The cursor remains R8A; production
+  readiness is not established.
