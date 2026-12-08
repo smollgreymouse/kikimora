@@ -520,12 +520,13 @@ Latest acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
   enables through AT-SPI, post-reboot `on` observes GNOME launch then disables
   through AT-SPI, and the next reboot's `off` phase observes no launch. Direct
   shell creation of the product autostart entry was removed. On `.51`,
-  `bash -n`, ShellCheck, and Python compilation passed. The protected directory
-  passed metadata-only existence/non-symlink checks, and the synthetic keygen
-  helper passed manifest/permissions checks. These are preparation checks only:
-  the live installed GUI, reference-peer namespace lifecycle, full W6.7 journey,
-  and exact candidate execution remain open. Real OpenConnect G2 and AmneziaWG
-  G6/G7 acceptance stay separate.
+  `bash -n`, ShellCheck, Python compilation, and the focused fake-AT-SPI
+  autostart on/off driver test passed. The protected directory passed
+  metadata-only existence/non-symlink checks, and the synthetic keygen helper
+  passed manifest/permissions checks. These are preparation checks only: the
+  live installed GUI, reference-peer namespace lifecycle, full W6.7 journey, and
+  exact candidate execution remain open. Real OpenConnect G2 and AmneziaWG G6/G7
+  acceptance stay separate.
 
 The following bullets record earlier 2026-12-07 evidence and remain useful only
 as historical run records:

@@ -3150,8 +3150,13 @@ because VM `sudo` authentication is currently rejected.
   reported no diff and the generated manifest passed schema, uniqueness, key
   length, and file-mode assertions. Temporary manifest and source copies were
   removed.
-- Uploaded wrapper and driver copies to `.51`; `bash -n`, ShellCheck, and Python
-  compilation passed there. No installed UI journey ran: there is no frozen
+- Added `desktop/tests/test_installed_desktop_autostart.py` and ran it on `.51`
+  against a fake AT-SPI tree: accessible `on` and `off` actions and the
+  mode-specific `autostart_updated` verdict passed. This tests driver logic only;
+  it does not substitute for the installed desktop session.
+- Uploaded wrapper, driver, and focused regression-test copies to `.51`;
+  `bash -n`, ShellCheck, Python compilation, and the mock driver test passed.
+  Temporary copies were removed. No installed UI journey ran: there is no frozen
   release candidate and root-level install/session actions remain unavailable
   because sudo authentication is rejected. No VPN profile or installed package
   was changed. The profile/role UI driver, reference-peer namespace lifecycle,
