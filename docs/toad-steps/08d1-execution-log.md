@@ -11798,3 +11798,33 @@ exact kernel route, and expected/actual values for all three guard comparisons.
 Preserve row 12's single generation advance, proof-before-Ready/admission,
 barrier-after-commit order, and row 13's exact fail-closed ownership guard. No
 broad matrix rerun or source edit is warranted before that evidence.
+
+## 2026-12-08 21:14 UTC — recovery-generation VM review and stop point
+
+The focused Ubuntu unit tests passed for
+`TestManagedRecoveryFreezeStaysClosedUntilPublicationGenerationIsStored` and
+`TestWaitDuringManagedValidationFencesAdmissionAndUpgradesSameReservation`.
+The tracked managed-Leshy run passed rows 1–15. Its row-12 unfreeze and row-13
+pre-kill snapshots both show manager generation 2, both Active registry entries
+at generation 2, and checkpoint root/entries at generation 2. Product and route
+ToadGeneration match; Desired equals Owned at ifindex 3; the exact IPv6 kernel
+route is present. Row 13 passed the interface replacement 3→4 and restored
+ownership.
+
+The run used partial overlay `/var/tmp/kikimora-r8b-recovery-trace-20261208`;
+harness SHA is
+`91b67ae73a822109f883bb63a75e670fef9f09321796f3eeb4835677873e3605`, source SHA
+unknown. Row 16 did not start: row 15 sets `CORE_PID=""`; row 16 repeats
+`kill -9 "$CORE_PID"` and exits before restarting Core. Asa reviewed the exact
+row15/16 boundary and recommends repairing that transition only, then checking
+reconstruction by the replacement Core.
+
+Asa also found that copying zero entries into a nil slice leaves checkpoint
+`Entries` nil, rejected by `ValidateSelectedRoutesCheckpoint`. The current
+targeted finalizer test uses one Active entry; production proof rejects empty
+registry state, so this is not an observed live regression. Add a narrow check
+for the empty-checkpoint representation without relaxing the production proof.
+Both installed VM units were active after cleanup; `/` had 521 MiB free and
+`/dev/shm` had 1.1 GiB free. R8A remains current; row 16, empty-checkpoint
+coverage, exact-current-tree acceptance, remaining audit gates, and Ubuntu
+production readiness remain open.

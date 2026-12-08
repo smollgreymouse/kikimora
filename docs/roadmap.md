@@ -513,6 +513,41 @@ Asa follow-up review and stop point (2026-12-08 20:26 UTC):
   fail-closed row-13 ownership guard. No source change is made pending the trace.
   R8A remains current; row 13 and Ubuntu production readiness remain open.
 
+Asa review and stop point (2026-12-08 21:14 UTC; Ubuntu VM `.51`):
+
+- The recovery-generation change was exercised on the Ubuntu partial overlay.
+  The focused `internal/control` tests passed, including the injected failure
+  before checkpoint write, a post-write failure/retry at the same N+1, the
+  failed Ready callback rollback, and the existing Process.Wait fence test.
+- In the tracked managed-Leshy run, rows 1–15 passed. At both the row-12
+  `unfreeze-selected` boundary and row-13 pre-kill boundary, manager generation,
+  both Active registry entries, and durable checkpoint root/entries were all
+  generation 2. Product and route ToadGeneration matched; Desired equaled Owned
+  at ifindex 3, and the exact IPv6 kernel row was present. Row 13 then passed the
+  replacement from ifindex 3 to 4 and restored ownership.
+- The overlay harness SHA was
+  `91b67ae73a822109f883bb63a75e670fef9f09321796f3eeb4835677873e3605`; source
+  SHA remains unknown because this VM run used a partial overlay. Do not merge
+  these results with a different source identity or treat them as exact-current-
+  tree acceptance.
+- Row 16 did not run: row 15 sets `CORE_PID=""` after killing the Core, and row
+  16 immediately repeats `kill -9 "$CORE_PID"`. The harness exits before starting
+  the replacement Core. Asa reviewed the boundary and recommends fixing only
+  this row-15/16 control flow, then proving that the new Core reconstructs the
+  saved crash checkpoint and ownership.
+- Asa also identified an empty-inventory edge case in
+  `persistRecoveryCheckpoint`: copying zero entries with `append` to a nil slice
+  leaves `Entries == nil`, which the checkpoint validator rejects. The targeted
+  unit test seeds one Active entry. Production recovery proof currently rejects
+  an empty registry, so this is not an observed live regression; explicitly
+  cover the helper's empty-checkpoint representation while retaining the
+  production non-empty proof requirement.
+- After the harness cleanup, both installed VM units remained active. Disk had
+  521 MiB free on `/` and 1.1 GiB free in `/dev/shm`; no package was installed.
+  Asa confirms this is the correct stop point: keep R8A current, close the two
+  narrow checks above, then continue the remaining audit gates. Ubuntu
+  production readiness and exact-current-tree acceptance remain open.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 
