@@ -492,11 +492,12 @@ Latest acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
 - A fresh read-only remote-tag lookup still found no `1.5.0` tag. The source
   worktree remains dirty, so there is no frozen candidate SHA or immutable
   release artifact.
-- W6.7 has an implementation gap independent of the missing candidate: the
-  current AT-SPI driver covers first-run authorization only, and the VM wrapper
-  has fresh/post-reboot paths. They do not automate the required 26-step profile,
-  role, restart, reboot, autostart, and DisconnectAll journey. That harness must
-  be completed before W6.7 can run or pass.
+- W6.7 still has a substantial implementation gap independent of the missing
+  candidate. The current uncommitted harness work adds AT-SPI autostart toggles
+  around the first-run and post-reboot paths, but does not yet automate the
+  required 26-step profile, role, restart, reboot, route-checkpoint, and
+  DisconnectAll journey. W6.7 cannot pass until that driver and its isolated AWG
+  reference-peer fixture are complete and run against the exact candidate.
 
 ### W6.7 fixture decision (Asa, 2026-12-08 06:17 UTC)
 
@@ -513,12 +514,18 @@ Latest acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
   manifest. At teardown, remove only fixture objects and verify no fixture
   interfaces, routes, rules, or DNS settings remain. Keep the real profile backup
   until the journey and post-reboot checks finish.
-- The VM wrapper now checks that the protected recovery directory exists and is
-  not a symlink before destructive fresh-state cleanup. The changed wrapper's
-  `bash -n` and ShellCheck checks passed on `.51`, and the protected directory
-  passed the same metadata-only existence/non-symlink check there. Full W6.7
-  driver/fixture work and candidate execution remain open. Real OpenConnect G2
-  and AmneziaWG G6/G7 acceptance stay separate.
+- The VM wrapper checks that the protected recovery directory exists and is not
+  a symlink before destructive fresh-state cleanup. Current uncommitted W6.7
+  harness work adds UI-driven autostart on/off transitions: fresh first-run
+  enables through AT-SPI, post-reboot `on` observes GNOME launch then disables
+  through AT-SPI, and the next reboot's `off` phase observes no launch. Direct
+  shell creation of the product autostart entry was removed. On `.51`,
+  `bash -n`, ShellCheck, and Python compilation passed. The protected directory
+  passed metadata-only existence/non-symlink checks, and the synthetic keygen
+  helper passed manifest/permissions checks. These are preparation checks only:
+  the live installed GUI, reference-peer namespace lifecycle, full W6.7 journey,
+  and exact candidate execution remain open. Real OpenConnect G2 and AmneziaWG
+  G6/G7 acceptance stay separate.
 
 The following bullets record earlier 2026-12-07 evidence and remain useful only
 as historical run records:

@@ -3136,3 +3136,26 @@ to `.51`; `bash -n` and ShellCheck passed, and the directory passed the
 metadata-only `test -d` / `test ! -L` checks without reading its contents. No
 candidate install, profile access, or privileged fixture setup was attempted
 because VM `sudo` authentication is currently rejected.
+
+### 2026-12-08 — W6.7 autostart UI coverage and fixture keygen
+
+- The installed AT-SPI driver now supports an autostart-only `on`/`off` action
+  through the accessible Settings tab and toggle. The VM wrapper sequence is now:
+  fresh authorization plus UI enable; reboot and observe GNOME autostart; use the
+  launched UI to disable; reboot and observe that the UI does not start. Removed
+  the old wrapper code that fabricated the product `.desktop` file directly.
+- Added `linux/tests/toad/fixtures/w6-awg-keygen.go` to create two independent
+  synthetic client/server X25519 identities and distinct 32-byte PSKs in a
+  private mode-0600 manifest, without printing key material. On `.51`, `gofmt`
+  reported no diff and the generated manifest passed schema, uniqueness, key
+  length, and file-mode assertions. Temporary manifest and source copies were
+  removed.
+- Uploaded wrapper and driver copies to `.51`; `bash -n`, ShellCheck, and Python
+  compilation passed there. No installed UI journey ran: there is no frozen
+  release candidate and root-level install/session actions remain unavailable
+  because sudo authentication is rejected. No VPN profile or installed package
+  was changed. The profile/role UI driver, reference-peer namespace lifecycle,
+  route/response assertions, full 26-step journey, and candidate run remain open.
+- Real OpenConnect G2 still awaits the operator password. AWG G6/G7 handshake and
+  tunnel-bound DNS/HTTPS remain separate live acceptance gates. Ubuntu production
+  readiness is not confirmed.
