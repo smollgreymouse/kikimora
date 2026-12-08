@@ -12132,3 +12132,50 @@ Asa found no additional findings in this narrow scope and did not review the
 full dirty worktree. R8A remains current; Ubuntu production readiness remains
 open. No product source, package, installed Core binary, service configuration
 or VPN profile changed.
+
+## 2026-12-09 — staged-add marker/cleanup replay
+
+Added `toad/internal/control/managed_role_add_replay_test.go` as a standalone,
+scoped regression test. It forces stage cleanup to fail after marker extension
+and Leshy verification, then restarts with the durable add record, committed
+marker, active TOML and exact stage bytes. The retry followed by a second
+successful replay invocation leaves the final marker and generated Leshy zone
+with the enrolled zone exactly once, and removes the stage and lifecycle record.
+Assertions run after the second call, so the test does not prove that call had no
+transient effects. The fresh-Manager fixture rewrites the auth key and committed
+generation and uses fresh runtime paths; it is not a full restoration of prior
+production runtime state. No product implementation changed.
+
+Ubuntu `.51` command (from the VM Go module root):
+
+~~~bash
+go test -p=1 -count=1 \
+  -run '^(TestPrepareManagedRoleLifecyclePromotesOnlyRecordedAdd|TestStagedAddMarkerCommitWaitsForLifecycleReplay|TestManagedRoleAddReplayRetriesAfterMarkerCommitBeforeCleanup)$' \
+  ./internal/control
+~~~
+
+Result: PASS (`internal/control` 0.011s, exit 0). The test file SHA-256 matches
+between host and VM:
+
+~~~text
+a7b8f88625ef91dfd86d89926d1eb688a1cc224fa0df230e5574a4c1d98720ec
+~~~
+
+The failure injection models the persisted state after marker commit but before
+stage/record cleanup; it is not an actual power-loss cutpoint. Only the three
+focused lifecycle tests ran; full packages and unrelated R8A matrices were not
+repeated. The VM root remains the partial source overlay
+`/dev/shm/kikimora-r8a-source-racefix-20261209/toad`. R8A remains current; full
+retirement replay, desired/default consistency, exact-current-tree acceptance
+and downstream R8A → R8B → R8C → P1R2 → X1R2 → C8R remain open. No product binary,
+package, service or VPN profile changed.
+
+Asa's bounded review completed on 2026-12-09. She confirmed that staged-add
+replay after marker commit and deterministic stage-cleanup failure is proved on
+this overlay. The review narrowed the claims: the first pass only strict-reads
+the Leshy server block; generated-zone presence is asserted after the retry and
+second successful invocation. The test does not compare the state before and
+after that second invocation, restore all production runtime state, or exercise
+a hard power-loss cutpoint. The three focused tests passed in the recorded VM
+run; Asa did not rerun them. Review scope was limited to the new test and its
+evidence, not the dirty worktree.
