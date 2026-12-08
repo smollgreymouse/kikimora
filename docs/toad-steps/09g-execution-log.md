@@ -3300,7 +3300,7 @@ because VM `sudo` authentication is currently rejected.
   unavailable, so W6.6/W6.7 remain unrun. The VM's real OpenConnect password is
   still pending; no VPN profile or configuration was changed.
 
-### 2026-12-08 15:15 UTC — R8B process-exit underlay replay on Ubuntu `.51`
+### 2026-12-08 15:15 UTC — process-exit underlay replay on Ubuntu `.51`
 
 - The canonical helper still discovers the stale `.74` fallback. With explicit
   `--host 192.168.1.51`, it connected as `greymouse` to the existing
@@ -3340,3 +3340,6 @@ because VM `sudo` authentication is currently rejected.
   handshake and tunnel-bound DNS/HTTPS, exact 1.5.0 candidate W6.6/W6.7, then
   R8C/P1R2/X1R2/native C8R remain open. Ubuntu production readiness is not
   confirmed.
+- The current execution cursor remains R8A. This supporting recovery result does
+  not close R8A's profile-journal, tunnel-lifecycle, or default-route/desired-
+  profile consistency blockers and does not advance the roadmap stage.

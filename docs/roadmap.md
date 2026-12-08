@@ -323,6 +323,9 @@ Current continuation status (2026-12-08 15:15 UTC; existing Ubuntu VM `.51`):
   dirty snapshot with only these two files refreshed (SHA-256 values recorded in
   `09g-execution-log.md`), so this is not a full-tree source archive or a clean
   release identity. A full-source exact-head matrix rerun remains open.
+- The execution cursor remains **R8A**, as set by the current audit packet. The
+  process-exit results above are supporting source evidence; they do not close
+  the R8A residual blockers or advance the cursor to R8B.
 
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
