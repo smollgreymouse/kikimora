@@ -453,7 +453,7 @@ Current exact-source and live-VM status:
 - Qt 6.10.2 build passed. The required UI runner passed all 11 suites with zero skips, including the DPR2 accessibility run; `ui-visual-state` passed 11/11 as `greymouse`. The separate root-owned aggregate CTest run was 11/12 because root rendering differed from two visual goldens; its normal-user rerun passed. The accepted VM SDK risk remains recorded and the project Qt pin remains 6.8.3.
 - Removed only the completed tests' exact `/tmp` build/cache paths. The installed package remains `1.4.0+diag.20261207.12`; `/tmp` has 1.2 GiB free and the root filesystem remains at 97% with 441 MiB free. No package install/purge or protected-profile change was performed.
 
-Latest continuation (2026-12-08 04:01 UTC, existing Ubuntu VM `.51`):
+Previous continuation (2026-12-08 04:01 UTC, existing Ubuntu VM `.51`):
 
 - Created and verified a deterministic dirty-source archive from base `188a86faeb8172da7b7e045dd0ffa413f745bfc8`, with pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. Archive SHA-256 is `3632238c24505bd50cd12c619140dbee7d0fa5495d8fa80a30391e1175a4e9ec`; manifest SHA-256 is `729f4b636d6568d17b391662f95d5dcec3c207a23c9b185fe8fad71155b9ff3a` (865 entries, 27,412,480 source bytes). This identifies tested dirty bytes, not a clean commit or release candidate.
 - On that snapshot, the full Go suite and `go vet -p=1 ./...` passed. `go test -race -p=1 -count=1 -timeout=600s ./internal/control` passed in 83.471s. Logs: `/var/tmp/kikimora-r8b-current-20261208-tests/full-go-rerun.log` (SHA-256 `0c9e4cd501f1013c41da7366b989dc2b9ec59d30f494d1054e61a8cf204e5b11`), `control-race.log` (`f73ac38adfc8a2d1fb4ccf2a37aad88b4b13e7ed1e77b1aff560c92a15546bb3`), and empty `go-vet-rerun.log` (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
@@ -462,6 +462,13 @@ Latest continuation (2026-12-08 04:01 UTC, existing Ubuntu VM `.51`):
 - Latest live read: package remains `1.4.0+diag.20261207.12`; Core reports Ready, while aggregate and `fra-amnwg` remain Recovering awaiting an AWG2 handshake. Core, Leshy and the Leshy DNS owner units are active; no test netns remains. System DNS mode is still disabled, so `resolvectl` points to `192.168.1.1`/`fe80::1` on `enp0s3`, and the default route is direct through `192.168.1.1`.
 - A new 35-second passive capture observed 42 outbound UDP packets to the configured AWG endpoint and zero inbound packets; it wrote no packet file and does not prove that the remote server is down. No VPN profile or package was changed. Removed only this continuation's exact test-binary directory and the generated Go build cache; root free space recovered from 84 MiB to 603 MiB (96% used). The protected W6 backup was untouched.
 - G2 still awaits the operator's OpenConnect password. G6/G7 still lack an AWG handshake and tunnel-bound DNS/HTTPS proof. No upgradeable exact 1.5.0 candidate is available, so W6.6 install/upgrade/purge and W6.7 GNOME/Wayland journey remain open. R8B is not declared complete; R8C/P1R2/X1R2/native C8R and Windows/workstation/publication acceptance remain downstream. Ubuntu production readiness is not confirmed.
+
+Latest continuation (2026-12-08 04:51 UTC, existing Ubuntu VM `.51`):
+
+- Fixed the R8B dual-stack readback failure: Linux canonicalizes a direct IPv6 endpoint route to `scope global`; the target now uses that family-specific scope while preserving strict exact ownership matching and IPv4 `scope link`. The updated diagnostic source archive and complete test evidence are recorded in `docs/toad-steps/09g-execution-log.md`.
+- On the updated source, the tracked isolated Toad suite, selected-routes acceptance, orchestration acceptance, full Go suite, control race suite, `go vet`, and the focused netlink regression all passed on `.51`. The real installed package and profile were not changed.
+- The live VM remains Core Ready with `fra-amnwg` Recovering while awaiting an AWG2 handshake. System DNS remains deliberately disabled, so the resolver/default route use router `192.168.1.1`; no Leshy DNS interface is active. No test namespaces remain.
+- R8B is still open for live managed-role coexistence and installed-candidate recovery/DNS/egress acceptance. No upgradeable 1.5.0 candidate exists, so W6.6/W6.7 remain open; R8C/P1R2/X1R2/native C8R and the later Windows/workstation/publication gates remain downstream. Ubuntu production readiness is not confirmed.
 
 The following bullets record earlier 2026-12-07 evidence and remain useful only
 as historical run records:

@@ -2947,3 +2947,74 @@ W6 backup is untouched. G2 still waits for the real OpenConnect password; G6/G7
 still need an AWG handshake and tunnel DNS/HTTPS proof. There is no exact 1.5.0
 candidate, so W6.6/W6.7 and the later R8B/R8C/P1R2/X1R2/native C8R acceptance
 remain open. Ubuntu production readiness is not confirmed.
+
+### 2026-12-08 04:51 UTC — R8B IPv6 scope correction and VM rerun
+
+The canonical VM helper still discovers the documented fallback `.74`; all
+acceptance below used its explicit `--host 192.168.1.51` override. The guest is
+`ubuntu2604`, user `greymouse`.
+
+The exact-source dual-stack gate initially failed after adding the IPv6 endpoint
+route. The route was present in table 51890, but the kernel read it back with
+`scope global` while `endpointRouteTarget` had requested `SCOPE_LINK`. The
+post-add ownership check intentionally compares exact route fields and therefore
+found zero matching rows. Asa's decision was to canonicalize the Linux target
+by family rather than loosen ownership: a direct IPv6 endpoint route uses
+`SCOPE_UNIVERSE`, a direct IPv4 endpoint keeps `SCOPE_LINK`, and gateway routes
+keep their existing universe scope. `routeTargetMatches` remains exact.
+
+The updated source files match between the host and VM:
+
+- `toad/internal/platform/linux/netlink/endpoint_policy_reconcile.go` SHA-256
+  `3681a5561bcc5575f3aee5292a622885e723e14dae98a23dba81083b79962cdb`.
+- `toad/internal/platform/linux/netlink/endpoint_policy_reconcile_test.go`
+  SHA-256 `a931ebd4ce9b28968ce988ad67f332b0e65776e3c3272929594ce28de4fa40ee`.
+- Diagnostic source archive `/var/tmp/kikimora-r8b-scope-fixed-20261208.tar`
+  SHA-256 `a720a8957834460b66cdeba4704dc12894185310379ed30408c249092869f7e0`
+  (27,412,480 bytes; 974 tar entries including directories). It is based on
+  HEAD `188a86faeb8172da7b7e045dd0ffa413f745bfc8`, pins Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`, and remains dirty diagnostic
+  source rather than a release candidate.
+
+Acceptance evidence on the updated snapshot:
+
+- Focused `TestEndpointRouteTargetUsesFamilySpecificDirectRouteScope` passed on
+  `.51`; log SHA-256
+  `d49365f1b49152cf02d6aff1c589871b1fbdf3faa9e295799291b07b2cb1996e`.
+  It verifies IPv4/IPv6 target scopes and rejects the opposite scope.
+- Tracked `linux/tests/toad/run-isolated.sh all` passed, including TUN ownership,
+  IPv4/IPv6 route parking, dual-stack DNS/route stability, AWG2 attachment and
+  interop, Xray lifecycle and interop, synthetic OpenConnect interop, and
+  simultaneous multi-Toad failure isolation. The rerun log is
+  `/var/tmp/kikimora-r8b-all-final.log`, SHA-256
+  `2cb74f188b411949fbf13bb75b840ce677d374d51f8eceaea554dac4700f55df`.
+- Tracked `selected-routes-netns.sh` passed; log SHA-256
+  `9fd959e720312e9dcda7f33a71f62bcfdc1611cf031199f3ed3c366ba19bd334`.
+- Tracked `run-isolated.sh orchestration-acceptance` passed phases A-F, including
+  fail-closed underlay change, address drift, Toad crash, and Core restart; log
+  SHA-256 `5fafe7b3944b9c2ab3e7c96ad3c0015354d1bce95c86910be8c1336f05d5257f`.
+- Full `go test -p=1 -count=1 -timeout=600s ./...` passed as `greymouse`; log
+  SHA-256 `e92f93fed7e36bb5f5a78a47fdbff932879ec46359b8dab5eac2d47d80a66637`.
+  A root-run was not accepted because root bypasses permission-based negative
+  tests. A cold-cache user retry exceeded VM `/tmp`; after removing the exact
+  duplicate test cache and reusing the warmed cache, the complete user run passed.
+- `go test -race -p=1 -count=1 -timeout=600s ./internal/control` passed as
+  `greymouse` in 84.180s; log SHA-256
+  `68c07aa06358003cb7c8a178c14d89f9d1012ff769403590c74c52383d3670cf`.
+- `go vet -p=1 ./...` passed with empty output (SHA-256
+  `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
+
+After the tests, generated `/tmp` build directories and Go caches were removed.
+The VM has 493 MiB free on `/` and 1.6 GiB free on `/tmp`; the source archive
+and logs remain under `/var/tmp`. No test namespaces remain. The live package is
+unchanged at `1.4.0+diag.20261207.12`; Core is Ready, while aggregate and
+`fra-amnwg` remain Recovering while awaiting an AWG2 handshake. System DNS mode
+is disabled, the resolver/default route use router `192.168.1.1`, and Leshy's
+DNS owner has no active interface. The real VPN profile and protected W6 backup
+were untouched.
+
+G2 still needs the operator's real OpenConnect credential and live sibling
+isolation. G6/G7 still need an AWG handshake plus tunnel-bound DNS/HTTPS proof.
+No exact 1.5.0 candidate exists, so install/upgrade/purge and GNOME/Wayland
+acceptance remain open. This continuation does not establish Ubuntu production
+readiness.
