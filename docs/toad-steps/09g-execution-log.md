@@ -3176,6 +3176,8 @@ because VM `sudo` authentication is currently rejected.
   to `ubuntu2604`. The VM's own source checkout is `5766d6c` / `VERSION 1.3.1`,
   so it was not used as current-source evidence. Root had 521 MiB free and
   `/dev/shm` had 1.7 GiB free.
+- `sudo -n true` succeeded. Earlier audit notes that sudo authentication was
+  rejected are stale as of this run; the full required-suite runner used root.
 - Preserved the required-suite logs and `ui-visual-state` CTest log at
   `/var/tmp/kikimora-ui-qt6102-20261208-0719` (56 KiB, directory mode 0700).
 - Packed the current dirty host tree at `HEAD c804969c310bbc355306603bcd81dd3c8e250be3`

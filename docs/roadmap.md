@@ -537,6 +537,8 @@ Acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
   `/dev/shm` (the installed VM checkout is stale at `5766d6c`; it was not used).
   The source archive used for the full desktop run had SHA-256
   `4cd9b9309169fab384e779af67f0eb5d6e6cf28bde0fd98f04924adfde990522`.
+- Fresh `sudo -n true` succeeded; older notes that root authentication was
+  unavailable are superseded by this run.
 - The required desktop runner passed all 11 suites and its DPR-2 accessibility
   rerun: 168 QtTest cases passed, zero failed or skipped. The real-core UI and
   mutation-matrix suites initially failed as the unprivileged user because their
