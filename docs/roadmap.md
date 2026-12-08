@@ -372,6 +372,37 @@ Source continuation (2026-12-08 15:47 UTC; existing Ubuntu VM `.51`):
   runtime, custom-zone route proof, and exact-current-tree acceptance remain.
   Production readiness is not established.
 
+Source continuation (2026-12-08 18:25 UTC; existing Ubuntu VM `.51`):
+
+- Refreshed the existing VM test tree with the current source overlay archive
+  `src-v16.tar.gz` (SHA-256
+  `7a4c6c649295db3d234141ee38cdb8eda6b716c08da9c93b111f8ae9ef919fd5`). The
+  overlay is not a clean, complete checkout identity. Focused process-exit
+  Quiesce and replacement-gate tests passed on the VM.
+- The full managed-Leshy harness v16 passed rows 1–11 and failed row 12 before
+  replacement launch. The recovery status reports
+  `prepare endpoint policy for Toad "primary": managed replacement recovery
+  proof is stale: replacement launch is already authorized`. Rows 12–13 and the
+  remaining full-suite acceptance stay open.
+- Asa's review traced the failure to the call chain:
+  `StartTransport` grants the one-shot replacement permission, then
+  `restartRole` reaches `startRoleProcess → prepareRoleStart`, which calls
+  `ApplyEndpoint` again. The proof validator correctly refuses to accept a
+  Quiesce proof after the permission is set. The failing path does not reach
+  `BeginToadGeneration`; whether the repeated native endpoint reconciliation
+  changed the kernel before rejection was not established.
+- The reviewed direction is to issue the permission after the last potentially
+  writing preparation, immediately before `BeginToadGeneration`, bound to the
+  same reservation/attempt and endpoint epoch. Do not weaken Quiesce proof
+  validation; a stale epoch must keep parks and selected-route admission closed.
+  This next source change has not been made.
+- Post-run VM cleanup was verified: `kikimora-core`, `leshy`, and
+  `kikimora-leshy-dns` are active, the default route is back through
+  `192.168.1.1 dev enp0s3`, and no test network namespace remains.
+- The cursor remains **R8A**. This harness failure and review do not close the
+  profile-journal, tunnel-lifecycle, or desired/default-route consistency gates;
+  Ubuntu production readiness is not established.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 

@@ -3406,3 +3406,63 @@ because VM `sudo` authentication is currently rejected.
   default policy consistency across startup/runtime, runtime custom-zone route
   proof and exact-current-tree acceptance. The cursor remains R8A; production
   readiness is not established.
+
+### 2026-12-08 18:25 UTC — replacement-gate review on Ubuntu `.51`
+
+- The VM helper reached the existing Ubuntu guest as `greymouse` at explicit
+  `192.168.1.51`. Refreshed the test tree
+  `/var/tmp/kikimora-r8b-recovery-trace-20261208` from archive
+  `/tmp/kikimora-r8a-v16-src.tar.gz`; host and VM archive SHA-256 matched:
+  `7a4c6c649295db3d234141ee38cdb8eda6b716c08da9c93b111f8ae9ef919fd5`. This is
+  a partial source overlay on the existing dirty VM tree; the harness reported
+  `source SHA: unknown`, so it is not an exact full-checkout identity.
+- The first focused invocation on v15 failed compilation because the new test
+  treated `UpdateRoleResources`' boolean result as an error. That assertion was
+  corrected before v16. Focused command on v16:
+
+~~~text
+cd /var/tmp/kikimora-r8b-recovery-trace-20261208/toad
+GOCACHE=/dev/shm/kikimora-r8a-go-cache go test -count=1 ./internal/control \
+  -run 'TestRecoveryDriverQuiesce|TestManagedProcessExitRecoveryStopsForUnacceptedExit|TestManagedReplacementAuthorizationRequiresExactCompletedSteps'
+~~~
+
+  Passed (`ok github.com/smollgreymouse/kikimora/toad/internal/control 0.024s`).
+- Built on the VM:
+
+~~~text
+go build -tags=kikimora_test_failpoints -o /dev/shm/kikimora-r8a-core-v16 ./cmd/kikimora-core
+go build -o /dev/shm/kikimora-r8a-ready-toad-v16 ./internal/testtoad/cmd/ready-toad
+go build -o /dev/shm/kikimora-r8a-routeprobe-v16 ./internal/control/testhelper/routeprobe
+~~~
+
+  Binary SHA-256 values were tagged core
+  `3b1b39fd8e62c2f3615acd484dac49d4c8c3eb016f6c08d40957f5a99d4eb72a`, ready-toad
+  `1d21b0493e73e62f927d8cfca1dee8027485a40ecfe711de0efea54d2a3be2d1`, pinned
+  `/usr/local/bin/leshy`
+  `ab5b68411d73ca56cc14bb160e53e4fceb9fed7c1dafcdf1cef185b27014a17e`, and
+  routeprobe `dcb8ad7a9545ce086229cc1d96681b3239c2795121bc33b078ad3a1e7a3ac2e4`.
+- Full suite invocation:
+
+~~~text
+python3 scripts/lab/vm.py run ubuntu --sudo "bash /var/tmp/kikimora-r8b-recovery-trace-20261208/linux/tests/toad/managed-leshy-routing-netns.sh --core /dev/shm/kikimora-r8a-core-v16 --core-failpoints /dev/shm/kikimora-r8a-core-v16 --ready-toad /dev/shm/kikimora-r8a-ready-toad-v16 --leshy /usr/local/bin/leshy --routeprobe /dev/shm/kikimora-r8a-routeprobe-v16 --suite full" --host 192.168.1.51
+~~~
+
+  Rows 1–11 passed. Row 12 failed before `BeginToadGeneration`; runtime state
+  reported `start-transport` and
+  `prepare endpoint policy for Toad "primary": managed replacement recovery
+  proof is stale: replacement launch is already authorized`. Rows 12–13 and
+  later full-suite gates remain open.
+- **Asa explicit review:** `StartTransport` grants `replacementAllowed`, then
+  `restartRole` with `process=nil` enters `startRoleProcess → prepareRoleStart`.
+  `prepareRoleStart` calls `ApplyEndpoint` a second time; the proof validator
+  correctly rejects that post-grant call. This is a confirmed replacement-path
+  regression that the focused tests missed. The review did not prove whether the
+  repeated native endpoint reconciliation changed kernel state before failure.
+  Asa's direction is to issue the one-shot permission after the last potentially
+  writing preparation, immediately before `BeginToadGeneration`, bound to the
+  same reservation revision and endpoint epoch. Do not weaken Quiesce proof
+  validation. No source change was made after this review.
+- After harness cleanup, `kikimora-core`, `leshy`, and `kikimora-leshy-dns` were
+  active; the default route was `via 192.168.1.1 dev enp0s3`; `ip netns list`
+  returned no test namespace. No package or VPN profile was changed. The roadmap
+  cursor remains R8A and Ubuntu production readiness is not established.
