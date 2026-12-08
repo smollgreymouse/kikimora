@@ -437,9 +437,8 @@ identified source/build.
 
 ### Current execution plan
 
-Execution evidence snapshot (2026-12-08 02:53 UTC; the earlier 01:09 source
-snapshot and older 2026-12-07 live observations remain historical where they
-conflict):
+Prior execution evidence snapshot (2026-12-08 02:53 UTC; superseded for the
+latest source tests and live state by the 04:01 continuation below):
 
 Current exact-source and live-VM status:
 
@@ -453,6 +452,16 @@ Current exact-source and live-VM status:
 - After the ConnectAll all-off fix, the current dirty source tree was retested from `/var/tmp/kikimora-r8b-source-v2-20261208` on `.51`. The local and VM copies match for `control.go` (`5516f1cb3c94eba1eea2d5d20bbf7159a80888748b0eba4130ddea6fe3f175ee`), `control_test.go` (`d89fd225c10e42a9fad235e8028df69ff063489db6f5776046bc4aecc7683da5`), `profile_switch.go` (`5598934e90117935dbf1fcab033fdbdcfc53f033563f9df1dc17034fc298d312`), and the OpenConnect interop harness (`1a937ffd97475431b8411eca80aa7d176c59095a699cb8b647e9a181fae6585f`). Full Go tests, `go vet`, `go test -race ./internal/control`, and the synthetic OpenConnect interop harness passed before a gofmt-only indentation correction; after that correction `gofmt -d` was clean and the focused ConnectAll regression passed. These remain dirty-source checks, not candidate acceptance.
 - Qt 6.10.2 build passed. The required UI runner passed all 11 suites with zero skips, including the DPR2 accessibility run; `ui-visual-state` passed 11/11 as `greymouse`. The separate root-owned aggregate CTest run was 11/12 because root rendering differed from two visual goldens; its normal-user rerun passed. The accepted VM SDK risk remains recorded and the project Qt pin remains 6.8.3.
 - Removed only the completed tests' exact `/tmp` build/cache paths. The installed package remains `1.4.0+diag.20261207.12`; `/tmp` has 1.2 GiB free and the root filesystem remains at 97% with 441 MiB free. No package install/purge or protected-profile change was performed.
+
+Latest continuation (2026-12-08 04:01 UTC, existing Ubuntu VM `.51`):
+
+- Created and verified a deterministic dirty-source archive from base `188a86faeb8172da7b7e045dd0ffa413f745bfc8`, with pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. Archive SHA-256 is `3632238c24505bd50cd12c619140dbee7d0fa5495d8fa80a30391e1175a4e9ec`; manifest SHA-256 is `729f4b636d6568d17b391662f95d5dcec3c207a23c9b185fe8fad71155b9ff3a` (865 entries, 27,412,480 source bytes). This identifies tested dirty bytes, not a clean commit or release candidate.
+- On that snapshot, the full Go suite and `go vet -p=1 ./...` passed. `go test -race -p=1 -count=1 -timeout=600s ./internal/control` passed in 83.471s. Logs: `/var/tmp/kikimora-r8b-current-20261208-tests/full-go-rerun.log` (SHA-256 `0c9e4cd501f1013c41da7366b989dc2b9ec59d30f494d1054e61a8cf204e5b11`), `control-race.log` (`f73ac38adfc8a2d1fb4ccf2a37aad88b4b13e7ed1e77b1aff560c92a15546bb3`), and empty `go-vet-rerun.log` (`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
+- The exact-snapshot Toad acceptance evidence now includes mode-transition crash/reboot `27/27` (log SHA-256 `cbbdfef8a3a08e8bd0edfa01f344dbb6718219e348b7a13d9be05120e079a27d`), managed dual-profile D1-D18 (all pass; log `c15a56b3f94bd0a7861585bd58be5f856df1a94dd8aaaaaf6ef839c32e68f189`), G4 actual reboot `7/7`, and selected-routes kernel namespace acceptance (pass; log `56d581c85d5566722bcdf836e330ff2ddaf52fe0786eacec9d0d0229c3b851bc`). G4 and harness paths/hashes are recorded in `docs/toad-steps/09g-execution-log.md`.
+- The tracked synthetic OpenConnect interop test passed both as a direct Toad role and through Kikimora Core, using only a local `ocserv` and synthetic network namespaces. Both runs proved payload transfer and underlay recovery; logs have SHA-256 `40522dfcc925b47a0e8a23a9a8c5764f904a4644a31089e0aa7f0c94153e1703` and `349c91e4dc51fba34076bccba7b6532937118f6aa79aa6ad8cdf9c42961b9bff`. This is not a connection to `ve.ad-tech.ru` and does not close real-profile G2.
+- Latest live read: package remains `1.4.0+diag.20261207.12`; Core reports Ready, while aggregate and `fra-amnwg` remain Recovering awaiting an AWG2 handshake. Core, Leshy and the Leshy DNS owner units are active; no test netns remains. System DNS mode is still disabled, so `resolvectl` points to `192.168.1.1`/`fe80::1` on `enp0s3`, and the default route is direct through `192.168.1.1`.
+- A new 35-second passive capture observed 42 outbound UDP packets to the configured AWG endpoint and zero inbound packets; it wrote no packet file and does not prove that the remote server is down. No VPN profile or package was changed. Removed only this continuation's exact test-binary directory and the generated Go build cache; root free space recovered from 84 MiB to 603 MiB (96% used). The protected W6 backup was untouched.
+- G2 still awaits the operator's OpenConnect password. G6/G7 still lack an AWG handshake and tunnel-bound DNS/HTTPS proof. No upgradeable exact 1.5.0 candidate is available, so W6.6 install/upgrade/purge and W6.7 GNOME/Wayland journey remain open. R8B is not declared complete; R8C/P1R2/X1R2/native C8R and Windows/workstation/publication acceptance remain downstream. Ubuntu production readiness is not confirmed.
 
 The following bullets record earlier 2026-12-07 evidence and remain useful only
 as historical run records:

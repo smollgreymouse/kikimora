@@ -2883,3 +2883,67 @@ proof remain open. No exact 1.5.0 candidate is installed; candidate-specific
 W6.6 and W6.7, remaining exact-candidate R8B rows, R8C/P1R2/X1R2/native C8R,
 and Windows/workstation/publication acceptance remain open. Ubuntu production
 readiness is not confirmed.
+
+### 2026-12-08 04:01 UTC — exact-snapshot Toad and OpenConnect continuation
+
+The current dirty repository tree was archived and verified before uploading to
+the existing Ubuntu VM `.51`:
+
+- Base repository HEAD: `188a86faeb8172da7b7e045dd0ffa413f745bfc8`.
+- Pinned Leshy: `b87fea8d0145f9c5261b9854f8af2ac659fc0695`.
+- Archive `/var/tmp/kikimora-r8b-current-20261208.tar`, SHA-256
+  `3632238c24505bd50cd12c619140dbee7d0fa5495d8fa80a30391e1175a4e9ec`.
+- Manifest SHA-256
+  `729f4b636d6568d17b391662f95d5dcec3c207a23c9b185fe8fad71155b9ff3a`, 865
+  entries and 27,412,480 source bytes. The archive excludes `.local-vm-fixtures`,
+  `.gigacode`, `.handoff`, generated outputs, real VPN config files, and key/cert
+  material. This is a diagnostic dirty-source snapshot, not a release candidate.
+
+Exact-snapshot Go evidence:
+
+- `go test -p=1 -count=1 -timeout=600s ./...`: PASS. Log SHA-256
+  `0c9e4cd501f1013c41da7366b989dc2b9ec59d30f494d1054e61a8cf204e5b11`.
+- `go test -race -p=1 -count=1 -timeout=600s ./internal/control`: PASS in
+  83.471s. Log SHA-256
+  `f73ac38adfc8a2d1fb4ccf2a37aad88b4b13e7ed1e77b1aff560c92a15546bb3`.
+- `go vet -p=1 ./...`: PASS, empty output; SHA-256
+  `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
+
+Exact-snapshot Toad acceptance evidence:
+
+- `mode-transition-crash-vm.sh`: 27/27 passed; log SHA-256
+  `cbbdfef8a3a08e8bd0edfa01f344dbb6718219e348b7a13d9be05120e079a27d`.
+- `managed-dual-profile-netns.sh`: D1-D18 all passed; log SHA-256
+  `c15a56b3f94bd0a7861585bd58be5f856df1a94dd8aaaaaf6ef839c32e68f189`.
+- `managed-reboot-matrix-vm.sh`: all seven real reboot boundaries passed
+  (`prepared`, `config-written`, `marker-written`, `generation-committed`,
+  `selected-active`, `park-applying`, `park-retiring`); harness SHA-256
+  `36631809bc8d13c04c5d0d8bb87cbc22c3317a1380e7fba945e8436b6b30e755`.
+- `selected-routes-netns.sh`: PASS; log SHA-256
+  `56d581c85d5566722bcdf836e330ff2ddaf52fe0786eacec9d0d0229c3b851bc`.
+- `openconnect-interop.sh` harness SHA-256
+  `1a937ffd97475431b8411eca80aa7d176c59095a699cb8b647e9a181fae6585f`.
+  The direct Toad-only run passed with local `ocserv`, synthetic credentials and
+  isolated namespaces; its log SHA-256 is
+  `40522dfcc925b47a0e8a23a9a8c5764f904a4644a31089e0aa7f0c94153e1703`. The
+  separate Core-managed run also passed; log SHA-256
+  `349c91e4dc51fba34076bccba7b6532937118f6aa79aa6ad8cdf9c42961b9bff`. Both
+  proved payload transfer and TUN ifindex stability across underlay down/up. They
+  do not test the real `ve.ad-tech.ru` account and do not close G2.
+
+No live VPN profile or package was changed. The VM still has package
+`1.4.0+diag.20261207.12`; `kk status` reports Core Ready but aggregate and
+`fra-amnwg` Recovering while awaiting an AWG2 handshake. Core, Leshy and the
+Leshy DNS owner units are active; system DNS mode is disabled, so the resolver
+and default route remain on the LAN router. No test network namespaces remain.
+A passive 35-second UDP capture observed 42 outbound packets to the configured
+AWG endpoint and zero inbound packets; no packet file or payload was saved. This
+does not establish that the remote endpoint is down.
+
+After the tests, the exact generated test-binary directory and Go build cache
+were removed, recovering root disk space from 84 MiB to 603 MiB (96% used). The
+source archive, source tree and test logs remain under `/var/tmp`; the protected
+W6 backup is untouched. G2 still waits for the real OpenConnect password; G6/G7
+still need an AWG handshake and tunnel DNS/HTTPS proof. There is no exact 1.5.0
+candidate, so W6.6/W6.7 and the later R8B/R8C/P1R2/X1R2/native C8R acceptance
+remain open. Ubuntu production readiness is not confirmed.
