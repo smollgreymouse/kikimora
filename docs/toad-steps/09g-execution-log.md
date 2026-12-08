@@ -3219,3 +3219,47 @@ because VM `sudo` authentication is currently rejected.
   G6/G7, and downstream R8C/P1R2/X1R2/native C8R remain open. External system-wide
   VPN-client handoff stays deferred future work. Ubuntu production readiness is
   not confirmed.
+
+### 2026-12-08 08:42 UTC — exact dirty-snapshot R8B continuation on Ubuntu `.51`
+
+- Source archive SHA-256: `858398f7cfaca016462b988fc8aeb47e07d393289a7cb0d808cf20d7daf3b11f`;
+  base HEAD `8eafdf42e4c911032c059f226eccb52c23177121`; pinned Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. This is a dirty-worktree source
+  archive and does not identify a clean release commit.
+- `selected-routes-netns.sh` passed on the Ubuntu kernel; harness SHA-256
+  `a3b95faec04048d5f319f67c74ce230b9e924c8f0f0576776a144eab3f3817d6`.
+- `managed-dual-profile-netns.sh` passed D1-D18 with two isolated managed roles;
+  harness SHA-256
+  `cfd88b2582df7b5bef2dda9700c90074ed2e1fdf1070d86135d71ec86c0bc560`. The
+  `/etc/kikimora/leshy` tree digest matched before and after:
+  `2359fe09eae2ffe87eb25eac4254d6a8bb6e8ca0cd3bf774a39432e7f2cf575e`.
+- `mode-transition-crash-vm.sh` passed all enable/disable crash boundaries and
+  negative cases: `PASS=27 FAIL=0`; harness SHA-256
+  `bb1f7adc299c46ee644b3234253e9575d56bad5a280c20c414306cc4ea149c2b`. The
+  foreign route/rule baseline hash remained
+  `e71c06f2e43f586215f5209f27c550864e00ad1084ff90367f14d6d4838a1359`.
+- `managed-reboot-matrix-vm.sh` passed all seven prepare/reboot/verify cases;
+  harness SHA-256
+  `36631809bc8d13c04c5d0d8bb87cbc22c3317a1380e7fba945e8436b6b30e755`. Every
+  verification reported Core recovery before Leshy and the same route/rule
+  snapshot hash above. Per-case logs are retained at
+  `/var/tmp/kikimora-r8b-g4-20261208-run2` (232 KiB).
+- The first verify attempt after `prepared` could not run because `/dev/shm` was
+  cleared by reboot. The prepared case file remained under `/var/tmp`; the source
+  archive was uploaded through `scripts/lab/vm.py`, its SHA-256 was verified as
+  `858398f7cfaca016462b988fc8aeb47e07d393289a7cb0d808cf20d7daf3b11f`, and that
+  exact case then passed. This interruption did not alter product state.
+- Final readback: `kikimora 1.4.0+diag.20261207.12`; Core, Leshy and
+  `kikimora-leshy-dns.service` active; no failed systemd units and no test netns.
+  Core was Ready, aggregate Recovering, and `fra-amnwg` awaited an AWG2 handshake.
+  System DNS was `192.168.1.1 fe80::1` on `enp0s3`, with none on
+  `kk-fra-amnwg`; default route and `1.1.1.1` lookup used `192.168.1.1`. Tunnel
+  DNS/HTTPS acceptance remains open. Root had 447 MiB free (97% used) after
+  removing the exact uploaded archive, extracted source and test binaries; the
+  small G4 evidence directory was retained.
+- The current source Go/race/vet and desktop suites passed, but the integrated
+  package test could not establish clean Git provenance from the filtered
+  archive. No candidate was installed. Real-provider OpenConnect G2 still awaits
+  the operator password; AWG G6/G7 still need handshake and tunnel-bound
+  DNS/HTTPS. Exact-candidate W6.6/W6.7, R8C/P1R2/X1R2/native C8R and later gates
+  remain open. Ubuntu production readiness is not confirmed.

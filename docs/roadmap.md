@@ -843,6 +843,57 @@ W6.8, workstation W6.9 and publication digest W6.10 remain downstream. Do not
 claim Ubuntu production readiness or estimate a finish date until the remaining
 acceptance gates pass on identified source and package bytes.
 
+### 2026-12-08 08:42 UTC — current dirty-snapshot VM acceptance
+
+- The tested source archive is SHA-256
+  `858398f7cfaca016462b988fc8aeb47e07d393289a7cb0d808cf20d7daf3b11f`, based on
+  Git HEAD `8eafdf42e4c911032c059f226eccb52c23177121` and pinned Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. It represents the dirty host
+  worktree, not a clean commit or release candidate.
+- On this snapshot, the Ubuntu selected-route netns harness passed (harness SHA
+  `a3b95faec04048d5f319f67c74ce230b9e924c8f0f0576776a144eab3f3817d6`). Managed
+  dual-profile D1-D18 passed (harness SHA
+  `cfd88b2582df7b5bef2dda9700c90074ed2e1fdf1070d86135d71ec86c0bc560`); the
+  protected `/etc/kikimora/leshy` tree digest was identical before and after
+  (`2359fe09eae2ffe87eb25eac4254d6a8bb6e8ca0cd3bf774a39432e7f2cf575e`). The
+  mode-transition crash matrix passed 27/27 with zero failures (harness SHA
+  `bb1f7adc299c46ee644b3234253e9575d56bad5a280c20c414306cc4ea149c2b`); the
+  unrelated route/rule baseline was unchanged (`e71c06f2e43f586215f5209f27c550864e00ad1084ff90367f14d6d4838a1359`).
+- The tracked G4 harness (SHA
+  `36631809bc8d13c04c5d0d8bb87cbc22c3317a1380e7fba945e8436b6b30e755`) passed
+  all seven actual VM reboot boundaries: prepared, config-written,
+  marker-written, generation-committed, selected-active, park-applying and
+  park-retiring. Every verify phase proved Core recovery before Leshy and the
+  same route/rule snapshot. Per-case evidence remains at
+  `/var/tmp/kikimora-r8b-g4-20261208-run2` (232 KiB). The first post-reboot
+  verify attempt could not find its `/dev/shm` harness because reboot cleared
+  tmpfs; the same archive was restored to `/var/tmp`, SHA-verified, and the
+  saved case then passed. This was an evidence-transfer interruption, not a
+  product failure.
+- Full Go tests, `go vet`, the control race suite, required desktop suites and
+  `ui-visual-state` also passed on this dirty snapshot. The Qt 6.10.2 VM run is
+  under the accepted SDK-version risk; the project Qt pin remains 6.8.3. Service
+  cutover and console release-packaging diagnostics passed. Integrated release
+  packaging reached its provenance check but could not establish a clean source
+  SHA from the deliberately git-free archive; that is not release acceptance.
+- After all reboots, the installed package remains
+  `1.4.0+diag.20261207.12`; Core, Leshy and the Leshy DNS integration unit are
+  active, with no failed systemd units or test network namespaces. Core reports
+  Ready, aggregate state Recovering, and `fra-amnwg` Recovering while awaiting an
+  AWG2 handshake. `resolvectl` still points to `192.168.1.1` and `fe80::1` on
+  `enp0s3`, with no DNS server on `kk-fra-amnwg`; the default route and lookup
+  for `1.1.1.1` use the LAN router. This is not tunnel DNS or HTTPS egress proof.
+- Removed the exact uploaded source archive, extracted source and test-binary
+  directory after the run. The VM root now has 447 MiB free (97% used). No
+  release package, VPN profile or protected `/etc/kikimora/leshy` data was
+  replaced by this continuation.
+- R8B remains open for real-provider G2 coexistence and AWG G6/G7 handshake plus
+  tunnel-bound DNS/HTTPS. The OpenConnect password is still pending. There is no
+  clean exact 1.5.0 candidate, so W6.6 install/upgrade/purge and the complete
+  W6.7 installed 26-step GNOME/Wayland journey remain open. R8C/P1R2/X1R2/native
+  C8R and downstream Windows/workstation/publication gates remain. Ubuntu
+  production readiness is not confirmed.
+
 Historical W0-W5 blocker inventory from 2026-11-27 (later W3-W5 closures above
 supersede these rows):
 
