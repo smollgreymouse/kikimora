@@ -12019,3 +12019,116 @@ consistency and the other uncovered R8A assertions remain open. Resume only with
 those uncovered rows; do not repeat the nine-phase retirement matrix or broad
 green gates without changed inputs or a new failure. Asa's review did not inspect
 the entire dirty worktree and is not repository-wide regression approval.
+
+## 2026-12-09 — profile-composition API outcomes and inactive membership
+
+Continued the profile-composition R8A slice on Ubuntu VM `.51`, using the
+existing extracted source tree
+`/dev/shm/kikimora-r8a-source-racefix-20261209/toad`. The first runner attempt
+used the archive root, which has no `go.mod`; no test ran in that attempt. Running
+from its `toad/` module root succeeded.
+
+The exact host/VM source overlay hashes are:
+
+~~~text
+toad/internal/config/create_profiles.go
+821d88a507aacc0d86a8ad9107324174f9be1d47e2601de4a915a048d57030bc
+toad/internal/config/profile_undo_test.go
+659976f27ab7cfa591515db6acf5322fc62ea229fa7e64d4ef62ae8f5ea0d2eb
+toad/internal/control/profile_composition_commit_test.go
+652a0e470fc0ec967c5219fa0bdb8d37e18c2a0e6b85a3c319a107bf788c4984
+~~~
+
+The crash test now derives its four composition-write cutpoints from the
+expected paths, with `desired.json` and the committed marker selected as
+explicit later boundaries. Six focused crash/commit/rollback/cleanup tests
+passed on the VM. The complete `internal/config` and `internal/control` packages
+then passed with `-p=1 -count=1 -timeout=600s` (`0.055s` and `56.137s`).
+
+Two additional `SetTunnelProfiles` tests passed in a separate targeted VM run:
+
+~~~bash
+go test -p=1 -count=1 -timeout=180s \
+  -run '^TestSetTunnelProfiles(PublishesOnlyAfterCommittedMarker|InactiveMoveLeavesDesiredAndProcessUnchanged)$' \
+  ./internal/control
+~~~
+
+The active-profile case verifies that staged TOML/desired state are present at
+the marker boundary while the API-visible runtime snapshot and process remain
+old, then confirms publication, settlement and journal cleanup after commit.
+The inactive-profile case verifies the membership snapshot changes while
+`desired.json`, the active process and settlement epoch remain unchanged. The
+full packages were not rerun after these two additive test-only changes. Host
+`gofmt -d` and `git diff --check` are clean; matching hashes prove which three
+files were tested. These are unit/source checks on a partial overlay, not a
+release build or installed-package acceptance.
+
+Asa's bounded review of the changed cutpoints and profile-composition outcome
+assertions is pending. R8A remains current; managed-add/retirement replay and
+cleanup, desired/default consistency across startup/runtime, and
+exact-current-tree acceptance remain open. No package, installed Core binary,
+service configuration or VPN profile changed.
+
+## 2026-12-09 — Asa assertion findings and targeted follow-up
+
+Asa found no product-code regression in the reviewed scope, but called out
+three evidence gaps. Tests now require the commit hook to run exactly once in
+the prepared phase and check the injected failure text; unresolved/rollback
+failure tests assert `RouteAuthorityReady=false` and prove that `SetActiveProfile`
+is rejected specifically by the same profile-composition authority blocker; the
+inactive-membership test requires zero commit/cleanup hook calls and unchanged
+desired bytes, process identity and settlement epoch. The committed cleanup
+failure test verifies that its injected failure runs exactly once.
+
+The focused VM command was:
+
+~~~bash
+go test -p=1 -count=1 -timeout=300s \
+  -run '^(TestSetTunnelProfilesPreparedCommitFailureRestoresDesiredAndMemory|TestSetTunnelProfilesActiveRemovalCommitFailureRestoresDesiredAndMemory|TestSetTunnelProfilesPublishesOnlyAfterCommittedMarker|TestSetTunnelProfilesInactiveMoveLeavesDesiredAndProcessUnchanged|TestSetProfileRolesPublishesOnlyAfterCommittedMarker|TestUnresolvedProfileCommitOutcomeQuarantinesWithoutPublishingOrSettling|TestProfileCompositionRollbackFailureQuarantinesAndRetainsPreparedJournal|TestCommittedProfileJournalCleanupFailureDoesNotFailTransaction)$' \
+  ./internal/control
+~~~
+
+Result: PASS on Ubuntu `.51` (`internal/control` 0.026s, exit 0). The complete
+`internal/config` and `internal/control` packages passed earlier, before these
+final assertion-only edits; they were not repeated afterward. Latest matching
+host/VM SHA-256 values:
+
+~~~text
+create_profiles.go              821d88a507aacc0d86a8ad9107324174f9be1d47e2601de4a915a048d57030bc
+profile_undo_test.go             659976f27ab7cfa591515db6acf5322fc62ea229fa7e64d4ef62ae8f5ea0d2eb
+profile_composition_commit_test.go 2e20791568ac2452faf2c4e37b405e56f05702b67b27b2287142ad5ae28172cc
+~~~
+
+Asa was asked to verify that these changes close the three assertion findings;
+follow-up review is pending. R8A remains open, as do the other uncovered gates.
+No package, installed Core binary, service configuration or VPN profile was
+changed.
+
+## 2026-12-09 — Asa final review of profile-composition assertions
+
+Asa accepted the inactive no-journal proof. The test pre-creates a directory at
+the exact journal path. An attempted atomic journal replacement would make the
+API call fail; the inactive `SetTunnelProfiles` API call succeeds and leaves the
+directory intact. Marker and cleanup hooks remain at zero calls, while desired
+bytes, active process identity and settlement epoch are unchanged.
+
+All three findings from Asa's bounded review are closed. The marker tests prove
+one call in the prepared phase and exact injected errors; unresolved and
+rollback-failure cases prove `RouteAuthorityReady=false` and a `SetActiveProfile`
+refusal under the same blocker; the inactive case proves there is no prepared
+journal write. The committed cleanup failure is injected exactly once.
+
+After the final change, all eight focused profile-composition tests passed on
+Ubuntu `.51` (`internal/control` 0.022s, exit 0). The complete package run was
+not repeated after these test-only edits; it remains evidence for the preceding
+test-file SHA. Current host/VM SHA-256 for
+`toad/internal/control/profile_composition_commit_test.go`:
+
+~~~text
+01783cebe0f9bec5f958f617daca95fef3356b3dd142b7332594004f184e995c
+~~~
+
+Asa found no additional findings in this narrow scope and did not review the
+full dirty worktree. R8A remains current; Ubuntu production readiness remains
+open. No product source, package, installed Core binary, service configuration
+or VPN profile changed.

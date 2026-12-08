@@ -113,6 +113,8 @@ type ProfileCompositionTxn struct {
 	registry  *profileFileSnapshot
 	defaults  *profileFileSnapshot
 	committed bool
+	// afterFileWrite is a deterministic crash-test seam. Production leaves it nil.
+	afterFileWrite func(path string)
 }
 
 // ProfileUndoImage is the exposed original-image view of one prepared file
@@ -346,10 +348,16 @@ func (tx *ProfileCompositionTxn) Commit() error {
 		if err := tx.roleFiles[i].write(); err != nil {
 			return errors.Join(err, tx.Rollback())
 		}
+		if tx.afterFileWrite != nil && tx.roleFiles[i].next != nil {
+			tx.afterFileWrite(tx.roleFiles[i].path)
+		}
 	}
 	if tx.registry != nil {
 		if err := tx.registry.write(); err != nil {
 			return errors.Join(err, tx.Rollback())
+		}
+		if tx.afterFileWrite != nil && tx.registry.next != nil {
+			tx.afterFileWrite(tx.registry.path)
 		}
 	}
 	// 09G-W4.2: profile-defaults.json commits last (role TOMLs, then
@@ -357,6 +365,9 @@ func (tx *ProfileCompositionTxn) Commit() error {
 	if tx.defaults != nil {
 		if err := tx.defaults.write(); err != nil {
 			return errors.Join(err, tx.Rollback())
+		}
+		if tx.afterFileWrite != nil && tx.defaults.next != nil {
+			tx.afterFileWrite(tx.defaults.path)
 		}
 	}
 	// The membership move must leave every rewritten tunnel usable: a rejected
