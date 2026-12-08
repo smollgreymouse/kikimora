@@ -11869,11 +11869,11 @@ Copied it to Ubuntu `.51`, verified the archive hash, and extracted it under
 `/dev/shm/kikimora-r8a-source-racefix-20261209`. This is an identified dirty
 source snapshot, not a clean commit or release candidate.
 
-The first full `go test -race -p=1 ./internal/control` on that snapshot exposed
-the same race at `Manager.wait`: `current.enabled` was read for a diagnostic
-after `m.mu` was released. The code now copies `enabled` while holding the lock
-and uses the scalar in the trace. No writer/recovery state changed. After this
-fix, on Ubuntu `.51`:
+An earlier full `go test -race -p=1 ./internal/control` run on snapshot
+`ab02c006…` exposed the race at `Manager.wait`: `current.enabled` was read for a
+diagnostic after `m.mu` was released. The code now copies `enabled` while holding
+the lock and uses the scalar in the trace. No writer/recovery state changed. The
+later exact archive `0b1211e1…` was tested after this fix; on Ubuntu `.51`:
 
 - `go test -p=1 -count=1 -timeout=600s ./...` passed.
 - `go vet -p=1 ./...` passed.
@@ -11904,3 +11904,36 @@ Stop here for a scope reconciliation: R8A remains current until its remaining
 mandatory rows are checked against already-recorded evidence. Run only gaps on
 an identified frozen snapshot; this result is not a full-worktree regression
 review or Ubuntu production readiness.
+
+## 2026-12-09 — Asa current-worktree review and implementation stop
+
+Current local Git state: `HEAD` and `origin/master` are both
+`2f59a8a834d093cfdae89b11be5437fcf7684a55`; the branch contains docs-only
+commits atop source base `803b154f7a9eacb1a348a2ba0e7b0144cd039fb6`. The dirty
+worktree has 110 modified tracked files (23,131 insertions, 1,981 deletions)
+and additional untracked files. `git diff --check` is clean. No tests were run
+for this review.
+
+Asa recommends freezing implementation here. In the reviewed scope, the
+`Manager.wait` diagnostic fix still reads `enabled` under `m.mu` and uses the
+scalar after unlocking; no regression was identified there. Repeating managed-
+Leshy rows 12–16 with the same source and inputs has no current justification.
+The full Go, vet, control-race and managed-Leshy PASS evidence is for archive
+SHA-256
+`0b1211e183398db920de95e241dd25131cd641a16ac4dba54dd0231f8790f470`, not a
+blanket claim about today's worktree. The earlier race failure was on snapshot
+`ab02c006…`; the `0b1211e1…` snapshot passed after the fix. Before relying on
+those results for today's tree, compare all inputs, including untracked files,
+with the archived manifest.
+
+The prior Asa review and this current-state triage did not inspect the complete
+110-file diff, particularly desktop/UI, packaging, platform and the rest of
+the large control changes. Therefore this is not a full regression review or
+Ubuntu production-readiness approval. The profile-composition recovery test
+does not cover a crash after each durable write boundary; that is an open R8A
+coverage gap without a demonstrated defect. The nine-phase retirement
+crash/restart matrix already passed within the full Go suite and should not be
+rerun absent changed inputs or a new failure. Next step after the pause: bind
+the current tracked and untracked worktree to the recorded archive manifest,
+reconcile mandatory R8A rows to durable assertions, and run only missing rows.
+No package, installed Core binary or VPN profile was changed during this turn.
