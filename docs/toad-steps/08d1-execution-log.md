@@ -11688,3 +11688,41 @@ G6/G7 still need a working AWG handshake and tunnel-bound DNS/HTTPS proof. No
 exact 1.5.0 candidate exists, so W6.6/W6.7 remain open. R8B, R8C/P1R2/X1R2 and
 later native C8R/platform gates remain incomplete; Ubuntu production readiness
 is not confirmed. External-client handoff remains deferred future scope.
+
+## 2026-12-08 19:30 UTC — R8A replacement recovery trace and Asa review
+
+On Ubuntu VM `192.168.1.51`, the v18 tagged diagnostic Core
+`/dev/shm/kikimora-r8a-core-v18` had SHA-256
+`d28589a4b8a57844babb854059424154e396d8020bdf5566211878ae0c7f1d00`. The
+tracked harness source SHA-256 was
+`d0b84e765854c7637bb38ebdb8e1d1b583cbf3fb729067a9250549ecea2c8b8d`; the VM
+source tree is a partial overlay, not an exact release candidate. The run log is
+`/var/tmp/kikimora-r8a-finalize-trace-v18.log`.
+
+`go test -p=1 ./internal/control ./internal/core -count=1` passed on the VM. The
+full tracked managed-Leshy harness passed rows 1, 1b and 2–11; row 12 failed
+because the replacement continuation did not reach the `unfreeze-selected`
+barrier. Its trace showed `commit-managed-recovery-ready-rejected` with
+`role-not-recovering` while Core state was already `Ready`, followed by
+`selected-recovery-finalize-rejected` because the commit-ready callback returned
+false. All selected-route finalization predicates passed.
+
+CodeGraph traced the premature transition: `RecoverActionDeferredReady` suppresses
+only Engine's final Ready commit, while `recoveryDriver.Validate` calls
+`Manager.ValidateRole`, and healthy `Controller.CompleteValidation` unconditionally
+sets `RoleReady`. Asa's review confirmed this and the separate missing-step cause:
+the post-`ErrToadRestartPending` continuation manually executes validation,
+restore/observation, publication, Leshy resync and finalization without dispatching
+the explicit final `RecoveryUnfreezeSelected`, so the successful-step barrier
+cannot fire.
+
+Review invariants: preserve ordinary `ValidateRole` promotion outside the exact
+replacement reservation; under replacement retain healthy validation proof while
+remaining Recovering; continue under the same reservation through
+`RestoreSelected → ObserveRestore → Publish → ResyncLeshy → UnfreezeSelected`;
+commit Ready, one route-generation increment and admission reopening exactly once
+in the final step; emit its barrier only after that commit succeeds. Failure must
+remain Recovering and frozen with no barrier. Preserve process-exit proof,
+one-shot replacement permission and reservation/epoch fences. Do not weaken the
+finalizer or accept a premature Ready. No functional fix has been made; R8A and
+Ubuntu production readiness remain open.

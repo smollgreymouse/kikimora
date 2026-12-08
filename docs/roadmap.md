@@ -436,6 +436,36 @@ Source continuation and Asa review (2026-12-08 19:07 UTC; existing Ubuntu VM
   consistency, and exact-current-tree acceptance gates remain open. Ubuntu
   production readiness is not established.
 
+Latest continuation and Asa review (2026-12-08 19:30 UTC; Ubuntu VM `.51`):
+
+- The opt-in v18 recovery trace was added to the existing partial VM overlay.
+  `go test -p=1 ./internal/control ./internal/core -count=1` passed there. The
+  tracked full managed-Leshy harness passed rows 1, 1b and 2–11; row 12 still
+  fails because the replacement continuation does not reach the
+  `unfreeze-selected` barrier. Rows 12–13 remain open.
+- The trace identifies the finalization rejection: all selected-route predicates
+  passed, but `commitReady` rejected `role-not-recovering` because Core already
+  reported `Ready`. CodeGraph traced this to healthy `Controller.CompleteValidation`
+  promoting the role unconditionally through `Manager.ValidateRole`; the
+  deferred-ready Engine path suppresses only its own later Ready commit.
+- Asa's review confirms this is separate from the missing barrier. After
+  `ErrToadRestartPending`, the continuation performs validation, selected-route
+  restore/observation, publication and Leshy resync manually, then finalizes;
+  it never dispatches the final `RecoveryUnfreezeSelected` step. A successful
+  manual finalizer therefore still cannot produce the expected step barrier.
+- Keep ordinary validation promotion unchanged outside the exact replacement
+  reservation. Under that reservation, healthy validation must retain its proof
+  while the role remains `Recovering`; the same owner then runs
+  `RestoreSelected → ObserveRestore → Publish → ResyncLeshy → UnfreezeSelected`.
+  The last step performs exactly one atomic Ready/generation/admission commit,
+  and its barrier follows success. Any failure leaves the role Recovering and
+  frozen with no barrier. Preserve the existing process-exit proof, one-shot
+  replacement permission, reservation and epoch fences; do not accept a
+  premature Ready or weaken finalization checks.
+- No functional replacement fix has been made yet. The evidence and identities
+  are recorded in the dated continuation below and the audit packet. R8A remains
+  current; Ubuntu production readiness is not established.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 
