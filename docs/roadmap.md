@@ -548,6 +548,36 @@ Asa review and stop point (2026-12-08 21:14 UTC; Ubuntu VM `.51`):
   narrow checks above, then continue the remaining audit gates. Ubuntu
   production readiness and exact-current-tree acceptance remain open.
 
+### Asa follow-up review and stop point — 2026-12-08 21:25 UTC (Ubuntu `.51`)
+
+- The two narrow follow-ups are closed on the tested partial VM overlay. The
+  checkpoint helper now preserves an empty inventory as `Entries: []`; the new
+  schema-2 generation-8 write/read unit test passed. The existing production
+  proof requirement for a non-empty registry is unchanged.
+- Harness row 16 now starts a fresh tagged Core from row 15's crash checkpoint
+  without issuing a second kill. It verifies two registered and active records
+  in the new Core and the exact IPv4/IPv6 kernel routes, without a DNS query.
+  The focused `internal/control` tests passed, including this empty-checkpoint
+  case and the generation-finalization/admission-fence regressions.
+- The tracked managed-Leshy harness passed rows 1–18. This retains row 12's
+  unfreeze barrier, row 13's exact-ownership guard and ifindex 3→4 rebind, row
+  15's fail-closed crash behavior, and completes row 16 recovery plus rows 17–18
+  Forget/Flush and DisconnectAll. Final result: `MANAGED-LESHY ROUTING SUCCESS
+  (full suite): PASS`.
+- Asa reviewed the exact changes and this evidence; no regression was found in
+  the reviewed scope. This is a closure of those two checks on this overlay,
+  not a production-readiness decision.
+- Provenance: harness SHA
+  `403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e`; tagged
+  Core SHA `78ee4822f339c0e782993c99074c92e4c29bcbf538d47b5e4bf0120fb400a42a`;
+  source SHA unknown because the VM used a partial overlay. Do not count this as
+  exact-current-tree acceptance. After cleanup, Core and Leshy units were active
+  and no test network namespaces remained.
+- Stop here for review. R8A remains the roadmap cursor; bind the overlay evidence
+  to an exact full source snapshot, rerun the required gates on that identity,
+  then continue R8A residuals and R8B → R8C → P1R2 → X1R2 → native C8R.
+  Ubuntu production readiness remains open.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 

@@ -11828,3 +11828,33 @@ Both installed VM units were active after cleanup; `/` had 521 MiB free and
 `/dev/shm` had 1.1 GiB free. R8A remains current; row 16, empty-checkpoint
 coverage, exact-current-tree acceptance, remaining audit gates, and Ubuntu
 production readiness remain open.
+
+## 2026-12-08 21:25 UTC — Asa follow-up review and stop point
+
+Closed the empty-checkpoint and row-15/16 harness defects on the Ubuntu partial
+overlay. `persistRecoveryCheckpoint` now keeps zero entries as present `[]`; the
+new schema-2 generation-8 empty-checkpoint write/read unit test passed. The
+production recovery proof still requires a non-empty registry. Row 16 starts a
+fresh tagged Core from the crash checkpoint and checks both records are
+registered and active in that process, plus the exact IPv4/IPv6 kernel routes;
+it makes no DNS query.
+
+Focused Ubuntu `internal/control` tests passed. The tracked full managed-Leshy
+harness passed rows 1–18. Row 12's unfreeze barrier and row 13's exact-ownership
+guard/rebind 3→4 still pass; row 15 remains fail-closed; row 16 recovers the
+checkpoint in a new Core; rows 17–18 pass Forget/Flush and DisconnectAll. The
+final harness result is `MANAGED-LESHY ROUTING SUCCESS (full suite): PASS`.
+Asa reviewed the exact fixes and evidence and found no regression in the
+reviewed scope.
+
+Overlay provenance: `/var/tmp/kikimora-r8b-recovery-trace-20261208`; harness SHA
+`403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e`; tagged
+Core SHA `78ee4822f339c0e782993c99074c92e4c29bcbf538d47b5e4bf0120fb400a42a`;
+ready-toad SHA `1d21b0493e73e62f927d8cfca1dee8027485a40ecfe711de0efea54d2a3be2d1`;
+Leshy SHA `ab5b68411d73ca56cc14bb160e53e4fceb9fed7c1dafcdf1cef185b27014a17e`;
+routeprobe SHA `b458bc9dfbe09d5849bae695351880e8e5ce436f1f7c6699f95e674290c922bb`.
+The complete source SHA is unknown because the overlay was partial. After
+cleanup Core and Leshy units remained active and no test network namespaces
+remained. This is not exact-current-tree acceptance or Ubuntu production-ready
+evidence. Stop at this review point; next bind the run to an exact full source
+snapshot, repeat required gates there, and continue the R8A residuals.
