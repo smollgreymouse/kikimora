@@ -717,15 +717,15 @@ DNS/HTTPS behavior. The `1.1.1.1` address was a one-off direct-TUN DoH endpoint;
 system DNS was still pointed at router `192.168.1.1`, not Leshy. The full VM
 CTest matrix passed 12/12 on Qt 6.10.2; the project Qt pin remains 6.8.3.
 
-Full host `go test ./...` timed out after 600 seconds and is not a pass; full VM
-`go test ./...` remains unverified after disk pressure and the helper SSH timeout.
-The dirty worktree has no frozen candidate SHA. G2/G8 fixtures, the remaining
-exact-head R8B matrices, R8C/P1R2/X1R2/native C8R and exact 1.5.0 acceptance
-remain open. The exact candidate must still prove W6.6 install/upgrade/purge
-cleanup and all 26 W6.7 GNOME/Wayland steps. Disk is tight; remove only
-identified obsolete generated artifacts before a candidate build. A finish date
-is not supportable; estimate after G6 and the remaining R8B rows pass on one
-identified source/build.
+Historical host/VM status before the 2026-12-09 exact-source runs: host
+`go test ./...` timed out after 600 seconds, and the full VM suite was then
+unverified after disk pressure and a helper SSH timeout. This status is
+superseded by the exact-source evidence below. The dirty worktree still has no
+frozen release candidate. G2/G8 fixtures, the remaining exact-head R8B matrices,
+R8C/P1R2/X1R2/native C8R and exact 1.5.0 acceptance remain open. The exact
+candidate must still prove W6.6 install/upgrade/purge cleanup and all 26 W6.7
+GNOME/Wayland steps. A finish date is not supportable until the remaining gates
+pass on one identified source/build.
 ~~~
 
 ### Current execution plan
@@ -737,7 +737,9 @@ Latest exact-source and Ubuntu review status (2026-12-09):
 - The tracked `managed-leshy-routing-netns.sh --suite full` passed rows 1–18 on the same extracted source snapshot: `MANAGED-LESHY ROUTING SUCCESS (full suite): PASS`, exit 0. Harness SHA-256 `403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e`; captured log SHA-256 `9e95b2bbf47b221bea5b6af5a2d124ab2187b1ce1c7d6e4f97dc7c44feadde6c`. Built tagged Core SHA-256 `e592ddded11d2fd47cb41c2681f982d3869726937c54121329bbe11fa086054c`, ready-toad `19791253719fc785dae5687c7fc39353f7627da7fb8bf1878becbc8fc2d376d08`, routeprobe `f775d721691c49b1cdcbb43b4b98e8436a18b327eb9115a03ca01300fa32ffc3`, and pinned Leshy `ab5b68411d73ca56cc14bb160e53e4fceb9fed7c1dafcdf1cef185b27014a17e`.
 - Asa reviewed the `Manager.wait` fix and exact-source managed-Leshy evidence. No regression was found in that reviewed scope; rows 12–16 do not need another fix or rerun without a new change or failure. This was not a review of the entire dirty worktree: desktop/UI, packaging, platform and the rest of the large control diff remain outside the review. The live post-cleanup check found Core and Leshy active, no test netns, and the default route unchanged via `192.168.1.1`; no package, installed Core binary or VPN profile was changed.
 - R8A remains the cursor until its remaining mandatory rows are reconciled against already-recorded evidence. Continue with only missing rows on a frozen identified source snapshot; do not treat these Go and managed-Leshy results as Ubuntu production readiness. See the 2026-12-09 entries in the audit packet and execution log.
-- Asa's current-state review recommends freezing implementation here. The exact-source Go/vet/control-race and managed-Leshy PASS results remain bound to archive SHA `0b1211e1…`; this review did not verify that today's entire dirty worktree, including untracked inputs, is byte-identical to that archive and did not inspect all 110 modified tracked files. No regression was found in the previously reviewed `Manager.wait` fix; the managed-Leshy rows 12–16 do not need another run without changed inputs or a new failure. Before implementation resumes, compare current inputs to the archive manifest, then reconcile R8A assertions and run only uncovered rows. Profile-composition crash-at-each-write-boundary remains a specific coverage gap; the nine-phase retirement matrix already passed and should not be repeated absent changed inputs or failure. This is a review stop, not production readiness.
+- Input reconciliation against the Ubuntu archive SHA `0b1211e183398db920de95e241dd25131cd641a16ac4dba54dd0231f8790f470` found 872 paths and exactly three differences, all documentation; the other 869 code/test/harness inputs matched byte-for-byte. After that comparison, only `toad/internal/config/create_profiles.go` and the new `toad/internal/config/profile_undo_test.go` were overlaid on the VM. Their local/VM SHA-256 values match (`821d88a5…` and `32b94429…`). Ubuntu `go test -p=1 -count=1 -timeout=600s ./internal/config ./internal/control` passed on that two-file overlay. The earlier full Go, vet, control-race and managed-Leshy rows 1–18 remain attributed to archive `0b1211e1…`; they were not rerun or silently extended to the overlay.
+- Asa reviewed the new profile-composition crash test and recommends keeping implementation paused. Six VM crash cutpoints passed: after each of four composition file writes, after `desired.json`, and after the committed marker. Prepared recovery restored exact bytes/modes and consumed the journal; committed recovery preserved the new composition; recovery was idempotent. Asa found no correctness regression in the reviewed scope. One test-maintenance risk remains: cutpoint 5 is selected by a write counter, so a future additional transaction write could shift it before `desired.json`; when next editing the test, bind that cutpoint to the expected path. This review is scoped to the cited hook/test and manifest/evidence; it is not a review of the entire dirty worktree.
+- The manifest identity question is closed for the 872-path pre-overlay comparison. R8A remains current. Next resume with the remaining committed-marker outcome/cleanup and API/snapshot/settlement assertions, then reconcile the other uncovered R8A rows; do not repeat the nine-phase retirement matrix or broad green gates without changed inputs or a new failure. This is a review stop, not Ubuntu production readiness.
 
 Historical execution evidence snapshot (2026-12-08 02:53 UTC; superseded for
 the then-latest source tests and live state by the 04:01 continuation below):

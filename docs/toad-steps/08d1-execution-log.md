@@ -11937,3 +11937,85 @@ rerun absent changed inputs or a new failure. Next step after the pause: bind
 the current tracked and untracked worktree to the recorded archive manifest,
 reconcile mandatory R8A rows to durable assertions, and run only missing rows.
 No package, installed Core binary or VPN profile was changed during this turn.
+
+## 2026-12-09 — exact-source manifest reconciliation
+
+Compared the current repository's non-ignored tracked and untracked inputs with
+the extracted Ubuntu test source at
+`/dev/shm/kikimora-r8a-source-racefix-20261209`. The current manifest used
+`git ls-files --cached --others --exclude-standard`, excluding `.gigacode/`,
+`.handoff/`, and known unrelated root images; both manifests contain 872 paths.
+After normalizing path order, the complete diff contains exactly three content
+changes: `docs/roadmap.md`, `docs/toad-steps/08d1-execution-log.md`, and
+`docs/toad-steps/08d1-post-c709710-pre-c8r-audit-2026-11-17.md`, all updated
+after the test snapshot. There are no added or missing paths. Therefore all 869
+other inputs, including Go source, UI source, tests, acceptance harnesses,
+packaging and platform code, are byte-identical to the files from the tested
+archive SHA-256
+`0b1211e183398db920de95e241dd25131cd641a16ac4dba54dd0231f8790f470`.
+
+Host manifest SHA-256:
+`0bab5d3ed7e102ccb43487375e541ac1418708759b5082c8788043e3f4af6281`.
+Ubuntu archive manifest SHA-256:
+`70e9fac2bc05ab6df2cd00fd975dcfd85be5455b2d65ab48af0dcd3d9868d7ad`.
+The differing manifest hashes are accounted for by the three documentation
+changes above. This closes the exact-input identity check for the recorded Go,
+vet, race and managed-Leshy results; no need to rerun those same gates. No tests,
+package installs, service changes or VPN-profile changes were made for this
+read-only comparison. R8A remains current; proceed by reconciling its remaining
+mandatory test assertions and addressing only uncovered rows.
+
+## 2026-12-09 — Asa review of profile-composition crash boundaries; pause
+
+Current Git state at review: `HEAD` and `origin/master` are both
+`07c76ed3ba830b9e6d469d4933efa9a6314ed4e7`. The worktree remains broadly dirty;
+this entry does not stage or characterize unrelated source changes.
+
+The 872-path source manifest comparison recorded above found exactly three
+documentation differences from Ubuntu archive
+`0b1211e183398db920de95e241dd25131cd641a16ac4dba54dd0231f8790f470`; all other
+869 code/test/harness inputs matched. After that comparison, a two-file overlay
+was added to the existing VM source tree. Host and VM hashes matched:
+
+~~~text
+toad/internal/config/create_profiles.go
+821d88a507aacc0d86a8ad9107324174f9be1d47e2601de4a915a048d57030bc
+toad/internal/config/profile_undo_test.go
+32b94429e4dcd4d185265c3429346c8c7896f0f5049ff9c20c88dd27d3b2bcbb
+~~~
+
+The source delta adds an unexported `afterFileWrite` hook to
+`ProfileCompositionTxn`; it runs only after a successful changed-file write and
+is nil in production. The new child-process test has six crash points: after
+each of two role TOMLs, the profile registry, profile defaults, `desired.json`,
+and the durable committed marker. Ubuntu command:
+
+~~~bash
+cd /dev/shm/kikimora-r8a-source-racefix-20261209/toad && \
+  go test -p=1 -count=1 -timeout=600s ./internal/config ./internal/control
+~~~
+
+Result: PASS (`internal/config` 0.054s; `internal/control` 56.578s). Prepared
+recovery restores exact bytes and modes at cutpoints 1–5, consumes the journal
+and is idempotent on a second recovery; the committed cutpoint preserves the new
+composition and also consumes the journal. This is a targeted package run on the
+two-file overlay. The full Go, vet, control-race and managed-Leshy rows 1–18
+remain evidence for the preceding archive; they were not repeated or promoted
+to a blanket current-tree claim.
+
+Asa reviewed the hook and test windows at
+`create_profiles.go:347-372` and `profile_undo_test.go:133-233`, with assertions
+at `profile_undo_test.go:249-292`. Asa found no correctness regression in that
+scope and recommends pausing implementation. Test-maintenance note: the current
+matrix chooses cutpoints using a write count; if another transaction file is
+added, boundary 5 could move ahead of `desired.json`. On the next test edit,
+assert the four expected write paths and key the desired-state/marker cutpoints
+to their explicit paths. No code change was made during the review stop.
+
+R8A remains the cursor; Ubuntu production readiness is not established. The
+profile-composition prepared crash boundaries now have focused VM evidence, but
+committed-marker write outcomes, cleanup retry, API/runtime-snapshot/settlement
+consistency and the other uncovered R8A assertions remain open. Resume only with
+those uncovered rows; do not repeat the nine-phase retirement matrix or broad
+green gates without changed inputs or a new failure. Asa's review did not inspect
+the entire dirty worktree and is not repository-wide regression approval.
