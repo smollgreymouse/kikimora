@@ -403,6 +403,39 @@ Source continuation (2026-12-08 18:25 UTC; existing Ubuntu VM `.51`):
   profile-journal, tunnel-lifecycle, or desired/default-route consistency gates;
   Ubuntu production readiness is not established.
 
+Source continuation and Asa review (2026-12-08 19:07 UTC; existing Ubuntu VM
+`.51`):
+
+- The v17 change moved replacement authorization past endpoint preparation. The
+  focused managed-process-exit regressions and full `internal/control` plus
+  `internal/core` Go package runs passed on the Ubuntu VM. The full tracked
+  managed-Leshy harness again passed rows 1, 1b and 2–11. Row 12 now gets past
+  the prior pre-launch failure and starts the replacement, but fails while
+  waiting at `unfreeze-selected`; diagnostics report
+  `selected-route freeze ownership changed before admission reopened`. Rows
+  12–13 remain open.
+- Asa's independent review found that the error identifies a failed final
+  admission transition, not which predicate failed. `UnfreezeSelected` calls
+  `Unfreeze`, which is intentionally a no-op while the recovery reservation
+  owns the freeze; `finalizeManagedRecovery` then checks recovery generation and
+  `finalizeRecovery` ownership/proof fences. Do not weaken these checks from the
+  generic error alone. The next step is a single tagged-build trace from
+  `transferRecoveryFreeze` through restore/observe/unfreeze and finalization,
+  recording reservation token/revision, frozen state, route/publication
+  generations, and the first rejected predicate.
+- Host and VM hashes match for the changed replacement/control files, selected
+  route/finalization files, recovery barrier, focused regression test, and tracked
+  harness. The VM tree is still a partial overlay and the harness source SHA is
+  `unknown`; this does not establish a complete current-tree or release-candidate
+  identity. Earlier PASS results remain valid for the tested v17 build only.
+- Post-run services are active, the LAN default route is unchanged, and no test
+  network namespace remains. The root filesystem is 97% used with 555 MiB free.
+  No package, VPN profile, service configuration, or system configuration was
+  changed.
+- R8A remains the cursor. The profile-journal, tunnel-lifecycle, desired/default
+  consistency, and exact-current-tree acceptance gates remain open. Ubuntu
+  production readiness is not established.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 

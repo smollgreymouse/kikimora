@@ -3466,3 +3466,71 @@ python3 scripts/lab/vm.py run ubuntu --sudo "bash /var/tmp/kikimora-r8b-recovery
   active; the default route was `via 192.168.1.1 dev enp0s3`; `ip netns list`
   returned no test namespace. No package or VPN profile was changed. The roadmap
   cursor remains R8A and Ubuntu production readiness is not established.
+
+### 2026-12-08 19:07 UTC — v17 replacement recovery review on Ubuntu `.51`
+
+- The canonical helper still returns the documented Ubuntu fallback `.74`; all
+  guest commands below used explicit `--host 192.168.1.51` and reached
+  `ubuntu2604` as `greymouse`. The tested source tree was the existing partial,
+  dirty overlay `/var/tmp/kikimora-r8b-recovery-trace-20261208`; its whole-tree
+  identity is not proven and the harness reported `source SHA: unknown`.
+- Host/VM SHA-256 values match for each source below:
+
+~~~text
+toad/internal/control/control.go                                  6518d00002eade90475d6f5bee4ecfcc33907a1907bb6d55bd9d592af938a1ea
+toad/internal/control/recovery_driver.go                          45137c8e151ea22a8711c06323ef619946a62994a904f8fde1b8303882d0c943
+toad/internal/control/managed_process_exit_quiesce.go              e91b40e55a5a8aab0f546c1469b9f600e9d22b7d9c865d766987ccda5604a669
+toad/internal/control/managed_process_exit_quiesce_test.go         8eff53b55b05f88e911d50121738fc8d333f3e0ceca447b8209605ec8b747acc
+toad/internal/control/selected_routes.go                           106cf8caaf0361bf66bb475b82878a5fc519ffcea777ecf31fdc2b3a6836d9c9
+toad/internal/control/selected_reconcile_support.go                17590af26b2b892b43ec5df675eb801a07246be9625216f6bcae88b7693480aa
+toad/internal/core/recovery_runner.go                              5d60e778beafe1ae36edee6660f3675e858b9e344ebcb87ab8c091b82694437d
+toad/internal/core/recovery_barrier_testbuild.go                    943860e3f7dca28f5a559a716bd9189b10012a1f83114cd1bc0c20d66039fadf
+linux/tests/toad/managed-leshy-routing-netns.sh                    d0b84e765854c7637bb38ebdb8e1d1b583cbf3fb729067a9250549ecea2c8b8d
+~~~
+
+- Focused VM test command:
+
+~~~text
+GOCACHE=/dev/shm/kikimora-r8a-go-cache-v17 TMPDIR=/dev/shm \
+  go -C /var/tmp/kikimora-r8b-recovery-trace-20261208/toad test -count=1 ./internal/control \
+  -run 'TestRecoveryDriverQuiesce|TestManagedProcessExitRecoveryStopsForUnacceptedExit|TestManagedStartRetryCannotWriteEndpointOrLaunchWithoutCurrentExitProof|TestManagedReplacementConsumesGrantAfterEndpointProofBeforeGenerationStart|TestManagedReplacementTransientPreparationUsesNextProofRevision|TestManagedReplacementDoesNotLaunchAfterEpochChangeOrDisconnect'
+~~~
+
+  Passed. Then
+  `GOCACHE=/dev/shm/kikimora-r8a-go-cache-v17 TMPDIR=/dev/shm go -C /var/tmp/kikimora-r8b-recovery-trace-20261208/toad test -p=1 ./internal/control ./internal/core -count=1`
+  passed both packages on the VM.
+- Built on the VM with `kikimora_test_failpoints`: tagged Core SHA-256
+  `38b5f258165d5c515673c1688f1dc8c5b8c39c852ea27ea3de2341f134a426b6`, ready-toad
+  `1d21b0493e73e62f927d8cfca1dee8027485a40ecfe711de0efea54d2a3be2d1`, routeprobe
+  `b458bc9dfbe09d5849bae695351880e8e5ce436f1f7c6699f95e674290c922bb`, pinned
+  Leshy `/usr/local/bin/leshy` `ab5b68411d73ca56cc14bb160e53e4fceb9fed7c1dafcdf1cef185b27014a17e`.
+- Full tracked harness command:
+
+~~~text
+python3 scripts/lab/vm.py run ubuntu --sudo "bash /var/tmp/kikimora-r8b-recovery-trace-20261208/linux/tests/toad/managed-leshy-routing-netns.sh --core /dev/shm/kikimora-r8a-core-v17 --core-failpoints /dev/shm/kikimora-r8a-core-v17 --ready-toad /dev/shm/kikimora-r8a-ready-toad-v17 --leshy /usr/local/bin/leshy --routeprobe /dev/shm/kikimora-r8a-routeprobe-v17 --suite full" --host 192.168.1.51
+~~~
+
+  Rows 1, 1b, and 2–11 passed. Unlike v16, row 12 passed start preparation and
+  replacement launch. The run then failed at the `unfreeze-selected` barrier:
+  `recovery did not stop at unfreeze-selected`; diagnostics surfaced
+  `selected-route freeze ownership changed before admission reopened`. Row 12/13
+  and full acceptance remain open. The product snapshot showed Core Ready,
+  aggregate Recovering, two selected routes active, no parks, and endpoint proof
+  ready.
+- Asa's independent review: this generic error does not identify which final
+  predicate failed. `UnfreezeSelected` calls `Unfreeze`, which intentionally does
+  nothing while the reservation owns the freeze; `finalizeManagedRecovery` checks
+  `nextRecoveryGeneration` and then `finalizeRecovery`, which rechecks reservation
+  ownership, generation, quarantine, pending proof, in-flight work, and process
+  exit fence. Do not weaken those checks. Next, trace one reservation on one
+  identified tagged build from `transferRecoveryFreeze` through
+  `RestoreSelected`/`ObserveRestore`, `UnfreezeSelected`,
+  `nextRecoveryGeneration`, and `finalizeRecovery`; capture token/revision,
+  frozen state, route/publication generations, and the first rejected predicate.
+  Asa did not request another architecture decision. No code change was made
+  after this review.
+- Post-run services `kikimora-core`, `leshy`, and `kikimora-leshy-dns` are active;
+  default route remains via `192.168.1.1 dev enp0s3`; `ip netns list` is empty.
+  Root disk is 97% used with 555 MiB free. No package, VPN profile, service, or
+  system configuration was changed. The roadmap cursor remains R8A; Ubuntu
+  production readiness is not established.
