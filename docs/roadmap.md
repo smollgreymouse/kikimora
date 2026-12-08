@@ -286,7 +286,7 @@ decision is now known (`permit-absent`); the reason route authority never
 finishes is still open.
 ~~~
 
-Current continuation status (2026-12-08 09:22 UTC; existing Ubuntu VM `.51`):
+Current continuation status (2026-12-08 15:15 UTC; existing Ubuntu VM `.51`):
 
 - The canonical helper verified `ubuntu2604` at `192.168.1.51` (`enp0s3`). Core,
   Leshy and `kikimora-leshy-dns.service` are active. Core is Ready, aggregate is
@@ -308,6 +308,21 @@ Current continuation status (2026-12-08 09:22 UTC; existing Ubuntu VM `.51`):
   OpenConnect G2 awaits the operator password; AmneziaWG G6/G7 still lack the
   live handshake and tunnel-bound DNS/HTTPS proof. No VPN configuration was
   changed during this check.
+- At 15:15 UTC the live package still reads `1.4.0+diag.20261207.12`; `kk status`
+  reports Core Ready, aggregate Recovering, and `fra-amnwg` awaiting an AWG2
+  handshake. The root filesystem has 627 MiB free (96%). The unit run below
+  operated only on the source snapshot and did not install a package or alter
+  VPN/service state.
+- R8B process-exit recovery now replays underlay changes under the same managed
+  reservation: an unusable epoch keeps the restart authority parked, the next
+  usable epoch advances one attempt revision, and endpoint proof precedes
+  transport start. An explicit Disconnect revokes deferred restart authority;
+  `recoveryPendingEpoch` clears only after selected-route and publication proof.
+  Three focused control tests and the complete `internal/control` and
+  `internal/core` unit packages passed on `.51`. The VM test tree was an existing
+  dirty snapshot with only these two files refreshed (SHA-256 values recorded in
+  `09g-execution-log.md`), so this is not a full-tree source archive or a clean
+  release identity. A full-source exact-head matrix rerun remains open.
 
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
@@ -741,8 +756,11 @@ as historical run records:
    `docs/toad-steps/09g-execution-log.md`. Remaining acceptance includes G2
    sibling isolation with the real OpenConnect role, G6/G7 on the exact installed
    candidate, and any remaining failure/restart/leak rows required by the R8B
-   matrix. Capture kernel, registry, checkpoint, publication, DNS and egress
-   evidence on the frozen candidate.
+   matrix. The 2026-12-08 15:15 VM continuation adds passing focused process-exit
+    underlay-replay/Disconnect regressions and full `internal/control` plus
+    `internal/core` unit packages on an identified two-file dirty-snapshot overlay;
+    it does not replace the exact full-source matrix. Capture kernel, registry,
+    checkpoint, publication, DNS and egress evidence on the frozen candidate.
 5. **R8C:** Complete the native PC8C/C8R phase matrix with exact source,
    harness, MSI, failpoint-core and pinned-Leshy identities.
 6. **P1R2:** Rebuild and recheck integrated Linux/Windows artifacts and package

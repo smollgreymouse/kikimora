@@ -3299,3 +3299,44 @@ because VM `sudo` authentication is currently rejected.
 - No package lifecycle or destructive purge was run. The latest candidate is
   unavailable, so W6.6/W6.7 remain unrun. The VM's real OpenConnect password is
   still pending; no VPN profile or configuration was changed.
+
+### 2026-12-08 15:15 UTC — R8B process-exit underlay replay on Ubuntu `.51`
+
+- The canonical helper still discovers the stale `.74` fallback. With explicit
+  `--host 192.168.1.51`, it connected as `greymouse` to the existing
+  `ubuntu2604` VM. VM root had 627 MiB free (96% used).
+- Refreshed only `control.go` and `managed_retry_test.go` in the existing dirty
+  source tree at `/var/tmp/kikimora-r8b-recovery-trace-20261208`. Their local and
+  VM SHA-256 values match: `control.go`
+  `c10fd18d31996ac5d35dc10b826e8d32fe9ef24855c35407b78b4219a902571d`;
+  `managed_retry_test.go`
+  `d82132b9691f3c8f82027afaa956ebeb1a6360e0b48e90a7c0e65941971ed76e`.
+  This is a two-file overlay on the existing dirty tree, not a complete source
+  archive or clean Git identity.
+- The focused Ubuntu unit run passed:
+  `TestWaitDuringManagedValidationFencesAdmissionAndUpgradesSameReservation`,
+  `TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay`, and
+  `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay`.
+  The full Ubuntu unit runs then passed:
+  `go test -p=1 ./internal/control ./internal/core -count=1`
+  (`internal/control` 55.970s; `internal/core` 0.027s). The first full run had
+  exposed a handoff regression: a pending process-exit action still had the
+  prior Validate action when the worker released. The replay now accepts that
+  serialized pending exit, retains `ActionRestartToad` while waiting on an
+  unusable underlay, and advances the same reservation only when a usable newer
+  epoch is available.
+- Regression assertions cover endpoint proof before transport, one revision
+  increment on replay, rejection of the old attempt's commit authority, and
+  Disconnect both while replay is in flight and before the handoff. Successful
+  final route/publication proof is now the only point that clears the pending
+  recovery epoch.
+- Live readback after tests: package remains
+  `1.4.0+diag.20261207.12`; Core is Ready, aggregate Recovering, and
+  `fra-amnwg` awaits an AWG2 handshake. Tests ran from `/var/tmp` and did not
+  install/uninstall packages or change the real VPN profile, service state, or
+  system configuration.
+- This verifies a bounded source overlay only. R8B exact-head fault/restart/leak
+  matrices, real OpenConnect G2 (password still pending), AmneziaWG G6/G7
+  handshake and tunnel-bound DNS/HTTPS, exact 1.5.0 candidate W6.6/W6.7, then
+  R8C/P1R2/X1R2/native C8R remain open. Ubuntu production readiness is not
+  confirmed.
