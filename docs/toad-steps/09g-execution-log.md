@@ -2820,3 +2820,66 @@ system DNS is not using Leshy, G2 still awaits the real OpenConnect password,
 and the exact source candidate, remaining R8B fault/restart/leak gates, W6.6
 package lifecycle, and W6.7 installed desktop journey remain open. Ubuntu
 production readiness is not confirmed.
+
+### 2026-12-08 — post-ConnectAll race, interop and UI continuation
+
+The current dirty source tree was copied to
+`/var/tmp/kikimora-r8b-source-v2-20261208` and tested on the existing Ubuntu
+VM. Local and VM source hashes matched for `control.go`
+(`5516f1cb3c94eba1eea2d5d20bbf7159a80888748b0eba4130ddea6fe3f175ee`),
+`control_test.go`
+(`d89fd225c10e42a9fad235e8028df69ff063489db6f5776046bc4aecc7683da5`),
+`profile_switch.go`
+(`5598934e90117935dbf1fcab033fdbdcfc53f033563f9df1dc17034fc298d312`), and
+`linux/tests/toad/openconnect-interop.sh`
+(`1a937ffd97475431b8411eca80aa7d176c59095a699cb8b647e9a181fae6585f`). This
+identifies the tested source files; it is still a dirty source snapshot, not a
+release commit or candidate artifact.
+
+The first VM `gofmt -d` check found excess indentation in the ConnectAll
+all-off branch. The whitespace-only correction was uploaded to the same scratch
+source tree; `gofmt -d` then produced no diff and the focused
+`TestConnectAllStartsDesiredRolesFromAllOffTransition` passed on `.51`. The
+full-suite, vet, race and interop evidence above predates only this formatting
+correction; no logic changed after those passes.
+
+Post-fix Go evidence:
+
+- `go test -timeout=10m ./...` passed. Log SHA-256:
+  `e33fdff1982c25487c048696bf0afbb51f69d5a5d3375864cecb182edbe6deea`.
+- `go test -race -p=1 -count=1 -timeout=600s ./internal/control` passed in
+  88.450s. Log SHA-256:
+  `782f5d4a4788557f028b47f803ab8460d221b8c9de77c4d08bc13a260914872b`.
+- `go vet -p=1 ./...` passed with empty output (SHA-256
+  `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
+- The tracked synthetic OpenConnect interop test passed with local `ocserv`; it
+  proves the harnessed managed-role path and underlay recovery, not connectivity
+  to `ve.ad-tech.ru`. Log SHA-256:
+  `2911187e374d0d7837fad6198e5055220e6c9e704133b06e2a936fce0ec40259`.
+
+On VM Qt 6.10.2, the desktop build passed (log SHA-256
+`0b7acfa8359a2fcf9f9fb5068f4be44a199f3cce6b6d0fa23ec060ad0d1f404e`). The
+required UI runner passed all 11 suites with zero skips, including the DPR2
+accessibility run (log SHA-256
+`d4b97d28c70c505157de56d8a38c624f7feeb914838938cf5f1ff1957190f4a2`). The
+separate `ui-visual-state` run as `greymouse` passed 11/11 (log SHA-256
+`4a56593b655b9ee67a81f01f63c1a9952f02c18ef7ef74b69ba14c18e1a83a2c`). The
+root-owned aggregate CTest run was 11/12: its visual-state target disagreed with
+two goldens under root rendering. The normal-user rerun of that target passed;
+the aggregate root result is not recorded as fully green. Qt remains pinned at
+6.8.3; this run records only the operator-accepted 6.10.2 SDK risk.
+
+After the tests, exact temporary build/cache outputs in `/tmp` were removed.
+Live VM recheck: `kikimora-core.service` and `leshy.service` active, default
+route via `192.168.1.1` on `enp0s3`, no test network namespaces, package still
+`1.4.0+diag.20261207.12`. `/tmp` has 1.2 GiB free; `/` remains 97% used with
+441 MiB free. No package install/purge, profile upload, or protected profile
+change was made.
+
+OpenConnect G2 remains pending the operator's password; no empty-password
+attempt was made. Synthetic interop does not close G2. Live AWG still has no
+inbound handshake in the last recorded capture, so G6/G7 tunnel and system-DNS
+proof remain open. No exact 1.5.0 candidate is installed; candidate-specific
+W6.6 and W6.7, remaining exact-candidate R8B rows, R8C/P1R2/X1R2/native C8R,
+and Windows/workstation/publication acceptance remain open. Ubuntu production
+readiness is not confirmed.

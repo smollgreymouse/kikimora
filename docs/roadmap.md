@@ -437,8 +437,25 @@ identified source/build.
 
 ### Current execution plan
 
-Execution evidence snapshot (2026-12-07 05:16 UTC; current gate scope is updated
-in the ordered plan below):
+Execution evidence snapshot (2026-12-08 02:53 UTC; the earlier 01:09 source
+snapshot and older 2026-12-07 live observations remain historical where they
+conflict):
+
+Current exact-source and live-VM status:
+
+- The earlier 01:09 source archive was `b5aa85de2748b07737f8bf2f92268084bc6a99e42f671704e81d360bb2f3a50e`, based on `0b533db06a3dd1247846a5b05b59969917d36d28` and pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. It was a dirty-worktree source snapshot, not a clean release commit.
+- On Ubuntu `.51`, `go test -p=1 -count=1 -timeout=600s ./...` and `go vet -p=1 ./...` passed against that earlier snapshot. The test log SHA-256 is `631e220d5e9145a1eed28395b2728cd40afb2d0914eda8a5f5f7e73f8423676d`; the vet log is empty (SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`). A first parallel `-p=2` run stopped at tmpfs quota errors while linking; the sequential rerun passed.
+- That earlier snapshot's `selected-routes-netns.sh` passed on the Ubuntu kernel (harness SHA-256 `a3b95faec04048d5f319f67c74ce230b9e924c8f0f0576776a144eab3f3817d6`). The mode-transition matrix passed 27/27, G4 actual-reboot matrix passed 7/7, D1-D18 passed 19/19, and packaged Core start-limit v6 passed without installing the candidate. Start-limit evidence is `/var/tmp/kikimora-r8b-core-startlimit-20261208-v6/run.log` (SHA-256 `2fb8b0361b0a16b6df0ded25c296b3c14ae0b11473f52d6781faf38532676f50`); five unique Core invocations were recorded in each case and systemd denied the sixth start.
+- The built diagnostic `.deb` is version `1.4.0`, SHA-256 `7ef4bc82f155ea6b0854c404cd97e00214642b32b977416ba31cac9f4363ed48`. The VM still has `1.4.0+diag.20261207.12`; its build info points to source base `28ea40a4cd1f87f54117f95208058a438e2f4eff` and snapshot `cccb7c04c534c76a255ca8d0dbcc36726a09676766a742dc7712ed90dd8863f8`, and its Core binary hash differs from the candidate. Do not install or downgrade to this `.deb` as if it were the exact candidate.
+- Read-only GitHub release lookup at 02:53 UTC still returns `1.4.0`; remote `refs/tags/1.5.0` is absent. `packaging/common/version.sh` reads `VERSION` directly and the Linux builder has no supported version override. Per Asa's decision, do not repack or downgrade to force an upgradeable diagnostic version; leave installed-package acceptance open until an appropriate exact candidate exists.
+- Latest live read at 02:53 UTC: Core Ready, aggregate Recovering, and `fra-amnwg` Recovering while awaiting an AWG2 handshake; Core and Leshy services are active. System DNS is still `192.168.1.1` and `fe80::1` on `enp0s3`; `kk-fra-amnwg` has no DNS scope, and the default route is through the LAN router. No test network namespace remained. The last recorded protected `/etc/kikimora` tree hash was `5baa539f4da37199896f9409deafdacc2a65e80f59577d48d48e0a7de2c503e0`; this continuation did not intentionally modify that tree.
+- G2 is still open pending the operator's OpenConnect password. No empty-password attempt was made. G6/G7 tunnel and DNS/egress proof still need a live AWG handshake and the exact installed candidate; this run does not close either gate.
+- After the ConnectAll all-off fix, the current dirty source tree was retested from `/var/tmp/kikimora-r8b-source-v2-20261208` on `.51`. The local and VM copies match for `control.go` (`5516f1cb3c94eba1eea2d5d20bbf7159a80888748b0eba4130ddea6fe3f175ee`), `control_test.go` (`d89fd225c10e42a9fad235e8028df69ff063489db6f5776046bc4aecc7683da5`), `profile_switch.go` (`5598934e90117935dbf1fcab033fdbdcfc53f033563f9df1dc17034fc298d312`), and the OpenConnect interop harness (`1a937ffd97475431b8411eca80aa7d176c59095a699cb8b647e9a181fae6585f`). Full Go tests, `go vet`, `go test -race ./internal/control`, and the synthetic OpenConnect interop harness passed before a gofmt-only indentation correction; after that correction `gofmt -d` was clean and the focused ConnectAll regression passed. These remain dirty-source checks, not candidate acceptance.
+- Qt 6.10.2 build passed. The required UI runner passed all 11 suites with zero skips, including the DPR2 accessibility run; `ui-visual-state` passed 11/11 as `greymouse`. The separate root-owned aggregate CTest run was 11/12 because root rendering differed from two visual goldens; its normal-user rerun passed. The accepted VM SDK risk remains recorded and the project Qt pin remains 6.8.3.
+- Removed only the completed tests' exact `/tmp` build/cache paths. The installed package remains `1.4.0+diag.20261207.12`; `/tmp` has 1.2 GiB free and the root filesystem remains at 97% with 441 MiB free. No package install/purge or protected-profile change was performed.
+
+The following bullets record earlier 2026-12-07 evidence and remain useful only
+as historical run records:
 
 - The installed diagnostic package was `1.4.0+diag.20261206.9`. Its tracked
   single-role G6 and G7 fixture checks passed. At that time G2 still needed a
@@ -582,12 +599,18 @@ in the ordered plan below):
    External system-wide VPN handoff is outside current R8B and Ubuntu 1.5.0
    acceptance. Rerun G6/G7 on the exact source candidate and capture all route,
    checkpoint, DNS, egress and restart-count evidence.
-4. **Finish the exact-head R8B matrix.** Run remaining failure-injection,
-   serialization, restart/reboot and leak rows on `.51`. D1-D18 already passed
-   on the recorded source snapshot, but must be repeated on the final exact
-   source SHA. G4 passed on the recorded snapshot; rerun it only if the exact
-   source or packaged units change. Capture kernel, registry, checkpoint,
-   publication, DNS and egress evidence for the final source.
+4. **Finish the exact-head R8B matrix.** The previously recorded snapshot passed
+   D1-D18 (19/19), the 27-case mode-transition matrix, G4 (7/7), the selected-
+   routes netns test, packaged Core start-limit v6, full Go tests and `go vet`.
+   Keep those results tied to snapshot `b5aa85de…`; they are not final release
+   evidence because the worktree is dirty. Post-ConnectAll full Go tests, control
+   race, vet, synthetic OpenConnect interop and Qt 6.10.2 UI checks also passed on
+   the current dirty source tree; hashes and per-run limitations are in
+   `docs/toad-steps/09g-execution-log.md`. Remaining acceptance includes G2
+   sibling isolation with the real OpenConnect role, G6/G7 on the exact installed
+   candidate, and any remaining failure/restart/leak rows required by the R8B
+   matrix. Capture kernel, registry, checkpoint, publication, DNS and egress
+   evidence on the frozen candidate.
 5. **R8C:** Complete the native PC8C/C8R phase matrix with exact source,
    harness, MSI, failpoint-core and pinned-Leshy identities.
 6. **P1R2:** Rebuild and recheck integrated Linux/Windows artifacts and package
@@ -597,12 +620,15 @@ in the ordered plan below):
 8. **Native C8R:** Run after R8A, R8B, R8C, P1R2 and X1R2 pass on the same
    corrected source SHA.
 9. **Ubuntu 1.5.0 candidate acceptance:** Freeze the exact candidate from
-   GitHub or build a clean frozen source SHA on `.51`; diagnostic `.5` is not a
-   candidate. Check disk and remove only exact obsolete generated artifacts.
-   On identical candidate bytes, run W6.6 install/upgrade and package-owned purge
-   cleanup while preserving the real profile/operator data, then all 26 W6.7
-   installed GNOME/Wayland steps. Keep Qt pinned at 6.8.3; test with the
-   operator-accepted VM Qt 6.10.2 and record that SDK risk.
+   GitHub or build a clean frozen source SHA on `.51`; the latest GitHub release
+   is 1.4.0, and the diagnostic `.deb` from snapshot `b5aa85de…` is not a
+   release candidate. Keep the installed `.12` package in place until an
+   upgradeable package built through the supported version path is available.
+   Check disk and remove only exact obsolete generated artifacts. On identical
+   candidate bytes, run W6.6 install/upgrade and package-owned purge cleanup while
+   preserving the real profile/operator data, then all 26 W6.7 installed
+   GNOME/Wayland steps. Keep Qt pinned at 6.8.3; test with the operator-accepted
+   VM Qt 6.10.2 and record that SDK risk.
 
     This closes Ubuntu VM acceptance only. Full 1.5.0 release closure also needs
    W6.8 Windows regressions, W6.9 operator-workstation canary and W6.10
