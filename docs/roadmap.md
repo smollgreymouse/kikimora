@@ -471,7 +471,7 @@ Previous continuation (2026-12-08 04:51 UTC, existing Ubuntu VM `.51`):
 - The live VM remains Core Ready with `fra-amnwg` Recovering while awaiting an AWG2 handshake. System DNS remains deliberately disabled, so the resolver/default route use router `192.168.1.1`; no Leshy DNS interface is active. No test namespaces remain.
 - R8B is still open for live managed-role coexistence and installed-candidate recovery/DNS/egress acceptance. No upgradeable 1.5.0 candidate exists, so W6.6/W6.7 remain open; R8C/P1R2/X1R2/native C8R and the later Windows/workstation/publication gates remain downstream. Ubuntu production readiness is not confirmed.
 
-Latest acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
+Acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
 
 - Tested the exact dirty source archive recorded below (`a720a8957834460b66cdeba4704dc12894185310379ed30408c249092869f7e0`; base `188a86faeb8172da7b7e045dd0ffa413f745bfc8`, pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`). Mode-transition crash matrix passed 27/27, managed dual-profile D1-D18 passed, and the seven actual G4 VM reboot boundaries passed. Staging and diagnostic release packaging tests passed.
 - The packaged Core start-limit harness passed both cases: five consecutive failed starts were rate-limited, and one successful activation followed by four failures was also rate-limited at the sixth start. The transient unit ended `Result=success`; configuration, resolver, default-route and service snapshots were identical before and after. The test-only `1.4.0` diagnostic `.deb` was not installed. Logs and hashes are in `docs/toad-steps/09g-execution-log.md` and `/var/tmp/kikimora-r8b-start-limit-20261208`.
@@ -479,7 +479,7 @@ Latest acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
 - Removed only the completed run's generated `/var/tmp/kikimora-r8b-scope-fixed-dist` package outputs and `/var/tmp/kikimora-r8b-scope-fixed-bin` test binaries after recording their hashes; source snapshot and logs remain. Root has 573 MiB free and `/tmp` 1.7 GiB free.
 - G2 still needs the operator's OpenConnect password and live managed-role coexistence/sibling-isolation proof. G6/G7 still need an AWG handshake and tunnel-bound DNS/HTTPS proof. No exact 1.5.0 candidate is available, so W6.6 install/upgrade/purge and W6.7 GNOME/Wayland acceptance remain open. R8B is not complete; R8C/P1R2/X1R2/native C8R and later Windows/workstation/publication acceptance remain downstream. Ubuntu production readiness is not confirmed. External-client handoff remains deferred future scope.
 
-### Current read-only audit (2026-12-08 06:01 UTC)
+### Read-only audit (2026-12-08 06:01 UTC)
 
 - The canonical helper still discovers the documented `.74` fallback; SSH works
   when explicitly directed to `192.168.1.51` as `greymouse`. `kk status` reports
