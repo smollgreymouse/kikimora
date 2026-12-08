@@ -3110,3 +3110,29 @@ gate. Ubuntu production readiness is not confirmed.
   the missing 1.5.0 candidate and must be implemented before W6.7 can pass.
 - A fresh read-only remote lookup found no `1.5.0` tag. The source worktree is
   still dirty; no candidate was built, installed, or published in this audit.
+
+### 2026-12-08 06:17 UTC — W6.7 synthetic AWG topology decision
+
+Asa confirmed that W6.7 may use local synthetic AWG reference peers; it does not
+require a second real provider profile. The installed candidate, Core, GUI, and
+GNOME/Wayland session stay in the normal `.51` environment. Only the two
+independent reference peers belong in dedicated network namespaces, connected to
+the VM through isolated veth pairs. Profiles A and B are imported and switched
+through the GUI. A controlled test destination must resolve to the same address
+through both tunnels, while peer responders return distinct identities. Verify
+the response, selected-route checkpoint, kernel route, absence of a direct-path
+window, and unchanged LAN default/SSH route; fixture traffic must not reach an
+external network.
+
+For post-reboot checks, recreate peers from a protected synthetic fixture
+manifest. Teardown must remove only fixture objects and verify no fixture
+interfaces, routes, rules, or DNS settings remain. Retain the protected real
+profile backup through the journey and post-reboot checks. Asa's decision does
+not close live OpenConnect G2 or real AmneziaWG G6/G7 acceptance.
+
+The tracked VM wrapper now refuses fresh-state cleanup unless the protected
+recovery directory exists and is not a symlink. The updated wrapper was uploaded
+to `.51`; `bash -n` and ShellCheck passed, and the directory passed the
+metadata-only `test -d` / `test ! -L` checks without reading its contents. No
+candidate install, profile access, or privileged fixture setup was attempted
+because VM `sudo` authentication is currently rejected.

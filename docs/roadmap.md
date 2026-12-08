@@ -498,6 +498,28 @@ Latest acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
   role, restart, reboot, autostart, and DisconnectAll journey. That harness must
   be completed before W6.7 can run or pass.
 
+### W6.7 fixture decision (Asa, 2026-12-08 06:17 UTC)
+
+- A local AWG reference peer is acceptable for W6.7; a second real provider
+  profile is not required. Keep the candidate package, Core, GUI, and GNOME/Wayland
+  session in the normal VM environment. Put only two independent reference peers
+  in dedicated network namespaces connected through isolated veth pairs.
+- Import profiles A and B through the GUI with the same selected destination
+  address and distinct peer responders. After each switch, verify the responder,
+  selected-route checkpoint, and kernel route; capture that no direct-path window
+  occurred. Keep the LAN default and SSH route unchanged and send no fixture
+  traffic to external networks.
+- Recreate reference peers after reboot from a protected synthetic fixture
+  manifest. At teardown, remove only fixture objects and verify no fixture
+  interfaces, routes, rules, or DNS settings remain. Keep the real profile backup
+  until the journey and post-reboot checks finish.
+- The VM wrapper now checks that the protected recovery directory exists and is
+  not a symlink before destructive fresh-state cleanup. The changed wrapper's
+  `bash -n` and ShellCheck checks passed on `.51`, and the protected directory
+  passed the same metadata-only existence/non-symlink check there. Full W6.7
+  driver/fixture work and candidate execution remain open. Real OpenConnect G2
+  and AmneziaWG G6/G7 acceptance stay separate.
+
 The following bullets record earlier 2026-12-07 evidence and remain useful only
 as historical run records:
 
