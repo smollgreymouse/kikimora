@@ -11652,3 +11652,39 @@ VM; `du -sh` then reported 12 KB. `df -B1 /` reported 1,177,927,680 bytes free
 (93% used). This only cleared regenerable Go build cache; no source, profile or
 test-result directories were removed. The installed package and services were
 not changed by this cleanup.
+
+## 2026-12-08 05:36 UTC — R8B exact-source gates and start-limit cleanup
+
+Continuation on the existing Ubuntu VM at `192.168.1.51` using
+`scripts/lab/vm.py --host`; canonical discovery still selects fallback `.74`.
+The source archive SHA-256 was
+`a720a8957834460b66cdeba4704dc12894185310379ed30408c249092869f7e0`, based on
+`188a86faeb8172da7b7e045dd0ffa413f745bfc8` and pinned Leshy
+`b87fea8d0145f9c5261b9854f8af2ac659fc0695`. It is a dirty diagnostic source
+snapshot, not a release candidate.
+
+On that source, the mode-transition crash matrix passed 27/27, managed dual
+profile D1-D18 passed against the pinned Leshy, and G4 passed all seven actual
+VM reboot boundaries. Staging and diagnostic release packaging passed. The
+tracked packaged-Core start-limit harness passed both failure-only and
+success-plus-failures cases, denying each sixth start. The temporary diagnostic
+`1.4.0` package was not installed; its SHA-256 was
+`e6224a21aaf785fb51f4da67e1c6c774e532e544fe20fa82ef6bf8b6f94ca74b`. The
+transient unit completed successfully, and pre/post configuration, resolver,
+default-route, services and DNS snapshots were identical. Full evidence and
+log hashes are in `docs/toad-steps/09g-execution-log.md`.
+
+Removed only the completed diagnostic package output and the exact generated
+test-binary directory after recording their hashes; retained the source
+snapshot and test evidence. Root free space is 573 MiB; `/tmp` has 1.7 GiB
+free. The installed package remains `1.4.0+diag.20261207.12`; no package or VPN
+profile was changed.
+
+Live Core is Ready, but aggregate state and `fra-amnwg` are Recovering while
+awaiting an AWG2 handshake. Core, Leshy and the Leshy DNS owner units are active;
+system DNS mode is disabled and no Leshy DNS interface is active. G2 still
+needs the real OpenConnect password and live managed-role coexistence proof;
+G6/G7 still need a working AWG handshake and tunnel-bound DNS/HTTPS proof. No
+exact 1.5.0 candidate exists, so W6.6/W6.7 remain open. R8B, R8C/P1R2/X1R2 and
+later native C8R/platform gates remain incomplete; Ubuntu production readiness
+is not confirmed. External-client handoff remains deferred future scope.

@@ -365,10 +365,11 @@ Latest exact readbacks show route authority ready, healthy role validation,
 G6 passed on the latest `.2` run with no Leshy retry, but a preceding run on the
   same package failed after five startup-gate timeouts and 180 seconds. Restart
   reliability remains OPEN; repeat with the corrected tracked timeline before
-  claiming it stable. G2 and G8 are skipped, so issue #31 is not a complete
-  release acceptance run. R8B still requires the remaining failure-injection,
+  claiming it stable. G2 is skipped, so issue #31 is not a complete release
+  acceptance run. R8B still requires the remaining failure-injection,
   serialization, restart/reboot, leak, and exact-head D1-D18 rows; G2 needs a
-  second working role and G8 needs a second external VPN client.
+  second working managed role. External VPN-client handoff is deferred future
+  scope and is not a managed-role acceptance gate.
 R8C -> P1R2 -> X1R2 remain before native C8R; none is accepted by inference
   from an earlier source head.
 W6.3 visual comparison is GREEN on VM Qt 6.10.2 under the operator-accepted
@@ -463,12 +464,20 @@ Previous continuation (2026-12-08 04:01 UTC, existing Ubuntu VM `.51`):
 - A new 35-second passive capture observed 42 outbound UDP packets to the configured AWG endpoint and zero inbound packets; it wrote no packet file and does not prove that the remote server is down. No VPN profile or package was changed. Removed only this continuation's exact test-binary directory and the generated Go build cache; root free space recovered from 84 MiB to 603 MiB (96% used). The protected W6 backup was untouched.
 - G2 still awaits the operator's OpenConnect password. G6/G7 still lack an AWG handshake and tunnel-bound DNS/HTTPS proof. No upgradeable exact 1.5.0 candidate is available, so W6.6 install/upgrade/purge and W6.7 GNOME/Wayland journey remain open. R8B is not declared complete; R8C/P1R2/X1R2/native C8R and Windows/workstation/publication acceptance remain downstream. Ubuntu production readiness is not confirmed.
 
-Latest continuation (2026-12-08 04:51 UTC, existing Ubuntu VM `.51`):
+Previous continuation (2026-12-08 04:51 UTC, existing Ubuntu VM `.51`):
 
 - Fixed the R8B dual-stack readback failure: Linux canonicalizes a direct IPv6 endpoint route to `scope global`; the target now uses that family-specific scope while preserving strict exact ownership matching and IPv4 `scope link`. The updated diagnostic source archive and complete test evidence are recorded in `docs/toad-steps/09g-execution-log.md`.
 - On the updated source, the tracked isolated Toad suite, selected-routes acceptance, orchestration acceptance, full Go suite, control race suite, `go vet`, and the focused netlink regression all passed on `.51`. The real installed package and profile were not changed.
 - The live VM remains Core Ready with `fra-amnwg` Recovering while awaiting an AWG2 handshake. System DNS remains deliberately disabled, so the resolver/default route use router `192.168.1.1`; no Leshy DNS interface is active. No test namespaces remain.
 - R8B is still open for live managed-role coexistence and installed-candidate recovery/DNS/egress acceptance. No upgradeable 1.5.0 candidate exists, so W6.6/W6.7 remain open; R8C/P1R2/X1R2/native C8R and the later Windows/workstation/publication gates remain downstream. Ubuntu production readiness is not confirmed.
+
+Latest continuation (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
+
+- Tested the exact dirty source archive recorded below (`a720a8957834460b66cdeba4704dc12894185310379ed30408c249092869f7e0`; base `188a86faeb8172da7b7e045dd0ffa413f745bfc8`, pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`). Mode-transition crash matrix passed 27/27, managed dual-profile D1-D18 passed, and the seven actual G4 VM reboot boundaries passed. Staging and diagnostic release packaging tests passed.
+- The packaged Core start-limit harness passed both cases: five consecutive failed starts were rate-limited, and one successful activation followed by four failures was also rate-limited at the sixth start. The transient unit ended `Result=success`; configuration, resolver, default-route and service snapshots were identical before and after. The test-only `1.4.0` diagnostic `.deb` was not installed. Logs and hashes are in `docs/toad-steps/09g-execution-log.md` and `/var/tmp/kikimora-r8b-start-limit-20261208`.
+- Current live read: installed package remains `1.4.0+diag.20261207.12`; Core is Ready, while aggregate state and `fra-amnwg` are Recovering awaiting an AWG2 handshake. Core, Leshy and the Leshy DNS owner units are active. System DNS mode is disabled, so no Leshy DNS interface is active and tunnel DNS/HTTPS egress is not proven. No VPN profile or installed package was changed.
+- Removed only the completed run's generated `/var/tmp/kikimora-r8b-scope-fixed-dist` package outputs and `/var/tmp/kikimora-r8b-scope-fixed-bin` test binaries after recording their hashes; source snapshot and logs remain. Root has 573 MiB free and `/tmp` 1.7 GiB free.
+- G2 still needs the operator's OpenConnect password and live managed-role coexistence/sibling-isolation proof. G6/G7 still need an AWG handshake and tunnel-bound DNS/HTTPS proof. No exact 1.5.0 candidate is available, so W6.6 install/upgrade/purge and W6.7 GNOME/Wayland acceptance remain open. R8B is not complete; R8C/P1R2/X1R2/native C8R and later Windows/workstation/publication acceptance remain downstream. Ubuntu production readiness is not confirmed. External-client handoff remains deferred future scope.
 
 The following bullets record earlier 2026-12-07 evidence and remain useful only
 as historical run records:

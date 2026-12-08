@@ -3018,3 +3018,73 @@ isolation. G6/G7 still need an AWG handshake plus tunnel-bound DNS/HTTPS proof.
 No exact 1.5.0 candidate exists, so install/upgrade/purge and GNOME/Wayland
 acceptance remain open. This continuation does not establish Ubuntu production
 readiness.
+
+### 2026-12-08 05:36 UTC — R8B crash/reboot/package gates on `.51`
+
+The canonical VM helper still resolves its documented fallback `.74`; all VM
+commands below used `--host 192.168.1.51` as `greymouse`. The tested source was
+the exact dirty diagnostic archive `/var/tmp/kikimora-r8b-scope-fixed-20261208.tar`,
+SHA-256
+`a720a8957834460b66cdeba4704dc12894185310379ed30408c249092869f7e0`. It was
+based on HEAD `188a86faeb8172da7b7e045dd0ffa413f745bfc8` and the pinned Leshy
+revision `b87fea8d0145f9c5261b9854f8af2ac659fc0695`; it is not a release
+candidate.
+
+Exact-source VM acceptance:
+
+- `mode-transition-crash-vm.sh`: PASS 27/27, including all enable/disable crash
+  boundaries and negative cases. Log SHA-256
+  `adf36e180560dc6b5ccb4427aeab49ed1dd6ffdcec06822ac52e00cdf78e2729`.
+- `managed-dual-profile-netns.sh`: D1-D18 PASS against the pinned installed
+  Leshy. Log SHA-256
+  `68a58235a1fb6bec94e161ef528ddcff04d91334e5ce4d0b5894d55219d6e191`; the
+  installed Leshy tree digest was identical before and after.
+- `managed-reboot-matrix-vm.sh`: all seven actual reboot boundaries PASS
+  (prepared, config-written, marker-written, generation-committed,
+  selected-active, park-applying and park-retiring). Harness SHA-256
+  `36631809bc8d13c04c5d0d8bb87cbc22c3317a1380e7fba945e8436b6b30e755`. The
+  seven verify-log SHA-256 values, in that order, are
+  `60761995540091ba8102ffecda3859ac4e5f8664b52f115249a8cb8e4ced60d6`,
+  `18635d2b8b15235202e88c1790809e361490065743f172445bb219fc0a3a7289`,
+  `0137ad3b433a036d65a6b791aba5878e47f34383bdae8eca73da7573981fdf31`,
+  `e77b28bc961e4c00ae673d5b0a9b4463c77d43de5562fbedcb9651f7516e4d4f`,
+  `e259227bc49a71fb8606f24fcececc67454c4a44a482dbd81073f02b5b0934a6`,
+  `62b399732b857d46c990aaa5239314c9a9307012813ee7d0598d36ef53880d43`, and
+  `023db9df1ae708f1bad2d052ca7b1645fc7c58168444043cd585a13325ce5848`.
+- `test_staging_packaging.sh` passed; log SHA-256
+  `01eda153f1e4823009713557783e62daeb3183a795b8ada6626c3b5d12162b01`.
+  `test_release_packaging.sh` passed as a diagnostic build; log SHA-256
+  `bb9924cd31075d789e6ec5ab9e5e4c21d66e376a0a84404cd78efb5ea26d1011`.
+- `packaged-core-start-limit-vm.sh` passed both rate-limit cases against a
+  temporary diagnostic `1.4.0` package. The package SHA-256 was
+  `e6224a21aaf785fb51f4da67e1c6c774e532e544fe20fa82ef6bf8b6f94ca74b`.
+  Five failed starts were denied at the sixth attempt; one successful start plus
+  four failures was likewise denied at the sixth. The transient test unit ended
+  `Result=success`, and the harness reported restoration PASS. Run log SHA-256
+  `74771a6d611d3718b62475f82512b01b44642f330032ea82c8c81e8783d037a0`;
+  scenario journal hashes are `4e6cf717147a671550c866635103bc7539302214bcce34aeb4293fdeb811cdd6`
+  and `ac1f719647a96f6b56d2daea3443d152e3f01b112f9c37d3092be50cac33ee1c`.
+  Before/after snapshots for `/etc/kikimora`, resolver DNS/domain, default
+  route, service set and DNS status were byte-identical. The temporary `.deb`
+  was never installed.
+
+The staging and release packaging logs are under
+`/var/tmp/kikimora-r8b-scope-fixed-acceptance-20261208`; crash/reboot evidence is
+in the same directory. Start-limit evidence remains under
+`/var/tmp/kikimora-r8b-start-limit-20261208`. The generated diagnostic package
+outputs and test binaries were removed from their exact temporary build
+directories after their hashes were recorded. The source archive/tree and
+acceptance logs were retained.
+
+After cleanup, `/` had 573 MiB free and `/tmp` had 1.7 GiB free. The installed
+package remains `1.4.0+diag.20261207.12`; Core is Ready, aggregate state and
+`fra-amnwg` are Recovering while awaiting an AWG2 handshake. Core, Leshy and the
+Leshy DNS owner units are active, but system DNS mode is disabled and no Leshy
+DNS interface is active. No profile or installed package was changed.
+
+G2 remains open for the real OpenConnect password and live managed-role
+coexistence/sibling-isolation proof. G6/G7 remain open for AWG handshake and
+tunnel-bound DNS/HTTPS proof. No exact 1.5.0 candidate exists, so W6.6 and W6.7
+remain blocked; R8B is incomplete and R8C/P1R2/X1R2/native C8R remain downstream.
+External-client handoff is deferred future scope, not a current managed-role
+gate. Ubuntu production readiness is not confirmed.
