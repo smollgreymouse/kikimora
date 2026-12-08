@@ -528,6 +528,39 @@ Latest acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
   exact candidate execution remain open. Real OpenConnect G2 and AmneziaWG G6/G7
   acceptance stay separate.
 
+### 2026-12-08 07:19 UTC — current-snapshot VM UI and resolver audit
+
+- The host unit suites passed on the current dirty source: `go test ./...` from
+  `toad/`, plus race runs for control, routing, and Linux netlink. These results
+  do not identify a frozen release candidate.
+- Built and tested the current host snapshot on `.51` with Qt 6.10.2 from
+  `/dev/shm` (the installed VM checkout is stale at `5766d6c`; it was not used).
+  The source archive used for the full desktop run had SHA-256
+  `4cd9b9309169fab384e779af67f0eb5d6e6cf28bde0fd98f04924adfde990522`.
+- The required desktop runner passed all 11 suites and its DPR-2 accessibility
+  rerun: 168 QtTest cases passed, zero failed or skipped. The real-core UI and
+  mutation-matrix suites initially failed as the unprivileged user because their
+  live route fixture needs `CAP_NET_ADMIN`; rerunning the required runner as root
+  passed. Before/after snapshots of links, IPv4/IPv6 routes, and IPv4/IPv6 rules
+  were identical.
+- `ui-visual-state` first failed before setup because this VM's `/tmp` is
+  root-owned mode 0755 and `QTemporaryDir` could not create files there. CTest now
+  points that test's `TMPDIR` at its writable build directory. After reconfigure,
+  `ui-visual-state` passed as `greymouse` without an environment override. The
+  earlier aggregate-state failures also passed in the full privileged runner.
+- The run used the dirty host source snapshot; it did not install or change the
+  package or VPN profile. `kikimora-core` and `leshy` remain active, installed
+  version `1.4.0+diag.20261207.12`. `fra-amnwg` still awaits an AWG2 handshake.
+  Current system DNS is the router (`192.168.1.1`, `fe80::1`) on `enp0s3`; the
+  AWG interface has no DNS server and the active profile default is `direct`.
+  The diagnostic resolved `api.openai.com`, but its route used the router, so it
+  is not tunnel DNS or VPN egress evidence. This VM did not report `1.1.1.1` in
+  the inspected resolver state.
+- Root still has only about 521 MiB free; build outputs stayed on `/dev/shm`.
+  No exact 1.5.0 candidate exists, G2 still awaits the operator password, G6/G7
+  remain open, and the full W6.7 driver and isolated reference-peer lifecycle
+  remain unfinished. Ubuntu production readiness is not confirmed.
+
 The following bullets record earlier 2026-12-07 evidence and remain useful only
 as historical run records:
 

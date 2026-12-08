@@ -3164,3 +3164,54 @@ because VM `sudo` authentication is currently rejected.
 - Real OpenConnect G2 still awaits the operator password. AWG G6/G7 handshake and
   tunnel-bound DNS/HTTPS remain separate live acceptance gates. Ubuntu production
   readiness is not confirmed.
+
+### 2026-12-08 07:19 UTC — current-snapshot desktop and resolver checks
+
+- `go test ./...` passed in `toad/` on the host. Host race tests passed for
+  `./internal/control`, `./internal/routing`, and
+  `./internal/platform/linux/netlink`. Unit tests were run on the host under the
+  operator's test-location rule; all non-unit desktop tests below ran on `.51`.
+- The canonical VM helper still discovers the stale `.74` fallback. Using the
+  operator-confirmed `--host 192.168.1.51`, the helper connected as `greymouse`
+  to `ubuntu2604`. The VM's own source checkout is `5766d6c` / `VERSION 1.3.1`,
+  so it was not used as current-source evidence. Root had 521 MiB free and
+  `/dev/shm` had 1.7 GiB free.
+- Packed the current dirty host tree at `HEAD c804969c310bbc355306603bcd81dd3c8e250be3`
+  into a filtered temporary source archive (SHA-256
+  `4cd9b9309169fab384e779af67f0eb5d6e6cf28bde0fd98f04924adfde990522`) and
+  built the desktop tests in `/dev/shm/kikimora-wip-20261208` with VM Qt 6.10.2.
+  No build output went to the nearly full root filesystem.
+- The first `ui-visual-state` CTest attempt failed at `QTemporaryDir` setup:
+  `/tmp` is root-owned mode 0755 on this VM, so `greymouse` cannot create a
+  temporary directory there. With `TMPDIR=/dev/shm`, the test passed. The host
+  CMake test property was then changed to use `${CMAKE_CURRENT_BINARY_DIR}` as
+  `TMPDIR`; after uploading that file and reconfiguring, `ui-visual-state`
+  passed as `greymouse` with no TMPDIR override. This does not alter product
+  behavior or the Qt pin.
+- A first non-root run of the real-core UI/matrix suites could not mutate the
+  fixture endpoint policy (`operation not permitted`) and one dependent matrix
+  assertion failed. The suite fixture creates unique dummy devices and uses only
+  synthetic endpoints. Running the required runner as root passed all 11 suites
+  and the DPR-2 accessibility rerun: 168 QtTest cases, zero failures, zero skips.
+  `RealCoreUiTest` was 6/6 and `RealCoreMatrixTest` 14/14. Link, IPv4/IPv6 route,
+  and IPv4/IPv6 rule snapshots matched byte-for-byte before and after the full
+  runner. The Core/Leshy service state and installed package version were
+  unchanged.
+- A fresh `kk status --json` still reports Core Ready, aggregate Recovering, and
+  `fra-amnwg` Recovering / `awaiting AWG2 handshake`. `resolvectl dns` reports
+  `192.168.1.1 fe80::1` on `enp0s3` and none on `kk-fra-amnwg`; the current
+  profile default is `direct`, so this is the expected direct-resolver baseline,
+  not Leshy tunnel DNS. The diagnostic's `api.openai.com` DNS probe returned
+  answers but `ip route get` selected `192.168.1.1 dev enp0s3`; this does not
+  prove HTTPS or VPN egress. No current resolver result was `1.1.1.1`.
+- `kk diag` took longer than the VM helper's SSH read timeout while collecting
+  its passive `ip monitor`; the remote collector eventually exited and produced
+  a 102 KiB diagnostic log. Only the DNS/route and final status sections were
+  inspected; the VPN-config and journal sections were left unread. The diagnostic
+  log remains on the VM with mode 0600 for later operator review.
+- This run did not change the installed package, `/etc/kikimora`, or the real VPN
+  profile. The exact 1.5.0 candidate, W6.6 install/upgrade/purge, full 26-step
+  W6.7 role/profile/restart/reboot journey, R8B live OpenConnect G2, AmneziaWG
+  G6/G7, and downstream R8C/P1R2/X1R2/native C8R remain open. External system-wide
+  VPN-client handoff stays deferred future work. Ubuntu production readiness is
+  not confirmed.

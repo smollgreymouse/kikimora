@@ -707,7 +707,7 @@ target_link_libraries(ui-visual-state-test PRIVATE
 )
 add_test(NAME ui-visual-state COMMAND ui-visual-state-test)
 set_tests_properties(ui-visual-state PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+    ENVIRONMENT "TMPDIR=${CMAKE_CURRENT_BINARY_DIR};QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
 
 qt_add_executable(system-theme-test
     tests/SystemThemeTest.cpp
