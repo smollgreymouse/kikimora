@@ -3343,3 +3343,37 @@ because VM `sudo` authentication is currently rejected.
 - The current execution cursor remains R8A. This supporting recovery result does
   not close R8A's profile-journal, tunnel-lifecycle, or default-route/desired-
   profile consistency blockers and does not advance the roadmap stage.
+
+### 2026-12-08 15:34 UTC — managed CreateTunnel path on Ubuntu `.51`
+
+- The canonical helper still returned the documented `.74` fallback. An
+  explicit `--host 192.168.1.51` reached `ubuntu2604` as `greymouse`.
+- The test source tree was the existing dirty snapshot at
+  `/var/tmp/kikimora-r8b-recovery-trace-20261208`. Refreshed only
+  `config_api.go`, `role_create_live.go`, and `config_api_test.go`; the local and
+  VM SHA-256 values match:
+  `712ca982f5f90fb10c4cd63306c9b399c688d448cf2d401bbecd58ae347b334b`,
+  `4d6bd82d6e5af0b9f4b74060202270aeeafad5a02377ce0b1adb8d9959a5e1e3`, and
+  `e16c5cd70c42117b699d6115cccf2186f8c02f83498d9c4333917cc5398790e9`.
+  This three-file overlay does not identify the rest of the dirty test tree as
+  an exact current-source snapshot.
+- Focused command:
+  `go test -p=1 ./internal/control -run '^(TestHandleCreateTunnelAndProfile|TestHandleCreateTunnelStagesManagedRoleAddition|TestManagedRoleAddIsStagedWithoutLiveEnrollment)$' -count=1`.
+  Passed. The first invocation omitted the remote project `cd`, failed before
+  module discovery, and made no test claim; the corrected invocation ran from
+  the uploaded `toad` directory.
+- Full control package command: `go test -p=1 ./internal/control -count=1`.
+  Passed in 56.163s. The helper emitted an ignored Paramiko channel-shutdown
+  traceback after Go returned success.
+- `TestHandleCreateTunnelStagesManagedRoleAddition` exercises the managed API
+  request and validates the stage response, exact activation/zone/generation/hash
+  record, and absence from the running role map and active config directory. It
+  also verifies the legacy `Manager.CreateTunnel` entry point reaches the same
+  staged authority. The wrapper now delegates to `CreateTunnelLive` in the local
+  worktree; this code change is not yet a committed source revision.
+- No host tests were run. The installed package, VPN profile, services and
+  system configuration were not changed. The VM's real OpenConnect password is
+  still pending; the AWG handshake and tunnel-bound DNS/HTTPS remain unproven.
+  R8A remains current: profile-journal crash acceptance, full managed-add and
+  retirement replay/cleanup, and desired/default-route consistency remain open.
+  Ubuntu production readiness is not established.

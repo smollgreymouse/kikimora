@@ -327,6 +327,30 @@ Current continuation status (2026-12-08 15:15 UTC; existing Ubuntu VM `.51`):
   process-exit results above are supporting source evidence; they do not close
   the R8A residual blockers or advance the cursor to R8B.
 
+Source continuation (2026-12-08 15:34 UTC; existing Ubuntu VM `.51`):
+
+- The public `Handle("CreateTunnel")` path uses `CreateTunnelLive`. In managed
+  mode it writes a staged TOML and a lifecycle record with role, zone, activation,
+  generation and config hash; it does not enroll the role in the current core.
+  The legacy Go `Manager.CreateTunnel` entry point now delegates to the same
+  transaction, closing its disk-only staging bypass in the local worktree.
+- Added `TestHandleCreateTunnelStagesManagedRoleAddition`, which exercises the
+  API response and verifies the staged identity/hash, absent active TOML and
+  absent live enrollment. It also checks the legacy Go entry point. The focused
+  create/staging tests passed, followed by `go test -p=1 ./internal/control
+  -count=1` on `.51` (56.163s).
+- The VM tree at
+  `/var/tmp/kikimora-r8b-recovery-trace-20261208` was an existing dirty source
+  snapshot. Only `config_api.go`, `role_create_live.go`, and `config_api_test.go`
+  were refreshed; local/VM SHA-256 values match, recorded in
+  `09g-execution-log.md`. This is supporting overlay evidence, not a complete
+  current-tree archive or release identity. Tests did not install a package or
+  alter VPN, service, or system configuration.
+- R8A remains the cursor. The profile-journal crash matrix, complete managed
+  add/retirement replay and cleanup matrix, and desired/default route consistency
+  plus strict generator gates remain open. No stage or Ubuntu production-ready
+  claim is made.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 
