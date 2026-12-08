@@ -3088,3 +3088,25 @@ tunnel-bound DNS/HTTPS proof. No exact 1.5.0 candidate exists, so W6.6 and W6.7
 remain blocked; R8B is incomplete and R8C/P1R2/X1R2/native C8R remain downstream.
 External-client handoff is deferred future scope, not a current managed-role
 gate. Ubuntu production readiness is not confirmed.
+
+### 2026-12-08 06:01 UTC — resumed VM and release-closure audit
+
+- The canonical helper still discovers `.74`; commands used explicit
+  `--host 192.168.1.51` and connected as `greymouse`. `kk status` reported Core
+  Ready, aggregate Recovering, and `fra-amnwg` Recovering while awaiting an AWG2
+  handshake. `ip route get 72.56.119.116` used `192.168.1.1 dev enp0s3`.
+- `resolvectl dns` showed `192.168.1.1 fe80::1` on `enp0s3` and no DNS server on
+  `kk-fra-amnwg`. Leshy system DNS is disabled, so the router resolver is the
+  baseline; this read does not prove DNS through the tunnel. No VPN profile or
+  installed package was changed.
+- A privileged cleanup attempt was rejected by `sudo` authentication. The exact
+  generated Python cache path under `/tmp` was then removed without privilege;
+  no source, backup, profile, or installed package was touched. Current VM work
+  that requires root remains dependent on valid sudo access.
+- Source review found that `desktop/tests/installed_desktop_journey.py` still
+  covers first-run authorization only. The VM wrapper supports fresh and
+  post-reboot paths, but does not drive W6.7's required 26-step profile/role
+  lifecycle through accessible UI controls. This harness gap is independent of
+  the missing 1.5.0 candidate and must be implemented before W6.7 can pass.
+- A fresh read-only remote lookup found no `1.5.0` tag. The source worktree is
+  still dirty; no candidate was built, installed, or published in this audit.

@@ -471,13 +471,32 @@ Previous continuation (2026-12-08 04:51 UTC, existing Ubuntu VM `.51`):
 - The live VM remains Core Ready with `fra-amnwg` Recovering while awaiting an AWG2 handshake. System DNS remains deliberately disabled, so the resolver/default route use router `192.168.1.1`; no Leshy DNS interface is active. No test namespaces remain.
 - R8B is still open for live managed-role coexistence and installed-candidate recovery/DNS/egress acceptance. No upgradeable 1.5.0 candidate exists, so W6.6/W6.7 remain open; R8C/P1R2/X1R2/native C8R and the later Windows/workstation/publication gates remain downstream. Ubuntu production readiness is not confirmed.
 
-Latest continuation (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
+Latest acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
 
 - Tested the exact dirty source archive recorded below (`a720a8957834460b66cdeba4704dc12894185310379ed30408c249092869f7e0`; base `188a86faeb8172da7b7e045dd0ffa413f745bfc8`, pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`). Mode-transition crash matrix passed 27/27, managed dual-profile D1-D18 passed, and the seven actual G4 VM reboot boundaries passed. Staging and diagnostic release packaging tests passed.
 - The packaged Core start-limit harness passed both cases: five consecutive failed starts were rate-limited, and one successful activation followed by four failures was also rate-limited at the sixth start. The transient unit ended `Result=success`; configuration, resolver, default-route and service snapshots were identical before and after. The test-only `1.4.0` diagnostic `.deb` was not installed. Logs and hashes are in `docs/toad-steps/09g-execution-log.md` and `/var/tmp/kikimora-r8b-start-limit-20261208`.
 - Current live read: installed package remains `1.4.0+diag.20261207.12`; Core is Ready, while aggregate state and `fra-amnwg` are Recovering awaiting an AWG2 handshake. Core, Leshy and the Leshy DNS owner units are active. System DNS mode is disabled, so no Leshy DNS interface is active and tunnel DNS/HTTPS egress is not proven. No VPN profile or installed package was changed.
 - Removed only the completed run's generated `/var/tmp/kikimora-r8b-scope-fixed-dist` package outputs and `/var/tmp/kikimora-r8b-scope-fixed-bin` test binaries after recording their hashes; source snapshot and logs remain. Root has 573 MiB free and `/tmp` 1.7 GiB free.
 - G2 still needs the operator's OpenConnect password and live managed-role coexistence/sibling-isolation proof. G6/G7 still need an AWG handshake and tunnel-bound DNS/HTTPS proof. No exact 1.5.0 candidate is available, so W6.6 install/upgrade/purge and W6.7 GNOME/Wayland acceptance remain open. R8B is not complete; R8C/P1R2/X1R2/native C8R and later Windows/workstation/publication acceptance remain downstream. Ubuntu production readiness is not confirmed. External-client handoff remains deferred future scope.
+
+### Current read-only audit (2026-12-08 06:01 UTC)
+
+- The canonical helper still discovers the documented `.74` fallback; SSH works
+  when explicitly directed to `192.168.1.51` as `greymouse`. `kk status` reports
+  Core Ready, aggregate Recovering, and `fra-amnwg` Recovering while awaiting an
+  AWG2 handshake. The peer route is via `192.168.1.1` on `enp0s3`.
+- `resolvectl dns` reports `192.168.1.1 fe80::1` on `enp0s3` and no DNS server on
+  `kk-fra-amnwg`. This is the expected baseline while Leshy system DNS is
+  disabled; it does not demonstrate DNS through the VPN. No VPN profile or
+  installed package was changed.
+- A fresh read-only remote-tag lookup still found no `1.5.0` tag. The source
+  worktree remains dirty, so there is no frozen candidate SHA or immutable
+  release artifact.
+- W6.7 has an implementation gap independent of the missing candidate: the
+  current AT-SPI driver covers first-run authorization only, and the VM wrapper
+  has fresh/post-reboot paths. They do not automate the required 26-step profile,
+  role, restart, reboot, autostart, and DisconnectAll journey. That harness must
+  be completed before W6.7 can run or pass.
 
 The following bullets record earlier 2026-12-07 evidence and remain useful only
 as historical run records:
@@ -694,19 +713,21 @@ identified source/build.
 **Current blockers (2026-12-08 UTC):** G2 remains open because the real
 OpenConnect password is pending. The prepared profile was not uploaded or
 connected; live managed-role coexistence and sibling-isolation checks remain
-unrun. A synthetic local ocserv run passed the Toad-only interop path, but the
-optional Core path did not start a role: its snapshot reported physical network
-unavailable, underlay epoch 0 and unhealthy observers. This synthetic result
-does not close G2.
+unrun. Synthetic OpenConnect interop passed both the Toad-only and Core-managed
+paths on the later source snapshot, but that does not prove connectivity or
+coexistence with the real provider.
 
-On the current dirty source snapshot uploaded to the Ubuntu VM, go test ./...,
-the internal/control race suite and go vet ./... passed. Toad and Desktop source
-archives had SHA-256
-d5ca2dda0ce4bf4ef3a8eb4cefa2787b5c28703e71c579a3cda09058dc7697fd and
-9860a0b5734b7dd3ce37bc3997792f5fd2fe414c63d2f9b96b224bffa2cab9d6. Focused
-profile-default/recovery tests and the tracked selected-routes netns test also
-passed on the VM. These hashes identify archive bytes, not a clean Git commit
-or release candidate.
+The latest R8B source snapshot tested on the Ubuntu VM is the dirty archive
+`/var/tmp/kikimora-r8b-scope-fixed-20261208.tar`, SHA-256
+`a720a8957834460b66cdeba4704dc12894185310379ed30408c249092869f7e0`, based on
+HEAD `188a86faeb8172da7b7e045dd0ffa413f745bfc8` and pinned Leshy
+`b87fea8d0145f9c5261b9854f8af2ac659fc0695`. The mode-transition crash matrix
+passed 27/27, managed dual-profile D1-D18 passed, all seven G4 actual-reboot
+boundaries passed, and the packaged Core start-limit harness passed both rate-
+limit cases. The Go suite, control race suite, vet, selected-route, orchestration,
+focused netlink and required Desktop suites also passed on the recorded source
+snapshot. Packaging tests passed as diagnostics. These results identify tested
+dirty source bytes, not a clean Git commit or release candidate.
 
 The required desktop suites passed 11/11 with zero mandatory skips.
 ui-visual-state passed 11/11 as greymouse against the restored Qt 6.10.2
@@ -718,7 +739,7 @@ later event-loop processing; after splitting those rows, the VM user's
 aggregate-state checks passed. Keep the Qt project pin at 6.8.3 and record the
 accepted 6.10.2 SDK risk.
 
-The latest VM readback supersedes the earlier Leshy-failed state above. A full
+The VM readback after the earlier Leshy-failed state showed recovery. A full
 Core snapshot found `route_authority_ready=false` with the rollback-proof error
 `the default-route rollback is unproved: restore the Leshy reload: systemctl
 restart leshy.service: signal: killed`. Before one controlled Core restart,
@@ -745,15 +766,17 @@ The protected W6 backup at `/var/tmp/kikimora-w6-20261207` remains intact
 canonical discovery helper still falls back to `.74`; use explicit
 `--host 192.168.1.51` for this bridged VM.
 
-R8B exact-final-source fault/restart/leak matrices, packaged Core five-failure
-and sixth-start checks, and exact-candidate reruns remain open. No 1.5.0 tag was
-found in the read-only remote tag check, and the dirty worktree has no frozen
-candidate SHA. W6.6 install/upgrade/purge and W6.7's 26-step GNOME/Wayland
-journey therefore remain open until one exact candidate exists. R8C/P1R2/X1R2/
-native C8R, Windows W6.8, workstation W6.9 and publication digest W6.10 remain
-downstream. Do not claim Ubuntu production readiness or estimate a finish date
-until the remaining acceptance gates pass on identified source and package
-bytes.
+R8B remains incomplete because live real-provider G2 coexistence and G6/G7 AWG
+handshake plus tunnel-bound DNS/HTTPS proof are still open. The recorded dirty-
+snapshot crash/reboot/start-limit matrices passed, but exact frozen-candidate
+reruns remain open. No `1.5.0` tag was found, and the dirty worktree has no frozen
+candidate SHA; W6.3 integrated release packaging and W6.4 candidate freeze are
+therefore open. W6.7 also needs its missing 26-step AT-SPI journey implemented
+before it can be exercised. W6.6 install/upgrade/purge and candidate W6.7 run
+remain open until the exact candidate exists. R8C/P1R2/X1R2/native C8R, Windows
+W6.8, workstation W6.9 and publication digest W6.10 remain downstream. Do not
+claim Ubuntu production readiness or estimate a finish date until the remaining
+acceptance gates pass on identified source and package bytes.
 
 Historical W0-W5 blocker inventory from 2026-11-27 (later W3-W5 closures above
 supersede these rows):
