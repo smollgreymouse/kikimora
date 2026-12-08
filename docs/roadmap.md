@@ -850,6 +850,9 @@ acceptance gates pass on identified source and package bytes.
   Git HEAD `8eafdf42e4c911032c059f226eccb52c23177121` and pinned Leshy
   `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. It represents the dirty host
   worktree, not a clean commit or release candidate.
+- A read-only GitHub release lookup at 08:44 UTC still found 1.4.0 as the latest
+  published release; `ls-remote` found no `1.5.0*` or `v1.5.0*` tag. There is no
+  published 1.5.0 candidate to fetch.
 - On this snapshot, the Ubuntu selected-route netns harness passed (harness SHA
   `a3b95faec04048d5f319f67c74ce230b9e924c8f0f0576776a144eab3f3817d6`). Managed
   dual-profile D1-D18 passed (harness SHA

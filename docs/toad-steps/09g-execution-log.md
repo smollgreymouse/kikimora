@@ -3226,6 +3226,9 @@ because VM `sudo` authentication is currently rejected.
   base HEAD `8eafdf42e4c911032c059f226eccb52c23177121`; pinned Leshy
   `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. This is a dirty-worktree source
   archive and does not identify a clean release commit.
+- A read-only GitHub release lookup at 08:44 UTC found 1.4.0 as the latest
+  published release; `harr git ls-remote` found no `1.5.0*` or `v1.5.0*` tag.
+  No published 1.5.0 candidate was available to fetch.
 - `selected-routes-netns.sh` passed on the Ubuntu kernel; harness SHA-256
   `a3b95faec04048d5f319f67c74ce230b9e924c8f0f0576776a144eab3f3817d6`.
 - `managed-dual-profile-netns.sh` passed D1-D18 with two isolated managed roles;
