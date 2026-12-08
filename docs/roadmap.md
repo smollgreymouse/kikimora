@@ -730,10 +730,18 @@ identified source/build.
 
 ### Current execution plan
 
-Prior execution evidence snapshot (2026-12-08 02:53 UTC; superseded for the
-latest source tests and live state by the 04:01 continuation below):
+Latest exact-source and Ubuntu review status (2026-12-09):
 
-Current exact-source and live-VM status:
+- The tested source archive is the current dirty worktree based on `803b154f7a9eacb1a348a2ba0e7b0144cd039fb6`; its SHA-256 is `0b1211e183398db920de95e241dd25131cd641a16ac4dba54dd0231f8790f470` (872 entries, excluding local credentials/scratch and known unrelated root images). It is not a clean commit or release candidate.
+- On Ubuntu `.51`, `go test -p=1 -count=1 -timeout=600s ./...`, `go vet -p=1 ./...`, and `go test -race -p=1 -count=1 -timeout=600s ./internal/control` passed on this archive. The eight tests that reported the earlier race also passed under `-race`. The race was an unlocked diagnostic read of `current.enabled` in `Manager.wait`; the fix snapshots that scalar under `m.mu` and leaves writer/recovery behavior unchanged.
+- The tracked `managed-leshy-routing-netns.sh --suite full` passed rows 1–18 on the same extracted source snapshot: `MANAGED-LESHY ROUTING SUCCESS (full suite): PASS`, exit 0. Harness SHA-256 `403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e`; captured log SHA-256 `9e95b2bbf47b221bea5b6af5a2d124ab2187b1ce1c7d6e4f97dc7c44feadde6c`. Built tagged Core SHA-256 `e592ddded11d2fd47cb41c2681f982d3869726937c54121329bbe11fa086054c`, ready-toad `19791253719fc785dae5687c7fc39353f7627da7fb8bf1878becbc8fc2d376d08`, routeprobe `f775d721691c49b1cdcbb43b4b98e8436a18b327eb9115a03ca01300fa32ffc3`, and pinned Leshy `ab5b68411d73ca56cc14bb160e53e4fceb9fed7c1dafcdf1cef185b27014a17e`.
+- Asa reviewed the `Manager.wait` fix and exact-source managed-Leshy evidence. No regression was found in that reviewed scope; rows 12–16 do not need another fix or rerun without a new change or failure. This was not a review of the entire dirty worktree: desktop/UI, packaging, platform and the rest of the large control diff remain outside the review. The live post-cleanup check found Core and Leshy active, no test netns, and the default route unchanged via `192.168.1.1`; no package, installed Core binary or VPN profile was changed.
+- R8A remains the cursor until its remaining mandatory rows are reconciled against already-recorded evidence. Continue with only missing rows on a frozen identified source snapshot; do not treat these Go and managed-Leshy results as Ubuntu production readiness. See the 2026-12-09 entries in the audit packet and execution log.
+
+Historical execution evidence snapshot (2026-12-08 02:53 UTC; superseded for
+the then-latest source tests and live state by the 04:01 continuation below):
+
+Historical exact-source and live-VM status:
 
 - The earlier 01:09 source archive was `b5aa85de2748b07737f8bf2f92268084bc6a99e42f671704e81d360bb2f3a50e`, based on `0b533db06a3dd1247846a5b05b59969917d36d28` and pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. It was a dirty-worktree source snapshot, not a clean release commit.
 - On Ubuntu `.51`, `go test -p=1 -count=1 -timeout=600s ./...` and `go vet -p=1 ./...` passed against that earlier snapshot. The test log SHA-256 is `631e220d5e9145a1eed28395b2728cd40afb2d0914eda8a5f5f7e73f8423676d`; the vet log is empty (SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`). A first parallel `-p=2` run stopped at tmpfs quota errors while linking; the sequential rerun passed.

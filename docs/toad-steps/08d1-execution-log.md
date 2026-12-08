@@ -11858,3 +11858,49 @@ cleanup Core and Leshy units remained active and no test network namespaces
 remained. This is not exact-current-tree acceptance or Ubuntu production-ready
 evidence. Stop at this review point; next bind the run to an exact full source
 snapshot, repeat required gates there, and continue the R8A residuals.
+
+## 2026-12-09 — exact-source managed-Leshy acceptance and Asa review
+
+Prepared the full current source snapshot from dirty worktree base
+`803b154f7a9eacb1a348a2ba0e7b0144cd039fb6`; archive SHA-256
+`0b1211e183398db920de95e241dd25131cd641a16ac4dba54dd0231f8790f470` (872
+entries, excluding local credentials/scratch and known unrelated root images).
+Copied it to Ubuntu `.51`, verified the archive hash, and extracted it under
+`/dev/shm/kikimora-r8a-source-racefix-20261209`. This is an identified dirty
+source snapshot, not a clean commit or release candidate.
+
+The first full `go test -race -p=1 ./internal/control` on that snapshot exposed
+the same race at `Manager.wait`: `current.enabled` was read for a diagnostic
+after `m.mu` was released. The code now copies `enabled` while holding the lock
+and uses the scalar in the trace. No writer/recovery state changed. After this
+fix, on Ubuntu `.51`:
+
+- `go test -p=1 -count=1 -timeout=600s ./...` passed.
+- `go vet -p=1 ./...` passed.
+- `go test -race -p=1 -count=1 -timeout=600s ./internal/control` passed (83.915s); all eight individual tests from the earlier race report also passed under `-race`.
+- `managed-leshy-routing-netns.sh --suite full` passed all rows 1–18 with final output `MANAGED-LESHY ROUTING SUCCESS (full suite): PASS`, exit 0. This run establishes full-source attribution for this matrix, unlike the preceding partial overlay.
+
+Managed harness SHA-256:
+`403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e`; captured
+run log SHA-256:
+`9e95b2bbf47b221bea5b6af5a2d124ab2187b1ce1c7d6e4f97dc7c44feadde6c`. Artifact
+SHA-256 values: ordinary Core
+`898b2f69b4c5a8899415eb880b64efcf37a567a6cf5e66b2b99f2c775efb3111`, tagged
+Core `e592ddded11d2fd47cb41c2681f982d3869726937c54121329bbe11fa086054c`,
+ready-toad `19791253719fc785dae5687c7fc39353f7627da7fb8bf1878becbc8fc2d376d08`,
+routeprobe `f775d721691c49b1cdcbb43b4b98e8436a18b327eb9115a03ca01300fa32ffc3`,
+and pinned Leshy `ab5b68411d73ca56cc14bb160e53e4fceb9fed7c1dafcdf1cef185b27014a17e`.
+
+Asa reviewed `toad/internal/control/control.go:3041-3053` and the exact-source
+managed-Leshy evidence. She found no regression in that reviewed scope and no
+reason to repeat fixes in rows 12–16 without a new code change or failure. Her
+review did not cover the full dirty worktree: desktop/UI, packaging, platform,
+and the rest of the large control diff remain outside the reviewed scope. After
+harness cleanup, Core and Leshy were active, no test netns remained, and the
+default route was still via `192.168.1.1`. No installed package, Core binary or
+VPN profile was modified during this run.
+
+Stop here for a scope reconciliation: R8A remains current until its remaining
+mandatory rows are checked against already-recorded evidence. Run only gaps on
+an identified frozen snapshot; this result is not a full-worktree regression
+review or Ubuntu production readiness.
