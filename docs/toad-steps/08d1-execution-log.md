@@ -11780,3 +11780,21 @@ pending.
 
 R8A remains the roadmap cursor. Row 13, remaining audit gates,
 exact-current-tree acceptance, and Ubuntu production readiness remain open.
+
+Asa follow-up review at 2026-12-08 20:26 UTC: this is the correct stop point.
+Latest harness SHA remains
+c3e9bcafebbbd4e8e776df3b635f588bd6074ead7372963a5c505294c76f423d (partial VM
+overlay; source SHA unknown). Row 12 passes; row 13 fails before park on exact
+ownership after a second Toad kill. The same-run checkpoint has route generation
+1 and matching ToadGeneration/ifindex for the IPv6 route; finalization requested
+generation 2. Route-generation drift is the leading inference, not proven,
+because the guard reads live registry state and the pre-kill values/failed
+comparison were not captured.
+
+Before code changes, collect one narrow trace for the same IPv6 prefix directly
+after row-12 unfreeze and before row-13 kill: manager route generation, active
+live-registry generation/state, checkpoint, PID/ToadGeneration, Owned.ifindex,
+exact kernel route, and expected/actual values for all three guard comparisons.
+Preserve row 12's single generation advance, proof-before-Ready/admission,
+barrier-after-commit order, and row 13's exact fail-closed ownership guard. No
+broad matrix rerun or source edit is warranted before that evidence.

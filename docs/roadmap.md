@@ -494,6 +494,25 @@ Latest continuation and Asa review (2026-12-08 20:10 UTC; Ubuntu VM `.51`):
   the cursor; row 13, remaining audit gates, exact-current-tree acceptance, and
   Ubuntu production readiness remain open.
 
+Asa follow-up review and stop point (2026-12-08 20:26 UTC):
+
+- Same-run checkpoint root and route records have `route_generation=1`; the IPv6
+  record is active with `ToadGeneration=1796760494392176426`, Desired/Owned
+  ifindex 3. Finalization trace reports identity/current route generation 1 and
+  publication generation 1, with generation 2 requested. Route-generation drift
+  is the leading explanation, not a proven cause: the exit guard reads the live
+  registry, and its row-13 pre-kill values and exact failed comparison were not
+  captured. Row 12 still passes in this same run.
+- Before any source change, capture the same IPv6 route immediately after row-12
+  `unfreeze-selected` and before the row-13 kill: manager route generation, live
+  registry generation/state, checkpoint, PID/ToadGeneration, Owned.ifindex, and
+  exact kernel route. Record expected/actual values for all three exit-guard
+  ownership comparisons; a broad harness rerun is unnecessary for this proof.
+- Preserve row 12's passing contract (one generation increment, Ready and
+  admission opening only after proof, barrier after commit) and the exact
+  fail-closed row-13 ownership guard. No source change is made pending the trace.
+  R8A remains current; row 13 and Ubuntu production readiness remain open.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 
