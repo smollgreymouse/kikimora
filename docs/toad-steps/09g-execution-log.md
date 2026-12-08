@@ -3266,3 +3266,36 @@ because VM `sudo` authentication is currently rejected.
   the operator password; AWG G6/G7 still need handshake and tunnel-bound
   DNS/HTTPS. Exact-candidate W6.6/W6.7, R8C/P1R2/X1R2/native C8R and later gates
   remain open. Ubuntu production readiness is not confirmed.
+
+### 2026-12-08 09:22 UTC — Ubuntu and candidate follow-up
+
+- The canonical helper, with explicit `--host 192.168.1.51`, identified
+  `ubuntu2604` on `enp0s3`. Core, Leshy and `kikimora-leshy-dns.service` were
+  active. `kk status` reported Core Ready, aggregate Recovering, and
+  `fra-amnwg` Recovering / `awaiting AWG2 handshake`. Root disk had 616 MiB free
+  (96%). Discovery still returned the documented fallback `.74`.
+- The focused AT-SPI autostart driver contract passed on the Ubuntu VM:
+  `python3 /var/tmp/test_installed_desktop_autostart.py` reported
+  `PASS: accessible autostart on/off actions and mode-specific verdict`.
+  Uploaded driver and test SHA-256 values matched the local files:
+  `c529fe46056b879030dce5e788a65710b7fef6bb0cce395fb6f91d6c981eca89` and
+  `1854b90a46e6113e8cee361c1ec24960a05422d5337970a7eff28be2ab891d10`.
+  This is a focused fake-AT-SPI unit contract only; it does not exercise the
+  installed application or any of W6.7 steps 1-26. The four exact temporary
+  uploads were removed after the run.
+- A fresh GitHub lookup still shows 1.4.0 as the latest published release. The
+  `kikimora-linux` artifact (ID `16145118601`, artifact digest
+  `72ffb7ae97ff2df2230339e1bd83059e0cfe69d4ebc7ffe180ef144d414e6027`) is from
+  Build packages run `48009957546`, source
+  `72f0c814567d41c4ff1e53d12cc50032ac265450`. Its Linux package job passed, but
+  Windows MSI/zip failed; it predates the current dirty product work and is not
+  a 1.5.0 acceptance candidate.
+- The latest pushed clean head remains
+  `6c4c5c3bb2acdd070f9b009a2a8cc56862c2c5b3`. Its Toad core workflow failed
+  `linux-service-cutover`, Windows Go unit tests, and ShellCheck failed on
+  `SC2329` in `installed-desktop-journey-vm.sh`. These hosted results are for
+  the pushed clean head, not the uncommitted local worktree; the local changes
+  have not been published or revalidated by hosted CI.
+- No package lifecycle or destructive purge was run. The latest candidate is
+  unavailable, so W6.6/W6.7 remain unrun. The VM's real OpenConnect password is
+  still pending; no VPN profile or configuration was changed.

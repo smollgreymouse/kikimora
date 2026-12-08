@@ -172,8 +172,8 @@ docs/toad-steps/09g-linux-desktop-execution-plans.md
     that candidate. See the latest W6 evidence in
     docs/toad-steps/09g-execution-log.md.
 
-Current continuation status (2026-12-06 13:00 UTC; latest VM evidence is on the
-existing Ubuntu VM `.51`; full records are in
+Historical continuation snapshot (2026-12-06 13:00 UTC; superseded by the
+2026-12-08 status below; full records are in
 `docs/toad-steps/08d1-execution-log.md`):
 
 ~~~text
@@ -285,6 +285,29 @@ their protected baseline. Root disk has 1.1 GiB free (93%). The first denied
 decision is now known (`permit-absent`); the reason route authority never
 finishes is still open.
 ~~~
+
+Current continuation status (2026-12-08 09:22 UTC; existing Ubuntu VM `.51`):
+
+- The canonical helper verified `ubuntu2604` at `192.168.1.51` (`enp0s3`). Core,
+  Leshy and `kikimora-leshy-dns.service` are active. Core is Ready, aggregate is
+  Recovering, and `fra-amnwg` is awaiting an AWG2 handshake. Root disk has
+  616 MiB free (96%). The helper's discovery still returns fallback `.74`; use
+  explicit `--host 192.168.1.51`.
+- The focused AT-SPI autostart driver contract passed on the Ubuntu VM. This
+  covers accessible on/off actions only; the 26-step installed journey has not
+  run and the driver still lacks its profile/role lifecycle steps.
+- GitHub's latest published release remains 1.4.0. The available Linux Actions
+  artifact is from run `48009957546`, source `72f0c814567d41c4ff1e53d12cc50032ac265450`;
+  that Build packages run failed its Windows MSI/zip job. It is not the current
+  dirty source and is not an exact 1.5.0 candidate.
+- The latest pushed source head `6c4c5c3bb2acdd070f9b009a2a8cc56862c2c5b3`
+  has failing Toad core and ShellCheck workflows: the service-cutover contract,
+  Windows Go unit tests, and `SC2329` in the installed-journey harness. These
+  results belong to the pushed clean head, not the uncommitted local worktree.
+- W6.6/W6.7 remain gated on a clean, identified 1.5.0 candidate. Real-provider
+  OpenConnect G2 awaits the operator password; AmneziaWG G6/G7 still lack the
+  live handshake and tunnel-bound DNS/HTTPS proof. No VPN configuration was
+  changed during this check.
 
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
