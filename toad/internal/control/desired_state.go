@@ -136,16 +136,17 @@ func (m *Manager) saveDesiredSnapshot(ctx context.Context, desired PersistedDesi
 	m.mu.Lock()
 	store := m.desiredStore
 	m.mu.Unlock()
-	if store == nil {
-		return nil
-	}
-	if err := store.Save(ctx, desired); err != nil {
-		m.mu.Lock()
-		m.desiredStateStatus = "save failed: " + err.Error()
-		m.mu.Unlock()
-		return err
+	if store != nil {
+		if err := store.Save(ctx, desired); err != nil {
+			m.mu.Lock()
+			m.desiredStateStatus = "save failed: " + err.Error()
+			m.mu.Unlock()
+			return err
+		}
 	}
 	m.mu.Lock()
+	snapshot := clonePersistedDesiredState(desired)
+	m.desiredRenderSnapshot = &snapshot
 	m.desiredStateStatus = "persisted"
 	m.mu.Unlock()
 	return nil

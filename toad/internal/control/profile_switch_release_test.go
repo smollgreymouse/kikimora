@@ -65,6 +65,7 @@ func TestSetActiveProfileReleasesDepartingRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.monitorCancel()
 	defer manager.Close()
 

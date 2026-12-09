@@ -99,7 +99,63 @@ KDrawer {
     signal profileRenamed(string from, string to)
     signal profileRemoved(string name)
 
+    KComboBox {
+        objectName: "profileDrawerProfileSelector"
+        comboObjectName: "profileDrawerProfileCombo"
+        Layout.fillWidth: true
+        titleMode: true
+        label: "Профиль для настроек"
+        model: Core.profiles
+        currentIndex: Math.max(0, Core.profiles.indexOf(root.profileName))
+        enabled: Core.profiles.length > 1
+        onActivated: function(index) {
+            const selected = String(Core.profiles[index] || "")
+            if (selected.length > 0) root.profileName = selected
+        }
+    }
+
     KSectionHeader { text: "Роли профиля " + root.profileName }
+
+    Text {
+        objectName: "inactiveProfileDefaultNote"
+        Layout.fillWidth: true
+        visible: root.profileDefaultsSupported
+                 && root.profileName.length > 0
+                 && root.profileName !== Core.activeProfile
+        text: "Настройка сохранится для профиля «" + root.profileName
+              + "» и применится при переключении на него."
+        color: KikimoraTheme.textSecondary
+        font.pixelSize: 12
+        wrapMode: Text.WordWrap
+    }
+
+    KDefaultRouteRow {
+        id: profileDefaultRouteRow
+        Layout.fillWidth: true
+        visible: root.profileDefaultsSupported
+        roleLabels: profileRoleList.rolesForProfile().map(function(role) {
+            return String(role.label || "")
+        })
+        roleIds: profileRoleList.rolesForProfile().map(function(role) {
+            return String(role.roleId || "")
+        })
+        profile: root.profileName
+        connectedRoleIds: profileRoleList.rolesForProfile().filter(function(role) {
+            const state = String(role.state || "")
+            return state !== "Stopped" && state !== "Failed"
+        }).map(function(role) {
+            return String(role.roleId || "")
+        })
+        mode: String(Core.profileDefaults[root.profileName] || "direct")
+        mutationAllowed: Core.safeToMutate
+        comboAccessibleName: "Маршрут по умолчанию для профиля " + root.profileName
+        comboObjectName: "profileDefaultRouteCombo"
+        reasonObjectName: "profileDefaultRouteReason"
+        onModeSelected: function(mode) {
+            profileDefaultRouteRow.pendingRequestId =
+                    Core.setProfileDefault(root.profileName, mode)
+        }
+    }
 
     // --- profile lifecycle (rename / delete) ---
     ColumnLayout {
@@ -337,6 +393,7 @@ KDrawer {
         TextField {
             id: roleNameField
             objectName: root.liveImportSupported ? "roleNameField" : ""
+            Accessible.name: "Название роли"
             Layout.fillWidth: true
             placeholderText: "Название роли (обязательно)"
             color: KikimoraTheme.textPrimary
@@ -346,6 +403,7 @@ KDrawer {
         TextArea {
             id: importField
             objectName: root.liveImportSupported ? "importField" : ""
+            Accessible.name: "Данные для импорта туннеля"
             Layout.fillWidth: true
             Layout.preferredHeight: 100
             placeholderText: "vless://…   vpn://…   wg://…"

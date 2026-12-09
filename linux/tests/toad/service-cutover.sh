@@ -44,7 +44,8 @@ grep -Fxq 'User=root' "$SERVICE"
 grep -Fxq 'Group=kikimora' "$SERVICE"
 grep -Fxq 'RuntimeDirectory=kikimora' "$SERVICE"
 grep -Fxq 'RuntimeDirectoryMode=0750' "$SERVICE"
-grep -Fxq 'StateDirectory=kikimora/core' "$SERVICE"
+grep -Eq '^StateDirectory=([^[:space:]]+[[:space:]]+)*kikimora/core([[:space:]]|$)' "$SERVICE"
+grep -Eq '^StateDirectory=([^[:space:]]+[[:space:]]+)*kikimora/toads([[:space:]]|$)' "$SERVICE"
 grep -Fxq 'StateDirectoryMode=0750' "$SERVICE"
 grep -Fq -- '--state-dir /var/lib/kikimora/core' "$SERVICE"
 grep -Fxq 'UMask=0007' "$SERVICE"
@@ -62,8 +63,17 @@ if grep -q '^Type=notify$' "$SERVICE"; then
     echo "ERROR: service must not use Type=notify" >&2
     exit 1
 fi
-if grep -q '^ExecStartPost=' "$SERVICE"; then
-    echo "ERROR: service must not use ExecStartPost" >&2
+exec_start_post_count="$(grep -Ec '^ExecStartPost=' "$SERVICE" || true)"
+if [[ "$exec_start_post_count" != "2" ]]; then
+    echo "ERROR: service must have exactly the authorization and startup-barrier ExecStartPost hooks" >&2
+    exit 1
+fi
+if ! grep -Fxq 'ExecStartPost=/usr/libexec/kikimora/kikimora-authorize-user --apply-runtime-acl --wait-ms 10000' "$SERVICE"; then
+    echo "ERROR: service must apply the operator ACL during startup" >&2
+    exit 1
+fi
+if ! grep -Fxq 'ExecStartPost=/usr/local/bin/kikimora-core wait-startup-barrier --timeout=75s' "$SERVICE"; then
+    echo "ERROR: service must wait for the startup authority barrier" >&2
     exit 1
 fi
 echo "  Service unit contract: OK"

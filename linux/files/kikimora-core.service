@@ -3,6 +3,8 @@ Description=Kikimora VPN control plane
 Before=leshy.service
 Wants=leshy.service kikimora-leshy-dns.service
 After=network-pre.target
+StartLimitIntervalSec=20min
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -13,6 +15,9 @@ ExecStart=/usr/local/bin/kikimora-core serve --config-dir /etc/kikimora/toads --
 # 09G-W1.3: re-establish the per-uid operator reachability ACL on every
 # start; a failure is a start failure (no - prefix: fail visible).
 ExecStartPost=/usr/libexec/kikimora/kikimora-authorize-user --apply-runtime-acl --wait-ms 10000
+# Do not release Before=leshy.service until startup/route authority is proved,
+# or Core has prepared a validated scoped startup-recovery permit.
+ExecStartPost=/usr/local/bin/kikimora-core wait-startup-barrier --timeout=75s
 # The restart orchestration touches /run/kikimora/core-restart.pending before
 # "systemctl restart": while it exists at SIGTERM the daemon keeps the
 # fail-closed parks (transient restart), an ordinary stop releases the network.
@@ -21,6 +26,7 @@ ExecStartPost=/usr/libexec/kikimora/kikimora-authorize-user --apply-runtime-acl 
 ExecStopPost=-/bin/rm -f /run/kikimora/core-restart.pending
 Restart=on-failure
 RestartSec=2s
+TimeoutStartSec=90s
 RuntimeDirectory=kikimora
 RuntimeDirectoryMode=0750
 StateDirectory=kikimora/core kikimora/toads

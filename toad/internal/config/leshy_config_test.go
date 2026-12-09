@@ -87,6 +87,26 @@ func TestRenderLeshyConfigManagedCarriesTheActivationFence(t *testing.T) {
 	}
 }
 
+func TestReadLeshyServerForRegenerationPreservesManagedModeIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "leshy.toml")
+	if err := WriteLeshyConfig(path, managedServer(), nil); err != nil {
+		t.Fatalf("WriteLeshyConfig: %v", err)
+	}
+
+	got, err := ReadLeshyServerForRegeneration(path)
+	if err != nil {
+		t.Fatalf("ReadLeshyServerForRegeneration: %v", err)
+	}
+	want := managedServer()
+	if got.RoutingBackend != want.RoutingBackend ||
+		got.KikimoraSocket != want.KikimoraSocket ||
+		got.KikimoraAuthFile != want.KikimoraAuthFile ||
+		got.KikimoraActivationID != want.KikimoraActivationID ||
+		got.KikimoraModeGeneration != want.KikimoraModeGeneration {
+		t.Fatalf("managed identity changed: got %+v, want %+v", got, want)
+	}
+}
+
 func TestRenderLeshyConfigIsDeterministicWithOneFinalNewline(t *testing.T) {
 	first, err := RenderLeshyConfig(managedServer(), nil)
 	if err != nil {

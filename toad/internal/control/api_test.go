@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -20,6 +21,17 @@ func TestServeCallRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:      filepath.Join(dir, "leshy", "config.toml"),
+		RoutingDir:       filepath.Join(dir, "routing"),
+		BypassConfig:     filepath.Join(dir, "leshy", "bypass.conf"),
+		LeshyPublication: filepath.Join(dir, "leshy", "publication"),
+		RoleStateRoot:    filepath.Join(dir, "state", "toads"),
+		SecretsDir:       filepath.Join(dir, "secrets"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetLeshyReloadHook(func(context.Context) error { return nil })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {

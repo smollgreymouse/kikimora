@@ -107,6 +107,10 @@ func (m *Manager) secretsDirPath() string {
 	return defaultSecretsDir()
 }
 
+// DefaultSecretsDirPath exposes the platform-selected root to pre-manager
+// recovery that must restore a protected role secret before configs are read.
+func DefaultSecretsDirPath() string { return defaultSecretsDir() }
+
 // leshyPublicationDirectory is the one publication root for generated zone
 // route_target paths. It must match the leshy.FileBridge directory so a
 // generated config and the bridge never disagree about where zones live.

@@ -140,7 +140,7 @@ private:
     void finishConnectAll();
     void finishDisconnectAll();
     void bumpRevision();
-    bool anyRoleActive() const;
+    void updateAggregateState();
     // Same class-based refusal as RealCoreClient: a blocked mutation sets a
     // command-scoped reason and changes nothing.
     bool refuseIfMutationBlocked(const QString &method);

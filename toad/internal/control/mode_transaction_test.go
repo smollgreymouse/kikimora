@@ -28,6 +28,10 @@ func transactionManager(t *testing.T) (*Manager, string) {
 		t.Fatal(err)
 	}
 	manager.SetStateDir(stateDir)
+	// These tests isolate the managed-mode file transaction. The synthetic
+	// selected-route manager starts with an empty registry, so mark that empty
+	// ownership snapshot proven as a real startup restore would.
+	manager.selectedRoutes.SetRouteAuthorityReady()
 	manager.writerLockPath = filepath.Join(dir, "leshy-writer.lock")
 	manager.leshyConfigPath = filepath.Join(dir, "leshy", "config.toml")
 	manager.routingDir = filepath.Join(dir, "leshy", "domains")
@@ -361,6 +365,128 @@ func TestRecoverManagedModeTransitionFailsClosedOnAStaleJournal(t *testing.T) {
 	if _, err := manager.RecoverManagedModeTransition(); err == nil {
 		t.Fatal("a journal that matches neither generation must fail closed")
 	}
+}
+
+func TestBeginStartupModeTransitionRecoveryAcceptsJournaledMarkerBoundary(t *testing.T) {
+	cases := []struct {
+		name          string
+		from          ManagedLeshyMode
+		to            ManagedLeshyMode
+		phase         ManagedLeshyTransitionPhase
+		physicalTo    bool
+		wantManaged   bool
+		wantMarkerGen uint64
+	}{
+		{name: "enable config-written source marker", from: ManagedLeshyLocal, to: ManagedLeshyManaged, phase: ManagedTransitionConfigWritten},
+		{name: "enable after marker operation", from: ManagedLeshyLocal, to: ManagedLeshyManaged, phase: ManagedTransitionConfigWritten, physicalTo: true},
+		{name: "enable after marker-written", from: ManagedLeshyLocal, to: ManagedLeshyManaged, phase: ManagedTransitionMarkerWritten, physicalTo: true},
+		{name: "disable config-written source marker", from: ManagedLeshyManaged, to: ManagedLeshyLocal, phase: ManagedTransitionConfigWritten, wantManaged: true, wantMarkerGen: 1},
+		{name: "disable after marker operation", from: ManagedLeshyManaged, to: ManagedLeshyLocal, phase: ManagedTransitionConfigWritten, physicalTo: true, wantManaged: true, wantMarkerGen: 1},
+		{name: "disable after marker-written", from: ManagedLeshyManaged, to: ManagedLeshyLocal, phase: ManagedTransitionMarkerWritten, physicalTo: true, wantManaged: true, wantMarkerGen: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, _, transition := startupModeTransitionFixture(t, tc.from, tc.to, tc.phase)
+			if tc.physicalTo {
+				if tc.to == ManagedLeshyManaged {
+					if err := manager.writeManagedMarker(transition.Socket, transition.Zones, transition.ToActivationID, transition.ToGeneration); err != nil {
+						t.Fatalf("write target marker: %v", err)
+					}
+				} else if err := manager.clearManagedMarker(); err != nil {
+					t.Fatalf("clear target marker: %v", err)
+				}
+			}
+
+			current, found, err := manager.beginStartupModeTransitionRecovery()
+			if err != nil {
+				t.Fatalf("begin startup recovery: %v", err)
+			}
+			if !found || current.Generation != transition.FromGeneration || current.Managed != tc.wantManaged {
+				t.Fatalf("source state: found=%v state=%#v", found, current)
+			}
+			if tc.wantManaged {
+				if current.Marker == nil || current.Marker.ActivationID != transition.FromActivationID || current.Marker.ModeGeneration != tc.wantMarkerGen {
+					t.Fatalf("reconstructed source marker: %#v", current.Marker)
+				}
+			} else if current.Marker != nil {
+				t.Fatalf("local source must not publish the physical target marker: %#v", current.Marker)
+			}
+		})
+	}
+}
+
+func TestBeginStartupModeTransitionRecoveryRejectsForeignOrReversedMarker(t *testing.T) {
+	t.Run("foreign activation", func(t *testing.T) {
+		manager, stateDir, transition := startupModeTransitionFixture(t, ManagedLeshyLocal, ManagedLeshyManaged, ManagedTransitionConfigWritten)
+		if err := manager.writeManagedMarker(transition.Socket, transition.Zones, "33333333333333333333333333333333", transition.ToGeneration); err != nil {
+			t.Fatalf("write foreign marker: %v", err)
+		}
+		if _, found, err := manager.beginStartupModeTransitionRecovery(); err == nil || found {
+			t.Fatalf("foreign marker must fail closed: found=%v err=%v", found, err)
+		}
+		if _, found, err := ReadTransitionJournal(stateDir); err != nil || !found {
+			t.Fatalf("failed recovery must retain its journal: found=%v err=%v", found, err)
+		}
+	})
+
+	t.Run("target marker before marker phase", func(t *testing.T) {
+		manager, _, transition := startupModeTransitionFixture(t, ManagedLeshyLocal, ManagedLeshyManaged, ManagedTransitionPrepared)
+		if err := manager.writeManagedMarker(transition.Socket, transition.Zones, transition.ToActivationID, transition.ToGeneration); err != nil {
+			t.Fatalf("write target marker: %v", err)
+		}
+		if _, found, err := manager.beginStartupModeTransitionRecovery(); err == nil || found {
+			t.Fatalf("prepared journal must reject a target marker: found=%v err=%v", found, err)
+		}
+	})
+
+	t.Run("committed counter with source marker", func(t *testing.T) {
+		manager, stateDir, transition := startupModeTransitionFixture(t, ManagedLeshyManaged, ManagedLeshyLocal, ManagedTransitionMarkerWritten)
+		if err := WriteCommittedModeGeneration(stateDir, transition.ToGeneration); err != nil {
+			t.Fatalf("commit target counter: %v", err)
+		}
+		if _, found, err := manager.beginStartupModeTransitionRecovery(); err == nil || found {
+			t.Fatalf("committed target must reject the source marker: found=%v err=%v", found, err)
+		}
+		if _, found, err := ReadTransitionJournal(stateDir); err != nil || !found {
+			t.Fatalf("failed recovery must retain its journal: found=%v err=%v", found, err)
+		}
+	})
+}
+
+func startupModeTransitionFixture(
+	t *testing.T,
+	from, to ManagedLeshyMode,
+	phase ManagedLeshyTransitionPhase,
+) (*Manager, string, *ManagedLeshyTransition) {
+	t.Helper()
+	manager, stateDir := transactionManager(t)
+	fromGeneration := uint64(0)
+	fromActivationID := ""
+	toActivationID := "22222222222222222222222222222222"
+	zones := []string{"primary"}
+	if from == ManagedLeshyManaged {
+		fromGeneration = 1
+		fromActivationID = "11111111111111111111111111111111"
+		if err := manager.writeManagedMarker("/run/kikimora/core.sock", zones, fromActivationID, fromGeneration); err != nil {
+			t.Fatalf("write source marker: %v", err)
+		}
+	}
+	if to == ManagedLeshyLocal {
+		toActivationID = ""
+	}
+	if err := WriteCommittedModeGeneration(stateDir, fromGeneration); err != nil {
+		t.Fatalf("write source generation: %v", err)
+	}
+	transition, err := NewManagedLeshyTransition(from, to, "/run/kikimora/core.sock",
+		fromActivationID, toActivationID, fromGeneration, zones, strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatalf("create transition: %v", err)
+	}
+	transition.Phase = phase
+	if err := WriteTransitionJournal(stateDir, *transition); err != nil {
+		t.Fatalf("write transition journal: %v", err)
+	}
+	return manager, stateDir, transition
 }
 
 func TestVerifyConfigDigestDetectsDrift(t *testing.T) {

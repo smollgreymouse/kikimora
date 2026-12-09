@@ -276,8 +276,8 @@ func TestRoleConfigUpdateGateBlocksOtherPolicyMutations(t *testing.T) {
 	if err := manager.SetProfileRoles("work", []string{"one"}); err == nil {
 		t.Fatal("SetProfileRoles during a config update must be refused")
 	}
-	if err := manager.DisconnectAll(); err == nil {
-		t.Fatal("DisconnectAll during a config update must be refused")
+	if err := manager.DisconnectAll(); err == nil || !strings.Contains(err.Error(), "no matching durable undo journal") {
+		t.Fatalf("DisconnectAll during a synthetic update without its required durable undo journal = %v", err)
 	}
 	if err := manager.DisconnectRole("one"); err == nil {
 		t.Fatal("DisconnectRole during a config update must be refused")

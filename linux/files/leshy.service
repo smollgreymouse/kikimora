@@ -11,11 +11,11 @@ Wants=network-online.target
 ConditionPathExists=/etc/kikimora/leshy/config.toml
 
 [Service]
-Type=simple
+Type=exec
 # Application-readiness barrier: block until the core reports startup_ready
 # (bound control socket, committed mode). Never mutates state; nonzero on
 # timeout keeps ExecStart from running.
-ExecStartPre=/usr/local/bin/kikimora-core wait-startup --socket /run/kikimora/core.sock --timeout 30s
+ExecStartPre=/usr/local/bin/kikimora-core wait-leshy-startup --socket /run/kikimora/leshy-startup.sock --timeout 45s
 ExecStart=/usr/local/bin/leshy /etc/kikimora/leshy/config.toml
 
 Restart=on-failure

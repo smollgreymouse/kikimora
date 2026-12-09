@@ -187,9 +187,22 @@ void RealCoreMatrixTest::roleActionDrivesTheCore()
     QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, settledClickPoint(button, window));
 
     // The click must reach the core: the desired flag or the state changes.
-    QTRY_VERIFY_WITH_TIMEOUT((core.roles()->roleAt(0).desiredEnabled != before.desiredEnabled) ||
-                                 (core.roles()->roleAt(0).state != before.state),
-                             30000);
+    const bool actionReachedCore = QTest::qWaitFor([&] {
+        return (core.roles()->roleAt(0).desiredEnabled != before.desiredEnabled) ||
+               (core.roles()->roleAt(0).state != before.state);
+    }, 30000);
+    if (!actionReachedCore) {
+        const RoleSnapshot current = core.roles()->roleAt(0);
+        QFAIL(qPrintable(QStringLiteral("role action did not reach the core: buttonEnabled=%1 safeToMutate=%2 safeToDisconnect=%3 startupReady=%4 managedMode=%5 routeAuthorityReady=%6 availableActions=%7 lastCommandError=%8 state=%9 desired=%10")
+                            .arg(button->isEnabled())
+                            .arg(core.safeToMutate())
+                            .arg(core.safeToDisconnect())
+                            .arg(core.startupReady())
+                            .arg(core.managedMode())
+                            .arg(core.routeAuthorityReady())
+                            .arg(current.availableActions.join(QLatin1Char(',')), core.lastCommandError(), current.state)
+                            .arg(current.desiredEnabled)));
+    }
 
     // And the window must render the state the core now reports.
     const RoleSnapshot after = core.roles()->roleAt(0);
@@ -449,9 +462,31 @@ void RealCoreMatrixTest::mutationMatrixDrivesTheCore()
     QTRY_COMPARE_WITH_TIMEOUT(core.roles()->roleAt(betaRow).desiredEnabled, false, 20000);
 
     // Moving beta into the live profile starts it without a restart.
-    core.setTunnelProfiles(QStringLiteral("beta"), {QStringLiteral("default"), profile});
+    QSignalSpy moved(&core, &RealCoreClient::commandFinished);
+    QVERIFY(moved.isValid());
+    const QString moveRequest = core.setTunnelProfiles(
+        QStringLiteral("beta"), {QStringLiteral("default"), profile});
+    QString moveError;
+    bool moveOk = false;
+    const bool moveCompleted = QTest::qWaitFor([&] {
+        for (const QList<QVariant> &row : moved) {
+            if (row.at(0).toString() != moveRequest) continue;
+            moveOk = row.at(2).toBool();
+            moveError = row.at(3).toString();
+            return true;
+        }
+        return false;
+    }, 10000);
+    QVERIFY2(moveCompleted, "moving beta did not complete its command");
+    QVERIFY2(moveOk, qPrintable(QStringLiteral("moving beta failed: %1").arg(moveError)));
     QTRY_VERIFY_WITH_TIMEOUT(core.profilesForRole(QStringLiteral("beta")).contains(profile), 10000);
-    QTRY_COMPARE_WITH_TIMEOUT(core.roles()->roleAt(betaRow).desiredEnabled, true, 20000);
+    const bool betaEnabled = QTest::qWaitFor([&] {
+        return core.roles()->roleAt(betaRow).desiredEnabled;
+    }, 20000);
+    QVERIFY2(betaEnabled,
+             qPrintable(QStringLiteral("moving beta into the active profile did not enable it: lastCommandError=%1 routeAuthorityError=%2 activeProfile=%3 membership=%4")
+                            .arg(core.lastCommandError(), core.routeAuthorityError(), core.activeProfile(),
+                                 core.profilesForRole(QStringLiteral("beta")).join(QLatin1Char(',')))));
 
     // Moving it out again disables it; the role stays in default.
     core.setTunnelProfiles(QStringLiteral("beta"), {QStringLiteral("default")});
@@ -471,7 +506,7 @@ void RealCoreMatrixTest::mutationMatrixDrivesTheCore()
     const QString importRequest = core.createTunnel(
         {{QStringLiteral("name"), importedName},
          {QStringLiteral("protocol"), QStringLiteral("openconnect")},
-         {QStringLiteral("gateway"), QStringLiteral("vpn.example.test")},
+         {QStringLiteral("gateway"), QStringLiteral("192.0.2.1")},
          {QStringLiteral("username"), QStringLiteral("tester")},
          {QStringLiteral("password_file"), QDir::tempPath() + QStringLiteral("/oc.password")}});
     QTRY_VERIFY_WITH_TIMEOUT(imported.count() >= 1, 20000);
@@ -694,8 +729,8 @@ void RealCoreMatrixTest::setBypassModeRoundTrip()
 
 // PC8A §1.1 (2026-11-17 post-X1 audit): a membership edit that would leave
 // the active profile without its live bypass owner is rejected by the core.
-// The optimistic membership the client committed before the round trip must
-// not survive the command error + authoritative snapshot resync.
+// Rejected membership edits must never appear in the client cache, even while
+// the request is in flight; the failure response carries no new snapshot.
 void RealCoreMatrixTest::bypassOwnerMembershipRejectionResyncs()
 {
     std::unique_ptr<UiTest::LiveCoreFixture> liveCore;
@@ -718,10 +753,13 @@ void RealCoreMatrixTest::bypassOwnerMembershipRejectionResyncs()
     const QStringList authoritative = core.profilesForRole(QStringLiteral("alpha"));
     QVERIFY(!authoritative.isEmpty());
 
-    // Optimistic commit before the round trip: move alpha out of its live
-    // profile. The core must reject it (the catch-all would point at a
-    // disabled tunnel) and the reply snapshot must resync the membership.
-    core.setTunnelProfiles(QStringLiteral("alpha"), QStringList{QStringLiteral("default")});
+    // Move alpha out of its live profile. The core must reject it (the
+    // catch-all would point at a disabled tunnel), and the request must not
+    // change the authoritative cache before the rejection arrives.
+    const QString request = core.setTunnelProfiles(
+        QStringLiteral("alpha"), QStringList{QStringLiteral("default")});
+    QVERIFY(!request.isEmpty());
+    QCOMPARE(core.profilesForRole(QStringLiteral("alpha")), authoritative);
     QTRY_VERIFY_WITH_TIMEOUT(core.lastCommandError().contains(QStringLiteral("default route")), 10000);
     QTRY_COMPARE_WITH_TIMEOUT(core.profilesForRole(QStringLiteral("alpha")), authoritative, 10000);
     // The rejected edit changed nothing authoritative: alpha stays desired

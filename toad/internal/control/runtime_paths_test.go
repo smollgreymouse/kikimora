@@ -36,7 +36,7 @@ func hermeticRuntimePaths(t *testing.T) RuntimePaths {
 func runtimePathsManager(t *testing.T) (*Manager, string) {
 	t.Helper()
 	dir := t.TempDir()
-	manager, err := NewManager([]string{writeConfig(t, dir, "one", "openconnect")}, &fakeLauncher{}, controlTestSocket(t, dir))
+	manager, err := NewManager([]string{writeConfigWithZone(t, dir, "one", "openconnect", "stable-one")}, &fakeLauncher{}, controlTestSocket(t, dir))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,6 +127,33 @@ func TestGetRoutingListsUsesInjectedLeshyConfig(t *testing.T) {
 	}
 }
 
+func TestRegenerateLeshyConfigUsesConfiguredZoneAndRolePublication(t *testing.T) {
+	manager, _ := runtimePathsManager(t)
+	paths := hermeticRuntimePaths(t)
+	if err := manager.SetRuntimePaths(paths); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteRoutingList(paths.RoutingDir, "one", "example.org\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.RegenerateLeshyConfig(); err != nil {
+		t.Fatalf("regenerate generated Leshy config: %v", err)
+	}
+	zones, err := config.ReadLeshyZones(paths.LeshyConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zones) != 1 {
+		t.Fatalf("generated zones = %#v, want one role zone", zones)
+	}
+	if zones[0].Name != "stable-one" {
+		t.Fatalf("generated zone name = %q, want configured role zone stable-one", zones[0].Name)
+	}
+	if zones[0].RouteTarget != config.RoleZoneTarget(paths.LeshyPublication, "one") {
+		t.Fatalf("generated route target = %q, want role publication path", zones[0].RouteTarget)
+	}
+}
+
 func TestSetRoutingListWritesOnlyInjectedRoutingDir(t *testing.T) {
 	manager, _ := runtimePathsManager(t)
 	paths := hermeticRuntimePaths(t)
@@ -153,6 +180,61 @@ func TestSetRoutingListWritesOnlyInjectedRoutingDir(t *testing.T) {
 		if strings.Contains(strings.Join(names, ","), "one") {
 			t.Fatalf("routing list leaked into the product routing dir: %v", names)
 		}
+	}
+}
+
+func TestSetRoutingListLiveRejectsUnknownRoleWithoutMutation(t *testing.T) {
+	manager := hermeticPolicyManager(t)
+	reloadCalls := 0
+	manager.reloadHook = func(context.Context) error {
+		reloadCalls++
+		return nil
+	}
+
+	err := manager.SetRoutingListLive(context.Background(), "ghost", "example.org\n")
+	if err == nil || !strings.Contains(err.Error(), "unknown role") {
+		t.Fatalf("SetRoutingListLive error = %v, want unknown-role rejection", err)
+	}
+	if _, err := os.Stat(filepath.Join(manager.routingDirectory(), "ghost.txt")); !os.IsNotExist(err) {
+		t.Fatalf("unknown role list was created or failed to inspect: %v", err)
+	}
+	if reloadCalls != 0 {
+		t.Fatalf("unknown role triggered %d Leshy reloads, want none", reloadCalls)
+	}
+}
+
+func TestRegenerateLeshyConfigRejectsStaleOrphanRoutingList(t *testing.T) {
+	manager := hermeticPolicyManager(t)
+	if err := config.WriteRoutingList(manager.routingDirectory(), "ghost", "example.org\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	err := manager.RegenerateLeshyConfig()
+	if err == nil || !strings.Contains(err.Error(), "has no loaded role") {
+		t.Fatalf("RegenerateLeshyConfig error = %v, want stale orphan rejection", err)
+	}
+	if _, err := os.Stat(manager.leshyConfigFile()); !os.IsNotExist(err) {
+		t.Fatalf("failed regeneration wrote or failed to inspect Leshy config: %v", err)
+	}
+}
+
+func TestStartupManagedAuthorityRejectsStaleOrphanRoutingList(t *testing.T) {
+	manager := hermeticPolicyManager(t)
+	if err := config.WriteRoutingList(manager.routingDirectory(), "ghost", "example.org\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := manager.StartupManagedAuthority(t.TempDir()); err != nil {
+		t.Fatalf("StartupManagedAuthority: %v", err)
+	}
+	if _, err := os.Stat(manager.leshyConfigFile()); !os.IsNotExist(err) {
+		t.Fatalf("startup wrote the Leshy config before desired-intent preparation: %v", err)
+	}
+	if err := manager.VerifyStartupLeshyConfig(); err == nil || !strings.Contains(err.Error(), "has no loaded role") {
+		t.Fatalf("VerifyStartupLeshyConfig error = %v, want stale orphan rejection", err)
+	}
+	if _, err := os.Stat(manager.leshyConfigFile()); !os.IsNotExist(err) {
+		t.Fatalf("startup wrote or failed to inspect Leshy config after rejecting an orphan: %v", err)
 	}
 }
 
@@ -275,7 +357,11 @@ func TestSetLeshyReloadHookReplacesSystemRestart(t *testing.T) {
 func TestManagedConfigTransactionUsesInjectedLeshyConfig(t *testing.T) {
 	manager, dir := runtimePathsManager(t)
 	leshyConfig := filepath.Join(dir, "leshy", "config.toml")
-	if err := manager.SetRuntimePaths(RuntimePaths{LeshyConfig: leshyConfig}); err != nil {
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:  leshyConfig,
+		RoutingDir:   filepath.Join(dir, "routing"),
+		BypassConfig: filepath.Join(dir, "leshy", "bypass.conf"),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	// The transition journal render path builds the server section from the

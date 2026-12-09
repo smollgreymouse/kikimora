@@ -280,6 +280,9 @@ func subscriptionFingerprint(snapshot Snapshot) string {
 	// so a transition into or out of it must push even before the replacement
 	// generation shows up in the role rows.
 	parts = append(parts, snapshot.RoleConfigUpdate)
+	// 09G-W4.3: the effective owner is rendered state too — a handover that
+	// changed nothing else must still push.
+	parts = append(parts, snapshot.BypassMode)
 	// 09G-W5.2: every role's configured projection is rendered state — a
 	// display name, endpoint or MTU change must push even when runtime state is
 	// unchanged. ConfiguredRoleSnapshot holds deterministic structs/slices and no
@@ -432,6 +435,14 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 		response.APIError = &APIError{Code: "unsupported_version", Message: response.Error, Retryable: false}
 		return response
 	}
+	m.mu.Lock()
+	bootstrapReadOnly := m.bootstrapReadOnly
+	m.mu.Unlock()
+	if bootstrapReadOnly && !bootstrapReadOnlyMethod(request.Method) {
+		response.Error = "the core is still recovering; only read-only status methods are available"
+		response.APIError = &APIError{Code: "startup_in_progress", Message: response.Error, Retryable: true}
+		return response
+	}
 	// Privileged control methods authenticate before any intent parsing or
 	// mutation (08D1 §31.6, D8 §8.3). A wrong token is a non-retryable denial
 	// with zero registry/kernel mutation.
@@ -552,7 +563,13 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 		var created string
 		created, err = m.CreateTunnelLive(ctx, request.Tunnel)
 		if err == nil {
-			response.Message = fmt.Sprintf("created %s; the role is live and stopped", created)
+			if staged, stageErr := m.managedRoleAddPending(created); stageErr != nil {
+				err = stageErr
+			} else if staged {
+				response.Message = fmt.Sprintf("created %s; staged for the next core restart", created)
+			} else {
+				response.Message = fmt.Sprintf("created %s; the role is live and stopped", created)
+			}
 		}
 	case "GetRoutingLists":
 		// The same generated-config path every other read/write of this run
@@ -607,7 +624,13 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 		var imported string
 		imported, err = m.ImportTunnel(ctx, *request.Import)
 		if err == nil {
-			response.Message = fmt.Sprintf("imported %s; the role is live and stopped", imported)
+			if staged, stageErr := m.managedRoleAddPending(imported); stageErr != nil {
+				err = stageErr
+			} else if staged {
+				response.Message = fmt.Sprintf("imported %s; staged for the next core restart", imported)
+			} else {
+				response.Message = fmt.Sprintf("imported %s; the role is live and stopped", imported)
+			}
 		}
 	case "CreateOpenConnectTunnel":
 		// 09G-W3.8: the structured OpenConnect create; the payload is never
@@ -619,7 +642,13 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 		var created string
 		created, err = m.CreateOpenConnectTunnel(ctx, *request.OpenConnect)
 		if err == nil {
-			response.Message = fmt.Sprintf("created %s; the role is live and stopped", created)
+			if staged, stageErr := m.managedRoleAddPending(created); stageErr != nil {
+				err = stageErr
+			} else if staged {
+				response.Message = fmt.Sprintf("created %s; staged for the next core restart", created)
+			} else {
+				response.Message = fmt.Sprintf("created %s; the role is live and stopped", created)
+			}
 		}
 	case "CreateProfile":
 		var added int
@@ -683,6 +712,8 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 		if apiErr := m.authorizeLeshyRouteIntent(request.LeshyRoute); apiErr != nil {
 			response.Error = apiErr.Message
 			response.APIError = apiErr
+			debugRequest(request.Method, request.Role, request.Profile, started,
+				fmt.Errorf("%s: %s", apiErr.Code, apiErr.Message))
 			return response
 		}
 		switch request.Method {
@@ -702,7 +733,7 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 				// A verdict (denied/conflict) travels inside an OK response:
 				// the DNS layer turns it into a fail-closed SERVFAIL, not a
 				// transport failure. The result already carries the state.
-				debugRequest(request.Method, request.Role, request.Profile, started, nil)
+				debugRequest(request.Method, request.Role, request.Profile, started, ensureErr)
 				response.OK = true
 				return response
 			}
@@ -737,6 +768,16 @@ func (m *Manager) Handle(ctx context.Context, request Request) Response {
 		response.Snapshot = &snapshot
 	}
 	return response
+}
+
+func bootstrapReadOnlyMethod(method string) bool {
+	switch method {
+	case "Handshake", "Snapshot", "GetSnapshot", "Subscribe", "GetManagedLeshyMode",
+		"GetRoutingLists", "GetDiagnosticsSnapshot":
+		return true
+	default:
+		return false
+	}
 }
 
 // isLeshyRouteVerdictError reports whether the error is a controller

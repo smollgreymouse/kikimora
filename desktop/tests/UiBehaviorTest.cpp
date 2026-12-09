@@ -5,12 +5,49 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QLoggingCategory>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QSysInfo>
 #include <QTest>
 
 namespace {
+QStringList *g_capturedQtMessages = nullptr;
+QtMessageHandler g_previousQtMessageHandler = nullptr;
+QString g_suppressedLogValue;
+
+void captureQtMessage(QtMsgType type, const QMessageLogContext &context, const QString &message)
+{
+    if (g_capturedQtMessages)
+        g_capturedQtMessages->append(message);
+    // A failing regression test must not echo its synthetic secret to the test
+    // log while it proves that the product no longer logs credentials.
+    if (g_previousQtMessageHandler && !message.contains(g_suppressedLogValue))
+        g_previousQtMessageHandler(type, context, message);
+}
+
+class ScopedQtMessageCapture final
+{
+public:
+    ScopedQtMessageCapture(QStringList *messages, QString suppressedValue)
+    {
+        g_capturedQtMessages = messages;
+        g_suppressedLogValue = suppressedValue;
+        g_previousQtMessageHandler = qInstallMessageHandler(captureQtMessage);
+    }
+
+    ~ScopedQtMessageCapture()
+    {
+        qInstallMessageHandler(g_previousQtMessageHandler);
+        g_previousQtMessageHandler = nullptr;
+        g_capturedQtMessages = nullptr;
+        g_suppressedLogValue.clear();
+    }
+
+    ScopedQtMessageCapture(const ScopedQtMessageCapture &) = delete;
+    ScopedQtMessageCapture &operator=(const ScopedQtMessageCapture &) = delete;
+};
+
 QQuickItem *itemByName(QObject *root, const char *name)
 {
     return root ? root->findChild<QQuickItem *>(QString::fromLatin1(name)) : nullptr;
@@ -196,7 +233,11 @@ private slots:
 
         // server-missing / connection-refused: the core is not running; the
         // Initialize action appears on Linux lanes only.
-        const bool linuxLane = QSysInfo::productType() != QStringLiteral("windows");
+#if defined(Q_OS_LINUX)
+        constexpr bool linuxLane = true;
+#else
+        constexpr bool linuxLane = false;
+#endif
         for (const QString &problem : {QStringLiteral("server-missing"),
                                        QStringLiteral("connection-refused")}) {
             fixture.core.setConnectionProblem(problem);
@@ -532,6 +573,29 @@ private slots:
         QCOMPARE(save->property("enabled").toBool(), false);
         QCOMPARE(secretField->property("text").toString(), QString());
 
+        // A write-only AWG credential must reach the fake core without ever
+        // entering QML/Qt logs. Use only a synthetic sentinel and suppress it
+        // from the test runner even if this regression is ever reintroduced.
+        const QString secretSentinel = QStringLiteral("kikimora-test-secret-sentinel");
+        QTRY_VERIFY_WITH_TIMEOUT(!detail->property("configBusy").toBool(), 1000);
+        QVERIFY(secretField->metaObject()->invokeMethod(secretField, "textEdited",
+                                                        Q_ARG(QString, secretSentinel)));
+        secretField->setProperty("text", secretSentinel);
+        QTRY_VERIFY_WITH_TIMEOUT(!detail->property("draftSecret").toString().isEmpty(), 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(save->property("enabled").toBool(), 1000);
+        QStringList capturedMessages;
+        {
+            ScopedQtMessageCapture capture(&capturedMessages, secretSentinel);
+            QMetaObject::invokeMethod(save, "clicked");
+            QTRY_VERIFY_WITH_TIMEOUT(!detail->property("configDirty").toBool(), 2000);
+        }
+        const auto updatedRole = fixture.core.roles()->roleAt(
+            fixture.core.roles()->rowForId(QStringLiteral("primary")));
+        QVERIFY(updatedRole.configuredProtocol.value(QStringLiteral("private_key_set")).toBool());
+        for (const QString &message : capturedMessages)
+            QVERIFY2(!message.contains(secretSentinel), "write-only credentials must not be logged");
+        QCOMPARE(secretField->property("text").toString(), QString());
+
         // A rejected field is named on the core's own field-error surface: the
         // request-scoped completion carries the field keys.
         auto *status = detail->findChild<QQuickItem *>(QStringLiteral("roleConfigStatus"));
@@ -763,7 +827,7 @@ private slots:
         QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier, settledClickPoint(action, fixture.window));
         QTRY_COMPARE_WITH_TIMEOUT(fixture.core.roles()->roleAt(0).state, QStringLiteral("Ready"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(!drawer->property("opened").toBool(), 1000);
-        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.aggregateState(), QStringLiteral("Recovering"), 1000);
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.aggregateState(), QStringLiteral("Ready"), 1000);
     }
 
     void connectCircleDrivesGlobalLifecycle()
@@ -846,6 +910,36 @@ private slots:
         QCOMPARE(fixture.core.roles()->roleAt(1).state, QStringLiteral("Stopped"));
     }
 
+    void fakeAggregateFollowsDesiredRoleStates()
+    {
+        FakeCoreBackend core;
+        QCOMPARE(core.aggregateState(), QStringLiteral("Stopped"));
+
+        core.roleActionByName(QStringLiteral("primary"), QStringLiteral("connect"));
+        QVERIFY(core.roles()->roleAt(0).desiredEnabled);
+        QCOMPARE(core.aggregateState(), QStringLiteral("Ready"));
+        core.roleActionByName(QStringLiteral("primary"), QStringLiteral("disconnect"));
+        QVERIFY(!core.roles()->roleAt(0).desiredEnabled);
+        QCOMPARE(core.aggregateState(), QStringLiteral("Stopped"));
+
+        const QStringList expected{
+            QStringLiteral("Recovering"),
+            QStringLiteral("WaitingForUnderlay"),
+            QStringLiteral("PartiallyReady"),
+            QStringLiteral("Ready"),
+            QStringLiteral("Recovering"),
+            QStringLiteral("PartiallyReady"),
+            QStringLiteral("Connecting"),
+            QStringLiteral("Recovering"),
+            QStringLiteral("Failed"),
+            QStringLiteral("PartiallyReady"),
+        };
+        for (const QString &state : expected) {
+            core.nextDemoScenario();
+            QCOMPARE(core.aggregateState(), state);
+        }
+    }
+
     void roleAggregationAcrossRoles()
     {
         Fixture fixture;
@@ -888,7 +982,7 @@ private slots:
             QCOMPARE(action->property("text").toString(), QStringLiteral("Disconnect this role"));
             QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier, settledClickPoint(action, fixture.window));
             waitDrawerClose(drawer);
-            QCOMPARE(fixture.core.aggregateState(), i == 0 ? QStringLiteral("Recovering")
+            QCOMPARE(fixture.core.aggregateState(), i == 0 ? QStringLiteral("Ready")
                                                           : QStringLiteral("Stopped"));
             QCOMPARE(fixture.core.roles()->roleAt(i).state, QStringLiteral("Stopped"));
         }
@@ -1172,6 +1266,62 @@ private slots:
         // The active profile is "default" again, so its own preference is
         // direct; the row must NOT show the other profile's stored role.
         QCOMPARE(combo->property("currentIndex").toInt(), 0);
+    }
+
+    // W6.7 step 13: an inactive profile can store a disconnected role as its
+    // future default without switching the currently active profile.
+    void inactiveProfileDefaultCanBeSetFromProfileDrawer()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.root);
+        QVERIFY(fixture.window);
+
+        fixture.core.setTunnelProfiles(QStringLiteral("primary"), {QStringLiteral("default")});
+        fixture.core.setTunnelProfiles(QStringLiteral("secondary"), {QStringLiteral("work")});
+        QCOMPARE(fixture.core.activeProfile(), QStringLiteral("default"));
+        QCOMPARE(fixture.core.profileDefault(QStringLiteral("work")), QStringLiteral("direct"));
+        const auto secondaryRow = fixture.core.roles()->rowForId(QStringLiteral("secondary"));
+        QVERIFY(secondaryRow >= 0);
+        QCOMPARE(fixture.core.roles()->roleAt(secondaryRow).state, QStringLiteral("Stopped"));
+
+        auto *openArea = qobject_cast<QQuickItem *>(itemByName(fixture.root, "openProfileDrawerArea"));
+        auto *profileDrawer = objectByName(fixture.root, "profileDrawer");
+        QVERIFY(openArea);
+        QVERIFY(profileDrawer);
+        QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
+                          settledClickPoint(openArea, fixture.window));
+        QTRY_VERIFY_WITH_TIMEOUT(profileDrawer->property("opened").toBool(), 1000);
+
+        auto *profileSelector = itemByName(fixture.root, "profileDrawerProfileCombo");
+        QVERIFY(profileSelector);
+        const int workIndex = fixture.core.profiles().indexOf(QStringLiteral("work"));
+        QVERIFY(workIndex >= 0);
+        QTRY_COMPARE_WITH_TIMEOUT(profileSelector->property("count").toInt(),
+                                  fixture.core.profiles().size(), 1000);
+        QVERIFY(profileSelector->metaObject()->invokeMethod(profileSelector, "activated",
+                                                            Q_ARG(int, workIndex)));
+        QTRY_COMPARE_WITH_TIMEOUT(profileDrawer->property("profileName").toString(),
+                                  QStringLiteral("work"), 1000);
+        QCOMPARE(fixture.core.activeProfile(), QStringLiteral("default"));
+
+        auto *defaultCombo = itemByName(fixture.root, "profileDefaultRouteCombo");
+        auto *inactiveNote = itemByName(fixture.root, "inactiveProfileDefaultNote");
+        QVERIFY(defaultCombo);
+        QVERIFY(inactiveNote);
+        QTRY_COMPARE_WITH_TIMEOUT(defaultCombo->property("count").toInt(), 2, 1000);
+        QCOMPARE(defaultCombo->property("currentIndex").toInt(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(inactiveNote->isVisible(), 1000);
+        QVERIFY(inactiveNote->property("text").toString().contains(QStringLiteral("work")));
+
+        // The inactive profile may choose its disconnected role as a future
+        // preference. This must not change the live default owner or active profile.
+        QVERIFY(defaultCombo->metaObject()->invokeMethod(defaultCombo, "activated", Q_ARG(int, 1)));
+        QTRY_COMPARE_WITH_TIMEOUT(fixture.core.profileDefault(QStringLiteral("work")),
+                                  QStringLiteral("secondary"), 1000);
+        QCOMPARE(fixture.core.activeProfile(), QStringLiteral("default"));
+        QCOMPARE(fixture.core.bypassMode(), QStringLiteral("direct"));
+        QCOMPARE(fixture.core.roles()->roleAt(secondaryRow).state, QStringLiteral("Stopped"));
+        QTRY_COMPARE_WITH_TIMEOUT(defaultCombo->property("currentIndex").toInt(), 1, 1000);
     }
 
     // --- U3: fail-closed safety presentation (docs/roadmap.md §10) ---

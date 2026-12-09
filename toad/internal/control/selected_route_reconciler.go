@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/smollgreymouse/kikimora/toad/internal/config"
+	"github.com/smollgreymouse/kikimora/toad/internal/core"
 	"github.com/smollgreymouse/kikimora/toad/internal/platform"
 	"github.com/smollgreymouse/kikimora/toad/internal/routing"
 )
@@ -400,10 +402,21 @@ func (r *selectedRouteReconciler) processBatch(ctx context.Context, batch routin
 	if sr == nil {
 		return nil
 	}
+	Debugf("selected-route invalidation kind=%s prefix=%q ifindex=%d sequence=%d startup_restore_pending=%t",
+		batch.Kind, batch.Prefix, batch.IfIndex, batch.Sequence, r.anyStartupRestorePending())
 	var err error
 	switch batch.Kind {
 	case routing.SelectedInvalidatePrefix:
-		err = sr.handlePrefixInvalidation(ctx, batch.Prefix)
+		if r.anyStartupRestorePending() {
+			// Prefix events can be the only events emitted after startup
+			// recovery retires its last park. A targeted reconcile cannot
+			// complete the startup gate; use the same read-only full proof
+			// that owns CompleteStartupRestore.
+			sr.ClearAllVerification()
+			err = r.audit(ctx)
+		} else {
+			err = sr.handlePrefixInvalidation(ctx, batch.Prefix)
+		}
 	case routing.SelectedInvalidateInterface:
 		err = sr.handleInterfaceInvalidation(ctx, batch.IfIndex)
 	case routing.SelectedInvalidateFull:
@@ -430,14 +443,6 @@ func (r *selectedRouteReconciler) currentSequence() uint64 {
 // stable snapshot, and the processed sequence advances only when the whole
 // reconcile succeeded.
 func (r *selectedRouteReconciler) audit(ctx context.Context) error {
-	if r.routes == nil {
-		return nil
-	}
-	if r.writerUnsupported.Load() {
-		// §4: no selected-route writer exists on this platform; there is
-		// nothing to audit and nothing to repair.
-		return nil
-	}
 	if !r.auditRunning.CompareAndSwap(false, true) {
 		r.auditSkipped.Add(1)
 		if sr := r.manager.selectedRoutes; sr != nil {
@@ -448,7 +453,40 @@ func (r *selectedRouteReconciler) audit(ctx context.Context) error {
 		return fmt.Errorf("audit skipped: previous audit still running")
 	}
 	defer r.auditRunning.Store(false)
+	return r.auditSnapshot(ctx)
+}
 
+// auditAfterStartupRestore waits for the current audit to finish, then asks
+// the reconciler for a fresh read-only proof after recovery retired its parks.
+// The role remains frozen until this proof completes the startup gate.
+func (r *selectedRouteReconciler) auditAfterStartupRestore(ctx context.Context, role string) error {
+	if !r.startupRestorePending(role) {
+		return nil
+	}
+	for !r.auditRunning.CompareAndSwap(false, true) {
+		timer := time.NewTimer(5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	defer r.auditRunning.Store(false)
+	return r.auditSnapshotForRole(ctx, role)
+}
+
+func (r *selectedRouteReconciler) auditSnapshot(ctx context.Context) error {
+	if r.routes == nil {
+		return nil
+	}
+	if r.writerUnsupported.Load() {
+		// §4: no selected-route writer exists on this platform; there is
+		// nothing to audit and nothing to repair.
+		return nil
+	}
 	snapshot, err := r.stableSnapshot(ctx)
 	r.audits.Add(1)
 	if sr := r.manager.selectedRoutes; sr != nil {
@@ -457,6 +495,7 @@ func (r *selectedRouteReconciler) audit(ctx context.Context) error {
 	if err != nil {
 		r.auditFailures.Add(1)
 		r.manager.selectedRoutes.ClearAllVerification()
+		r.requestStartupRestoreRecovery("retry managed selected-route startup restore after an unstable snapshot")
 		return err
 	}
 	if err := r.reconcileSnapshotChecked(ctx, snapshot); err != nil {
@@ -469,6 +508,43 @@ func (r *selectedRouteReconciler) audit(ctx context.Context) error {
 	r.processedSequence.Store(snapshot.Sequence)
 	if sr := r.manager.selectedRoutes; sr != nil {
 		sr.noteProcessedSequence(snapshot.Sequence)
+	}
+	return nil
+}
+
+// auditSnapshotForRole proves one role's startup restore. It holds that role's
+// mutation lock before taking the fresh kernel snapshot and keeps it through
+// the proof, so the registry/checkpoint view cannot change underneath the
+// snapshot. Rows for every owner remain visible at each checked prefix; the
+// global auditSnapshot continues to reconcile every managed role.
+func (r *selectedRouteReconciler) auditSnapshotForRole(ctx context.Context, role string) error {
+	if r.routes == nil {
+		return nil
+	}
+	if r.writerUnsupported.Load() {
+		return nil
+	}
+	sr := r.manager.selectedRoutes
+	if sr == nil {
+		return nil
+	}
+	state := sr.roleState(role)
+	state.applyMu.Lock()
+	defer state.applyMu.Unlock()
+
+	snapshot, err := r.stableSnapshot(ctx)
+	r.audits.Add(1)
+	sr.recordAudit(err != nil)
+	if err != nil {
+		r.auditFailures.Add(1)
+		sr.ClearVerification(role)
+		r.manager.requestManagedSelectedRecovery(role, "retry managed selected-route startup restore after an unstable snapshot")
+		return err
+	}
+	if err := r.reconcileRoleSnapshotLocked(ctx, snapshot, role); err != nil {
+		r.auditFailures.Add(1)
+		sr.ClearVerification(role)
+		return fmt.Errorf("audit restored role %q: %w", role, err)
 	}
 	return nil
 }
@@ -494,7 +570,20 @@ func (r *selectedRouteReconciler) reconcileSnapshotChecked(ctx context.Context, 
 				complete = false
 				continue
 			}
-			err := r.auditRecord(ctx, role, *current, snapshot.Rows[entry.Prefix], sr, m)
+			deferred, err := sr.bypassHandoverAuditDeferred(role, *current)
+			if err != nil {
+				state.applyMu.Unlock()
+				return err
+			}
+			if deferred {
+				// The durable handover transaction owns only this exact target
+				// bypass row until park removal is proven. It is not marked
+				// verified; the rest of the managed snapshot still proceeds.
+				state.applyMu.Unlock()
+				complete = false
+				continue
+			}
+			err = r.auditRecord(ctx, role, *current, snapshot.Rows[entry.Prefix], sr, m)
 			state.applyMu.Unlock()
 			if err != nil {
 				return err
@@ -503,9 +592,56 @@ func (r *selectedRouteReconciler) reconcileSnapshotChecked(ctx context.Context, 
 				complete = false
 			}
 		}
-		if state.restorePending && complete && sr.CompleteStartupRestore(role) {
+		if r.startupRestorePending(role) && complete {
+			completed := sr.CompleteStartupRestore(role)
+			Debugf("selected-route startup restore audit role=%q records=%d gate_opened=%t",
+				role, len(entries), completed)
+			if completed {
+				continue
+			}
+		}
+	}
+	return nil
+}
+
+// reconcileRoleSnapshotLocked applies the read-only startup proof to one role
+// while the caller holds its applyMu. The snapshot still contains all kernel
+// rows, so any foreign same-prefix route or park remains a conflict.
+func (r *selectedRouteReconciler) reconcileRoleSnapshotLocked(
+	ctx context.Context,
+	snapshot stableSelectedSnapshot,
+	role string,
+) error {
+	sr := r.manager.selectedRoutes
+	entries := sr.RegistrySnapshot(role)
+	complete := len(entries) > 0
+	for _, entry := range entries {
+		current, ok := sr.registryEntry(role, entry.Prefix)
+		if !ok || current.State != entry.State || current.Desired != entry.Desired {
+			// The caller holds this role's mutation lock, but retain the stale
+			// record check to fail closed if an out-of-band writer is introduced.
+			complete = false
 			continue
 		}
+		deferred, err := sr.bypassHandoverAuditDeferred(role, *current)
+		if err != nil {
+			return err
+		}
+		if deferred {
+			complete = false
+			continue
+		}
+		if err := r.auditRecord(ctx, role, *current, snapshot.Rows[entry.Prefix], sr, r.manager); err != nil {
+			return err
+		}
+		if current.State != routing.SelectedActive {
+			complete = false
+		}
+	}
+	if r.startupRestorePending(role) && complete {
+		completed := sr.CompleteStartupRestore(role)
+		Debugf("selected-route startup restore audit role=%q records=%d gate_opened=%t",
+			role, len(entries), completed)
 	}
 	return nil
 }
@@ -515,14 +651,16 @@ func (r *selectedRouteReconciler) reconcileSnapshotChecked(ctx context.Context, 
 func (r *selectedRouteReconciler) auditRecord(ctx context.Context, role string, entry routing.SelectedRoute, rows []routing.SelectedKernelRow, sr *SelectedRouteManager, m *Manager) error {
 	if entry.Park != nil {
 		// §10.3: the observer never unparks — parks ride the recovery.
-		if sr.roleState(role).restorePending {
+		if r.startupRestorePending(role) {
+			Debugf("selected-route startup restore retains park role=%q prefix=%q state=%s",
+				role, entry.Prefix, entry.Park.State)
 			m.requestManagedSelectedRecovery(role, "resume checkpointed managed park transaction")
 		}
 		return nil
 	}
-	if sr.roleState(role).restorePending {
-		m.requestManagedSelectedRecovery(role, "resume restored managed ownership")
-		return nil
+	if r.startupRestorePending(role) {
+		_, err := r.reverifyStartupRestoreRecord(role, entry, rows, sr, m)
+		return err
 	}
 
 	// §37.11: the audit classifier is the planner's — any unauthorized
@@ -570,6 +708,114 @@ func (r *selectedRouteReconciler) auditRecord(ctx context.Context, role string, 
 		return err
 	}
 	return nil
+}
+
+func (r *selectedRouteReconciler) startupRestorePending(role string) bool {
+	sr := r.manager.selectedRoutes
+	if sr == nil {
+		return false
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	state := sr.roles[role]
+	return state != nil && state.restorePending
+}
+
+func (r *selectedRouteReconciler) anyStartupRestorePending() bool {
+	for _, role := range r.manager.managedRoleNames() {
+		if r.startupRestorePending(role) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *selectedRouteReconciler) requestStartupRestoreRecovery(reason string) {
+	sr := r.manager.selectedRoutes
+	if sr == nil {
+		return
+	}
+	for _, role := range r.manager.managedRoleNames() {
+		if r.startupRestorePending(role) {
+			r.manager.requestManagedSelectedRecovery(role, reason)
+		}
+	}
+}
+
+// reverifyStartupRestoreRecord is a read-only startup proof. A restored
+// checkpoint has no live verification token, so Full invalidation may mint a
+// replacement only after the current activation, role publication, route
+// generation and exact kernel row all match the restored record.
+func (r *selectedRouteReconciler) reverifyStartupRestoreRecord(role string, entry routing.SelectedRoute, rows []routing.SelectedKernelRow, sr *SelectedRouteManager, m *Manager) (bool, error) {
+	if entry.State != routing.SelectedActive || entry.Owned == nil || *entry.Owned != entry.Desired || entry.Park != nil {
+		m.requestManagedSelectedRecovery(role, "resume restored managed ownership")
+		return false, nil
+	}
+
+	sr.mu.Lock()
+	state := sr.roles[role]
+	fenceSet := state != nil && state.startupFenceSet
+	expectedFence := selectedActivationFence{}
+	expectedRouteGeneration := uint64(0)
+	currentRouteGeneration := uint64(0)
+	if state != nil {
+		expectedFence = state.startupFence
+		expectedRouteGeneration = state.startupRouteGeneration
+		currentRouteGeneration = state.routeGeneration
+	}
+	sr.mu.Unlock()
+
+	currentFence, fenceOK := sr.activationFenceFor(role)
+	if !fenceSet || !fenceOK || expectedFence.ActivationID == "" || expectedFence.ModeGeneration == 0 ||
+		currentFence != expectedFence || expectedRouteGeneration == 0 || currentRouteGeneration != expectedRouteGeneration {
+		m.requestManagedSelectedRecovery(role, "resume restored managed ownership after an activation or generation change")
+		return false, nil
+	}
+
+	runtime, runtimeOK := sr.roleRuntime(role)
+	if !runtimeOK || !runtime.Desired || runtime.State != core.RoleReady || !runtime.Validation.Healthy || runtime.ValidatedEpoch == 0 ||
+		!runtime.Toad.RouteReady || runtime.ToadGeneration != entry.ToadGeneration || runtime.Toad.Generation != entry.ToadGeneration ||
+		entry.Interface == "" || runtime.Toad.InterfaceName != entry.Interface || runtime.Toad.IfIndex != entry.Desired.IfIndex ||
+		!runtime.Publication.Published || runtime.Publication.Interface != entry.Interface || runtime.Publication.Generation == 0 {
+		m.requestManagedSelectedRecovery(role, "resume restored managed ownership after role publication changed")
+		return false, nil
+	}
+	if entry.Zone == config.BypassList {
+		m.mu.Lock()
+		owner, ownsBypass := m.bypassOwnerLocked()
+		transition := m.bypassTransition.Active
+		m.mu.Unlock()
+		if !ownsBypass || owner != role || transition || runtime.Publication.Zone == "" {
+			m.requestManagedSelectedRecovery(role, "resume restored managed bypass ownership")
+			return false, nil
+		}
+	} else if runtime.Publication.Zone != entry.Zone {
+		m.requestManagedSelectedRecovery(role, "resume restored managed ownership after zone publication changed")
+		return false, nil
+	}
+	familyReady := runtime.Validation.Families.IPv4.Ready && runtime.Publication.Families.IPv4.Ready
+	if !entry.Prefix.Addr().Is4() {
+		familyReady = runtime.Validation.Families.IPv6.Ready && runtime.Publication.Families.IPv6.Ready
+	}
+	if !familyReady {
+		m.requestManagedSelectedRecovery(role, "resume restored managed ownership after family readiness changed")
+		return false, nil
+	}
+
+	if _, err := routing.PlanSelectedRoute(rows, &entry); err != nil {
+		conflict := fmt.Errorf("foreign same-prefix row on %s: %v", entry.Prefix, err)
+		m.failSelectedRouteIntegrity(role, conflict)
+		return false, conflict
+	}
+	if len(rows) == 1 && rows[0].Kind == routing.SelectedKernelRoute && routing.SelectedRowMatchesIdentity(rows[0], entry.Desired) {
+		sr.mintVerificationToken(role, entry)
+		return true, nil
+	}
+
+	// Startup audit never repairs a missing row. The recovery driver owns any
+	// kernel mutation and the role stays frozen until it proves the full path.
+	m.requestManagedSelectedRecovery(role, "resume restored managed ownership after an exact route was not observed")
+	return false, nil
 }
 
 // startTicker is the injectable ticker seam: tests replace it with a fake

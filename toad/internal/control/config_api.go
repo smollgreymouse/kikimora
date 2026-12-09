@@ -49,19 +49,11 @@ func (m *Manager) roleIPv6CacheLocked() map[string]bool {
 	return out
 }
 
-// CreateTunnel writes a new toad configuration next to the ones the manager was started
-// with and returns its path.
-//
-// The composition is fixed at construction, so the new tunnel appears in the snapshot only
-// after the core restarts; the callers report that instead of pretending otherwise.
+// CreateTunnel preserves the legacy Go entry point while using the same
+// serialized create transaction as the API. Managed activations stage the
+// addition for startup replay; local activations enroll the stopped role live.
 func (m *Manager) CreateTunnel(spec *config.TunnelSpec) (string, error) {
-	if spec == nil {
-		return "", fmt.Errorf("tunnel spec is required")
-	}
-	if m.configDir == "" {
-		return "", fmt.Errorf("the core has no configuration directory")
-	}
-	return config.CreateTunnel(m.configDir, *spec)
+	return m.CreateTunnelLive(context.Background(), spec)
 }
 
 // profileSettlement carries the fenced convergence a profile or membership
@@ -93,6 +85,10 @@ func (m *Manager) SetTunnelProfiles(name string, profiles []string) (string, err
 		m.policyMu.Unlock()
 		return "", err
 	}
+	if err := m.rejectPolicyMutationLocked("move a role between profiles", ""); err != nil {
+		m.policyMu.Unlock()
+		return "", err
+	}
 	if err := m.rejectConfigUpdateLocked("moving a role between profiles"); err != nil {
 		m.policyMu.Unlock()
 		return "", err
@@ -112,10 +108,18 @@ func (m *Manager) setTunnelProfilesPolicyLocked(name string, profiles []string) 
 	if len(profiles) == 0 {
 		return "", profileSettlement{}, fmt.Errorf("role %q needs at least one profile", name)
 	}
-	// Moving the role that carries the global default route out of the live
-	// profile would leave the catch-all pointing at a disabled tunnel.
+	profiles = slices.Clone(profiles)
+	// Capture the complete old and planned desired states while the policy
+	// transaction is serialized. Nothing is published until the journal commits.
 	m.mu.Lock()
+	var activeProfile string
+	var oldProfiles []string
+	var loaded bool
+	var activeWillMove bool
+	var wantedActiveRoles map[string]bool
+	var previousDesired PersistedDesiredState
 	if r, ok := m.roles[name]; ok {
+		loaded = true
 		mode := m.bypassModeLocked()
 		if mode != "" && mode != config.BypassDirect && mode == name &&
 			slices.Contains(r.cfg.Profiles, m.activeProfile) && !slices.Contains(profiles, m.activeProfile) {
@@ -123,117 +127,79 @@ func (m *Manager) setTunnelProfilesPolicyLocked(name string, profiles []string) 
 			m.mu.Unlock()
 			return "", profileSettlement{}, fmt.Errorf("role %q carries the global default route in the active profile %q; set the default route to %q first", name, active, config.BypassDirect)
 		}
+		activeProfile = m.activeProfile
+		oldProfiles = slices.Clone(r.cfg.Profiles)
+		activeWillMove = slices.Contains(oldProfiles, activeProfile) != slices.Contains(profiles, activeProfile)
+		if activeWillMove {
+			wantedActiveRoles = m.activeProfileRolesLocked()
+			wantedActiveRoles[name] = slices.Contains(profiles, activeProfile)
+			previousDesired = m.previousDesiredLocked()
+		}
 	}
 	m.mu.Unlock()
 
-	tx, err := config.PrepareProfileComposition(m.configDir, config.ProfileCompositionPlan{
+	plan := config.ProfileCompositionPlan{
 		Memberships: []config.ProfileMembership{{Role: name, Profiles: profiles}},
-	})
+	}
+	ctx := context.Background()
+
+	var undoActive bool
+	var tx *config.ProfileCompositionTxn
+	var err error
+	if loaded && activeWillMove {
+		tx, undoActive, err = m.prepareProfileCompositionPlan(plan)
+	} else {
+		tx, err = config.PrepareProfileComposition(m.configDir, plan)
+	}
 	if err != nil {
 		return "", profileSettlement{}, err
 	}
-
-	ctx := context.Background()
-	m.mu.Lock()
-	r, ok := m.roles[name]
-	if !ok {
-		// A disk-only move: the role is not part of the running composition,
-		// so there is no memory or desired state to reconcile. The durable
-		// single-file atomic write is sufficient (R8A §1.6).
-		m.mu.Unlock()
-		if err := tx.Commit(); err != nil {
-			return "", profileSettlement{}, err
-		}
-		return filepath.Join(m.configDir, strings.TrimSpace(name)+".toml"), profileSettlement{}, nil
-	}
-	active := m.activeProfile
-	oldProfiles := slices.Clone(r.cfg.Profiles)
-	wasMember := slices.Contains(oldProfiles, active)
-	activeWillMove := wasMember != slices.Contains(profiles, active)
-	m.mu.Unlock()
-
-	// R8A §1.6: for a LOADED role whose active-membership changes, the
-	// transaction spans the role TOML + desired.json + live intent — the
-	// crash journal must cover it, exactly like the profile-set edits.
-	var undoActive bool
-	if m.stateDir != "" && activeWillMove {
-		var undoFiles []config.ProfileUndoFile
-		for _, snap := range tx.Snapshots() {
-			undoFiles = append(undoFiles, config.ProfileUndoFile{
-				Kind:    "role",
-				Name:    snap.Role,
-				Existed: snap.Existed,
-				Mode:    uint32(snap.Mode),
-				Data:    snap.Data,
-			})
-		}
-		desiredPath := filepath.Join(m.stateDir, "desired.json")
-		snap, snapErr := snapshotPolicyFile(desiredPath)
-		if snapErr != nil {
-			return "", profileSettlement{}, snapErr
-		}
-		undoFiles = append(undoFiles, config.ProfileUndoFile{
-			Kind:    "desired",
-			Existed: snap.Existed,
-			Mode:    uint32(snap.Mode),
-			Data:    snap.Data,
-		})
-		if err := config.WriteProfileCompositionUndo(m.stateDir, config.ProfileCompositionUndo{Files: undoFiles}); err != nil {
-			return "", profileSettlement{}, fmt.Errorf("write the profile composition undo journal: %w", err)
-		}
-		undoActive = true
-	}
-
 	if err := tx.Commit(); err != nil {
+		return "", profileSettlement{}, m.failProfileCompositionTransaction(ctx, tx, undoActive, previousDesired, false, err)
+	}
+
+	desiredWriteAttempted := false
+	desiredPersisted := false
+	if loaded && activeWillMove {
+		desired := PersistedDesiredState{
+			Schema:        DesiredStateSchema,
+			ActiveProfile: activeProfile,
+			Roles:         wantedActiveRoles,
+		}
+		desiredWriteAttempted, err = m.persistProfileDesiredCandidate(ctx, desired)
+		if err != nil {
+			return "", profileSettlement{}, m.failProfileCompositionTransaction(ctx, tx, undoActive, previousDesired, desiredWriteAttempted, err)
+		}
+		desiredPersisted = desiredWriteAttempted
+	}
+	if err := m.commitProfileComposition(tx, undoActive, ctx, previousDesired, desiredWriteAttempted); err != nil {
 		return "", profileSettlement{}, err
 	}
 
 	m.mu.Lock()
 	var settlement profileSettlement
-	var applyErr error
-	r, ok = m.roles[name]
-	if ok {
-		r.cfg.Profiles = profiles
+	if r, ok := m.roles[name]; ok {
+		r.cfg.Profiles = slices.Clone(profiles)
 		m.rebuildProfileMapLocked()
-		if isMember := slices.Contains(profiles, active); wasMember != isMember {
-			// Moving a role into or out of the live profile is a composition
-			// change, not just a disk edit: the role must start or settle down
-			// without a core restart (PROD1, 2026-11-16 audit §2.1).
-			var changed []string
-			var want map[string]bool
-			var epoch uint64
-			changed, want, epoch, applyErr = m.applyActiveProfileIntentLocked(ctx)
-			settlement = profileSettlement{epoch: epoch, changed: changed, want: want}
-		}
-		if applyErr != nil {
-			// applyActiveProfileIntentLocked already restored the desired
-			// flags; restore the in-memory membership and the committed TOMLs
-			// so no half-applied composition survives (AUD1 §2.4).
-			r.cfg.Profiles = oldProfiles
-			m.rebuildProfileMapLocked()
-			m.bumpLocked()
-			m.mu.Unlock()
-			rollbackErr := tx.Rollback()
-			if rollbackErr != nil && undoActive {
-				m.mu.Lock()
-				m.quarantinePolicyAuthorityLocked("the tunnel membership rollback is unproved: " + rollbackErr.Error())
-				m.mu.Unlock()
-			} else if undoActive {
-				if err := config.RemoveProfileCompositionUndo(m.stateDir); err != nil {
-					rollbackErr = fmt.Errorf("consume the profile composition undo journal: %w", err)
-				}
-			}
-			return "", profileSettlement{}, errors.Join(
-				fmt.Errorf("reconcile active profile %q: %w", active, applyErr), rollbackErr)
+		if activeWillMove {
+			settlement = m.publishActiveProfileIntentLocked(ctx, wantedActiveRoles, desiredPersisted)
 		}
 	}
 	m.bumpLocked()
 	m.mu.Unlock()
-	// R8A §1.5: the durable linearization point for the membership move.
-	if undoActive {
-		if err := config.MarkProfileCompositionCommitted(m.stateDir); err != nil {
-			return "", settlement, fmt.Errorf("mark the profile composition committed: %w", err)
+	if activeWillMove {
+		// Moving a role into or out of the active profile changes the durable
+		// desired composition and must publish a matching default-policy proof.
+		if err := m.publishDesiredDefaultPolicyProofLocked(ctx); err != nil {
+			m.mu.Lock()
+			m.quarantinePolicyAuthorityLocked(policyAuthorityProfileComposition, "composition",
+				"the committed active-profile membership has no desired/default proof: "+err.Error())
+			m.mu.Unlock()
+			return "", profileSettlement{}, fmt.Errorf("prove the committed active-profile membership: %w", err)
 		}
+	}
+	if undoActive {
+		m.cleanupProfileCompositionJournal()
 	}
 	return filepath.Join(m.configDir, strings.TrimSpace(name)+".toml"), settlement, nil
 }
@@ -260,6 +226,10 @@ func (m *Manager) CreateProfile(profile string, roles []string) (int, error) {
 		m.policyMu.Unlock()
 		return 0, err
 	}
+	if err := m.rejectPolicyMutationLocked("create a profile", ""); err != nil {
+		m.policyMu.Unlock()
+		return 0, err
+	}
 	if err := m.rejectConfigUpdateLocked("creating a profile"); err != nil {
 		m.policyMu.Unlock()
 		return 0, err
@@ -282,6 +252,10 @@ func (m *Manager) CreateProfile(profile string, roles []string) (int, error) {
 func (m *Manager) SetProfileRoles(profile string, roles []string) error {
 	m.policyMu.Lock()
 	if err := m.rejectSwitchLocked("editing the profile roles"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
+	if err := m.rejectPolicyMutationLocked("edit the profile roles", ""); err != nil {
 		m.policyMu.Unlock()
 		return err
 	}
@@ -327,6 +301,10 @@ func (m *Manager) setProfileRolesPolicyLocked(ctx context.Context, profile strin
 
 	var changes []membershipChange
 	added := false
+	var activeProfile string
+	var activeChange bool
+	var wantedActiveRoles map[string]bool
+	var previousDesired PersistedDesiredState
 	m.mu.Lock()
 	if _, ok := m.profileToRoles[name]; !ok && !declare {
 		m.mu.Unlock()
@@ -403,163 +381,80 @@ func (m *Manager) setProfileRolesPolicyLocked(ctx context.Context, profile strin
 		}
 		plan.ProfileDefaults = &defaults
 	}
+	activeProfile = m.activeProfile
+	activeChange = name == activeProfile
+	if activeChange {
+		wantedActiveRoles = m.activeProfileRolesLocked()
+		for _, change := range changes {
+			wantedActiveRoles[change.role] = slices.Contains(change.profiles, activeProfile)
+		}
+		previousDesired = m.previousDesiredLocked()
+	}
 	m.mu.Unlock()
 
-	var tx *config.ProfileCompositionTxn
-	// PC8A §1.4: the undo journal makes the multi-file edit crash-atomic.
-	// The exact original desired.json image is captured when a
-	// FileDesiredStateStore backs the manager, and the journal is durably
-	// written BEFORE any policy mutation; it is removed only after the commit
-	// point (successful desired-state persistence), so a journal at process
-	// start always means "roll back".
-	var undoFiles []config.ProfileUndoFile
-	undoActive := false
-	if m.configDir != "" && (len(plan.Memberships) > 0 || plan.DeclaredProfiles != nil || plan.ProfileDefaults != nil) {
-		prepared, err := config.PrepareProfileComposition(m.configDir, plan)
+	policyChanged := len(plan.Memberships) > 0 || plan.DeclaredProfiles != nil || plan.ProfileDefaults != nil
+	if !policyChanged && !activeChange {
+		return added, profileSettlement{}, nil
+	}
+	tx, undoActive, err := m.prepareProfileCompositionPlan(plan)
+	if err != nil {
+		return false, profileSettlement{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, profileSettlement{}, m.failProfileCompositionTransaction(ctx, tx, undoActive, previousDesired, false, err)
+	}
+
+	desiredWriteAttempted := false
+	desiredPersisted := false
+	if activeChange {
+		desired := PersistedDesiredState{
+			Schema:        DesiredStateSchema,
+			ActiveProfile: activeProfile,
+			Roles:         wantedActiveRoles,
+		}
+		desiredWriteAttempted, err = m.persistProfileDesiredCandidate(ctx, desired)
 		if err != nil {
-			return false, profileSettlement{}, err
+			return false, profileSettlement{}, m.failProfileCompositionTransaction(ctx, tx, undoActive, previousDesired, desiredWriteAttempted, err)
 		}
-		// PC8A §1.4: the undo journal requires the hardened state root. A
-		// development/test manager without a stateDir keeps the existing
-		// in-process rollback and durable single-file writes (no cross-
-		// directory desired authority to capture).
-		if m.stateDir != "" {
-			for _, snap := range prepared.Snapshots() {
-				undoFiles = append(undoFiles, config.ProfileUndoFile{
-					Kind:    "role",
-					Name:    snap.Role,
-					Existed: snap.Existed,
-					Mode:    uint32(snap.Mode),
-					Data:    snap.Data,
-				})
-			}
-			if prepared.Registry() != nil {
-				undoFiles = append(undoFiles, config.ProfileUndoFile{
-					Kind:    "registry",
-					Existed: prepared.Registry().Existed,
-					Mode:    uint32(prepared.Registry().Mode),
-					Data:    prepared.Registry().Data,
-				})
-			}
-			if prepared.Defaults() != nil {
-				undoFiles = append(undoFiles, config.ProfileUndoFile{
-					Kind:    "defaults",
-					Existed: prepared.Defaults().Existed,
-					Mode:    uint32(prepared.Defaults().Mode),
-					Data:    prepared.Defaults().Data,
-				})
-			}
-			desiredPath := filepath.Join(m.stateDir, "desired.json")
-			snap, snapErr := snapshotPolicyFile(desiredPath)
-			if snapErr != nil {
-				// desired.json unreadable: fail before any mutation (PC8A §1.2).
-				return false, profileSettlement{}, snapErr
-			}
-			undoFiles = append(undoFiles, config.ProfileUndoFile{
-				Kind:    "desired",
-				Existed: snap.Existed,
-				Mode:    uint32(snap.Mode),
-				Data:    snap.Data,
-			})
-			if err := config.WriteProfileCompositionUndo(m.stateDir, config.ProfileCompositionUndo{Files: undoFiles}); err != nil {
-				return false, profileSettlement{}, fmt.Errorf("write the profile composition undo journal: %w", err)
-			}
-			undoActive = true
-		}
-		if err := prepared.Commit(); err != nil {
-			if rollbackErr := prepared.Rollback(); rollbackErr != nil {
-				// The rollback is unproved: keep the journal for startup
-				// recovery and quarantine the policy authority.
-				m.mu.Lock()
-				m.quarantinePolicyAuthorityLocked("the profile composition rollback is unproved: " + rollbackErr.Error())
-				m.mu.Unlock()
-			} else if undoActive {
-				_ = config.RemoveProfileCompositionUndo(m.stateDir)
-			}
-			return false, profileSettlement{}, err
-		}
-		tx = prepared
+		desiredPersisted = desiredWriteAttempted
+	}
+	if err := m.commitProfileComposition(tx, undoActive, ctx, previousDesired, desiredWriteAttempted); err != nil {
+		return false, profileSettlement{}, err
 	}
 
 	m.mu.Lock()
-	var settlement profileSettlement
-	var applyErr error
 	if declare && !slices.Contains(m.declaredProfiles, name) {
 		m.declaredProfiles = append(m.declaredProfiles, name)
 	}
 	for _, change := range changes {
 		if r, ok := m.roles[change.role]; ok {
-			r.cfg.Profiles = change.profiles
+			r.cfg.Profiles = slices.Clone(change.profiles)
 		}
 	}
-	// 09G-W4.2: publish the committed defaults map in memory together with the
-	// membership. The plan's map is the complete new content.
-	var oldDefaults map[string]string
 	if plan.ProfileDefaults != nil {
-		oldDefaults = m.profileDefaults
 		m.profileDefaults = *plan.ProfileDefaults
 	}
 	m.rebuildProfileMapLocked()
-	if name == m.activeProfile {
-		// Editing the live profile is the same latest-intent operation as a
-		// switch: removed members stop, added members start, and any older
-		// settlement becomes stale (PROD1, 2026-11-16 audit §2.1).
-		var changed []string
-		var want map[string]bool
-		var epoch uint64
-		changed, want, epoch, applyErr = m.applyActiveProfileIntentLocked(ctx)
-		settlement = profileSettlement{epoch: epoch, changed: changed, want: want}
-	}
-	if applyErr != nil {
-		// applyActiveProfileIntentLocked already restored the desired flags;
-		// restore the in-memory membership, the declared registry and the
-		// committed files so no half-applied composition survives (AUD1 §2.4).
-		for _, change := range changes {
-			if r, ok := m.roles[change.role]; ok {
-				r.cfg.Profiles = change.old
-			}
-		}
-		if added {
-			m.declaredProfiles = slices.DeleteFunc(m.declaredProfiles, func(p string) bool { return p == name })
-		}
-		if plan.ProfileDefaults != nil {
-			m.profileDefaults = oldDefaults
-		}
-		m.rebuildProfileMapLocked()
-		m.bumpLocked()
-		m.mu.Unlock()
-		rollbackErr := errors.New("no transaction")
-		if tx != nil {
-			rollbackErr = tx.Rollback()
-		}
-		if rollbackErr != nil {
-			// PC8A §1.4: the rollback is unproved — keep the undo journal for
-			// startup recovery and quarantine the policy authority.
-			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked("the profile composition rollback is unproved: " + rollbackErr.Error())
-			m.mu.Unlock()
-		} else if undoActive {
-			if err := config.RemoveProfileCompositionUndo(m.stateDir); err != nil {
-				// Rollback proven but the journal cannot be consumed: a
-				// startup would undo an already-rolled-back state to the same
-				// original images, which is idempotent — still, surface it.
-				rollbackErr = fmt.Errorf("consume the profile composition undo journal: %w", err)
-			}
-		}
-		return false, profileSettlement{}, errors.Join(
-			fmt.Errorf("reconcile active profile %q: %w", name, applyErr), rollbackErr)
+	var settlement profileSettlement
+	if activeChange {
+		settlement = m.publishActiveProfileIntentLocked(ctx, wantedActiveRoles, desiredPersisted)
 	}
 	m.bumpLocked()
 	m.mu.Unlock()
-	// R8A §1.5: the durable LINEARIZATION POINT — the config files are
-	// applied, the desired state is persisted and the memory is rebuilt.
-	// Durably rewrite the journal phase to committed BEFORE exposing success:
-	// from here the transaction effects are final and a startup that finds
-	// the journal only cleans it up (never rolls the live composition back).
-	if undoActive {
-		if err := config.MarkProfileCompositionCommitted(m.stateDir); err != nil {
-			return false, settlement, fmt.Errorf("mark the profile composition committed: %w", err)
+	if activeChange {
+		// Membership changes on the active profile change the durable desired
+		// composition. Re-establish the desired/default proof before releasing
+		// the policy transaction, just as a profile switch does.
+		if err := m.publishDesiredDefaultPolicyProofLocked(ctx); err != nil {
+			m.mu.Lock()
+			m.quarantinePolicyAuthorityLocked(policyAuthorityProfileComposition, "composition",
+				"the committed active-profile membership has no desired/default proof: "+err.Error())
+			m.mu.Unlock()
+			return false, profileSettlement{}, fmt.Errorf("prove the committed active-profile membership: %w", err)
 		}
+	}
+	if undoActive {
+		m.cleanupProfileCompositionJournal()
 	}
 	return added, settlement, nil
 }
@@ -633,20 +528,30 @@ func (m *Manager) prepareProfileCompositionPlan(plan config.ProfileCompositionPl
 // it for startup recovery and quarantines the policy authority, so the core
 // never reports Ready over a half-applied composition.
 func (m *Manager) failProfileComposition(tx *config.ProfileCompositionTxn, undoActive bool, cause error) error {
+	return m.failProfileCompositionTransaction(context.Background(), tx, undoActive, PersistedDesiredState{}, false, cause)
+}
+
+func (m *Manager) failProfileCompositionTransaction(ctx context.Context, tx *config.ProfileCompositionTxn, undoActive bool, previousDesired PersistedDesiredState, desiredWriteAttempted bool, cause error) error {
 	var rollbackErr error
-	if tx != nil {
+	if undoActive {
+		rollbackErr = config.RecoverProfileCompositionUndo(m.stateDir, m.configDir)
+	} else if tx != nil {
 		rollbackErr = tx.Rollback()
+	}
+	if desiredWriteAttempted && !m.desiredStoreCoveredByJournal(undoActive) {
+		m.mu.Lock()
+		store := m.desiredStore
+		m.mu.Unlock()
+		if store != nil {
+			rollbackErr = errors.Join(rollbackErr, store.Save(ctx, previousDesired))
+		}
 	}
 	if rollbackErr != nil {
 		m.mu.Lock()
-		m.quarantinePolicyAuthorityLocked("the profile composition rollback is unproved: " + rollbackErr.Error())
+		m.profileCompositionNeedsRestart = true
+		m.quarantinePolicyAuthorityLocked(policyAuthorityProfileComposition, "composition", "the profile composition rollback is unproved: "+rollbackErr.Error())
 		m.mu.Unlock()
 		return errors.Join(cause, rollbackErr)
-	}
-	if undoActive {
-		if err := config.RemoveProfileCompositionUndo(m.stateDir); err != nil {
-			return errors.Join(cause, fmt.Errorf("consume the profile composition undo journal: %w", err))
-		}
 	}
 	return cause
 }
@@ -698,9 +603,52 @@ type leshyRenderPolicy struct {
 	ActivationID   string
 	ModeGeneration uint64
 	BypassMode     string
+	RoleZones      map[string]string
 	RoleIPv6       map[string]bool
 	RoutingDir     string
 	PublicationDir string
+}
+
+func roleZonesForLoadedRoles(roles map[string]*role) (map[string]string, error) {
+	roleZones := make(map[string]string, len(roles))
+	zoneOwners := make(map[string]string, len(roles))
+	for name, loaded := range roles {
+		if loaded == nil || loaded.cfg == nil {
+			return nil, fmt.Errorf("loaded role %q has no configuration", name)
+		}
+		if loaded.cfg.Name != name {
+			return nil, fmt.Errorf("loaded role %q has configuration identity %q", name, loaded.cfg.Name)
+		}
+		zone := loaded.cfg.EffectiveEndpointPolicy().Zone
+		if zone != "" {
+			if previous, exists := zoneOwners[zone]; exists {
+				return nil, fmt.Errorf("managed zone %q is claimed by roles %q and %q; a managed zone must map to exactly one role", zone, previous, name)
+			}
+			zoneOwners[zone] = name
+		}
+		roleZones[name] = zone
+	}
+	return roleZones, nil
+}
+
+func applyRoleIPv6Settings(zones []config.LeshyZoneSpec, roleZones map[string]string, settings map[string]bool, bypassMode string) {
+	zoneRoles := make(map[string]string, len(roleZones))
+	for role, zone := range roleZones {
+		if zone != "" {
+			zoneRoles[zone] = role
+		}
+	}
+	for i := range zones {
+		role := zoneRoles[zones[i].Name]
+		if zones[i].Name == config.BypassList {
+			role = bypassMode
+		}
+		enabled, ok := settings[role]
+		if !ok {
+			enabled = config.DefaultLeshyIPv6
+		}
+		zones[i].IPv6 = &enabled
+	}
 }
 
 // captureLeshyRenderPolicyLocked snapshots the policy inputs from the manager
@@ -708,6 +656,17 @@ type leshyRenderPolicy struct {
 // (mode-transition recovery); everything else stays the live committed state.
 // The caller holds policyMu; m.mu is taken for short reads only.
 func (m *Manager) captureLeshyRenderPolicyLocked(target *leshyModeTarget) (leshyRenderPolicy, error) {
+	return m.captureLeshyRenderPolicyWithDesiredSnapshotLocked(target, nil)
+}
+
+// captureLeshyRenderPolicyWithDesiredSnapshotLocked captures the committed
+// render inputs while allowing a caller to provide a one-operation desired
+// snapshot. The override is copied and never replaces durable operator intent.
+// The caller holds policyMu; m.mu is taken for short reads only.
+func (m *Manager) captureLeshyRenderPolicyWithDesiredSnapshotLocked(
+	target *leshyModeTarget,
+	desiredOverride *PersistedDesiredState,
+) (leshyRenderPolicy, error) {
 	m.mu.Lock()
 	socket := m.managedSocket
 	activationID := m.managedActivationID
@@ -753,19 +712,36 @@ func (m *Manager) captureLeshyRenderPolicyLocked(target *leshyModeTarget) (leshy
 		m.bypassModeLoaded = true
 	}
 	bypass := m.bypassMode
+	var desiredSnapshot *PersistedDesiredState
+	if desiredOverride != nil {
+		snapshot := clonePersistedDesiredState(*desiredOverride)
+		desiredSnapshot = &snapshot
+	} else if m.desiredRenderSnapshot != nil {
+		snapshot := clonePersistedDesiredState(*m.desiredRenderSnapshot)
+		desiredSnapshot = &snapshot
+	}
 	ipv6 := make(map[string]bool, len(m.roleIPv6))
 	if m.roleIPv6Loaded {
 		for role, enabled := range m.roleIPv6 {
 			ipv6[role] = enabled
 		}
 	}
+	roleZones, err := roleZonesForLoadedRoles(m.roles)
+	if err != nil {
+		m.mu.Unlock()
+		return leshyRenderPolicy{}, err
+	}
 	m.mu.Unlock()
+	if desiredSnapshot != nil && desiredStateAllOff(*desiredSnapshot) {
+		bypass = config.BypassDirect
+	}
 	return leshyRenderPolicy{
 		Mode:           mode,
 		Socket:         socket,
 		ActivationID:   activationID,
 		ModeGeneration: generation,
 		BypassMode:     bypass,
+		RoleZones:      roleZones,
 		RoleIPv6:       ipv6,
 		RoutingDir:     routingDir,
 		PublicationDir: m.leshyPublicationDirectory(),
@@ -776,22 +752,28 @@ func (m *Manager) captureLeshyRenderPolicyLocked(target *leshyModeTarget) (leshy
 // policy. It is a pure function of the policy plus the role/list files: no
 // Manager field is read or written here.
 func (m *Manager) renderLeshyConfig(policy leshyRenderPolicy) ([]byte, error) {
+	data, _, err := m.renderLeshyConfigWithZones(policy)
+	return data, err
+}
+
+// renderLeshyConfigWithZones returns the generated bytes and the exact zone
+// snapshot used to produce them. Callers that need to prove a rendered zone
+// against the source policy must use both results from this single render.
+func (m *Manager) renderLeshyConfigWithZones(policy leshyRenderPolicy) ([]byte, []config.LeshyZoneSpec, error) {
 	server, err := m.buildLeshyServer(m.leshyConfigFile(), policy.Socket, policy.ActivationID, policy.ModeGeneration)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	zones, err := config.BuildLeshyZones(policy.RoutingDir, policy.PublicationDir, policy.BypassMode)
+	zones, err := config.BuildLeshyZonesForRoles(policy.RoutingDir, policy.PublicationDir, policy.BypassMode, policy.RoleZones)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	for i := range zones {
-		enabled, ok := policy.RoleIPv6[zones[i].Name]
-		if !ok {
-			enabled = config.DefaultLeshyIPv6
-		}
-		zones[i].IPv6 = &enabled
+	applyRoleIPv6Settings(zones, policy.RoleZones, policy.RoleIPv6, policy.BypassMode)
+	data, err := config.RenderLeshyConfig(server, zones)
+	if err != nil {
+		return nil, nil, err
 	}
-	return config.RenderLeshyConfig(server, zones)
+	return data, zones, nil
 }
 
 // writeLeshyConfigPolicyLocked renders and atomically replaces the generated
@@ -808,6 +790,17 @@ func (m *Manager) writeLeshyConfigPolicyLocked(policy leshyRenderPolicy) error {
 // from the current committed policy. The caller holds policyMu.
 func (m *Manager) regenerateLeshyConfigPolicyLocked() error {
 	policy, err := m.captureLeshyRenderPolicyLocked(nil)
+	if err != nil {
+		return err
+	}
+	return m.writeLeshyConfigPolicyLocked(policy)
+}
+
+// regenerateLeshyConfigWithDesiredSnapshotPolicyLocked performs one generated
+// config write from a caller-owned desired snapshot without changing the
+// manager's durable render snapshot. The caller holds policyMu.
+func (m *Manager) regenerateLeshyConfigWithDesiredSnapshotPolicyLocked(desired PersistedDesiredState) error {
+	policy, err := m.captureLeshyRenderPolicyWithDesiredSnapshotLocked(nil, &desired)
 	if err != nil {
 		return err
 	}
@@ -882,21 +875,20 @@ func (m *Manager) buildLeshyZones() ([]config.LeshyZoneSpec, error) {
 			settings[role] = enabled
 		}
 	}
+	roleZones, err := roleZonesForLoadedRoles(m.roles)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, err
+	}
 	m.mu.Unlock()
-	zones, err := config.BuildLeshyZones(m.routingDirectory(), vpnDir, bypass)
+	zones, err := config.BuildLeshyZonesForRoles(m.routingDirectory(), vpnDir, bypass, roleZones)
 	if err != nil {
 		return nil, err
 	}
 	// Per-role IPv6 policy (default: on). The controller's per-family
 	// readiness still decides what actually routes; this flag only lets the
 	// operator opt a role out of AAAA handling entirely.
-	for i := range zones {
-		enabled, ok := settings[zones[i].Name]
-		if !ok {
-			enabled = config.DefaultLeshyIPv6
-		}
-		zones[i].IPv6 = &enabled
-	}
+	applyRoleIPv6Settings(zones, roleZones, settings, bypass)
 	return zones, nil
 }
 
@@ -979,15 +971,23 @@ func (m *Manager) roleIPv6Locked(role string) bool {
 // policy is reloaded, so the running router never keeps a policy the API
 // reported as failed.
 func (m *Manager) SetRoleIPv6(role string, enabled bool) error {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	if err := m.rejectPolicyMutationLocked("change the role IPv6 policy", ""); err != nil {
+		return err
+	}
+	// Serialize membership and lifecycle checks with retirement. Checking the
+	// role before policyMu lets a concurrent removal delete it before this
+	// transaction writes an orphan IPv6 policy.
 	m.mu.Lock()
 	_, known := m.roles[role]
 	m.mu.Unlock()
 	if !known {
 		return fmt.Errorf("unknown role %q", role)
 	}
-
-	m.policyMu.Lock()
-	defer m.policyMu.Unlock()
+	if err := m.rejectManagedRoleLifecycleConflict(role); err != nil {
+		return err
+	}
 	ctx := context.Background()
 	routingDir := m.routingDirectory()
 	path := config.RoleIPv6SettingsPath(routingDir)
@@ -1023,7 +1023,7 @@ func (m *Manager) SetRoleIPv6(role string, enabled bool) error {
 			// authority — route_authority_ready=false until an explicit
 			// reproof.
 			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked("the IPv6 policy rollback is unproved: " + rollbackErr.Error())
+			m.quarantinePolicyAuthorityLocked(policyAuthoritySourcePolicy, role, "the IPv6 policy rollback is unproved: "+rollbackErr.Error())
 			m.mu.Unlock()
 		}
 		return errors.Join(
@@ -1033,7 +1033,7 @@ func (m *Manager) SetRoleIPv6(role string, enabled bool) error {
 		rollbackErr := m.rollbackRoleIPv6Policy(ctx, snapshot, oldPolicy)
 		if rollbackErr != nil {
 			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked("the IPv6 policy rollback is unproved: " + rollbackErr.Error())
+			m.quarantinePolicyAuthorityLocked(policyAuthoritySourcePolicy, role, "the IPv6 policy rollback is unproved: "+rollbackErr.Error())
 			m.mu.Unlock()
 		}
 		return errors.Join(
@@ -1192,6 +1192,9 @@ func (m *Manager) SetProfileDefault(ctx context.Context, profile, mode string) e
 	if err := m.rejectSwitchLocked("changing the profile default route"); err != nil {
 		return err
 	}
+	if err := m.rejectPolicyMutationLocked("change the profile default route", ""); err != nil {
+		return err
+	}
 	if err := m.rejectConfigUpdateLocked("changing the profile default route"); err != nil {
 		return err
 	}
@@ -1222,6 +1225,22 @@ func (m *Manager) SetProfileDefault(ctx context.Context, profile, mode string) e
 	}
 
 	inactive := profile != active
+	if !inactive && mode != config.BypassDirect {
+		m.mu.Lock()
+		configuredPreference := m.profileDefaults[profile]
+		if configuredPreference == "" {
+			configuredPreference = config.BypassDirect
+		}
+		effectiveMode := m.effectiveBypassModeLocked()
+		m.mu.Unlock()
+		snapshot := m.Snapshot()
+		if mode == configuredPreference {
+			return nil
+		}
+		if snapshot.ManagedMode && effectiveMode == config.BypassDirect && configuredPreference == config.BypassDirect {
+			return m.setProfileDefaultDirectOwnerLocked(ctx, profile, mode, oldMap)
+		}
+	}
 	if inactive {
 		// Pure metadata: durably write the map, publish, bump. bypass.conf
 		// and the running roles are untouched.
@@ -1263,7 +1282,7 @@ func (m *Manager) SetProfileDefault(ctx context.Context, profile, mode string) e
 			Schema: config.ProfileDefaultsSchema, Profiles: oldMap,
 		}); restoreErr != nil {
 			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked(fmt.Sprintf(
+			m.quarantinePolicyAuthorityLocked(policyAuthorityProfileDefaults, profile, fmt.Sprintf(
 				"the profile-default restore after the failed handover is unproved: %v", restoreErr))
 			m.mu.Unlock()
 			return fmt.Errorf("the handover failed (%v) and the preference restore failed: %w", err, restoreErr)
@@ -1278,7 +1297,7 @@ func (m *Manager) SetProfileDefault(ctx context.Context, profile, mode string) e
 	m.profileDefaults = newMap
 	m.bumpLocked()
 	m.mu.Unlock()
-	return nil
+	return m.publishDesiredDefaultPolicyProofLocked(ctx)
 }
 
 // ReconcileActiveProfileDefault makes the ACTIVE profile's durable
@@ -1308,6 +1327,24 @@ func (m *Manager) ReconcileActiveProfileDefault(desired PersistedDesiredState) e
 	}
 	// 2. the strict effective owner.
 	mode := m.bypassModeLocked()
+	if mode == "" {
+		mode = config.BypassDirect
+	}
+	allOff := true
+	for _, enabled := range desired.Roles {
+		if enabled {
+			allOff = false
+			break
+		}
+	}
+	// A runtime DisconnectAll commits effective direct while preserving the
+	// profile's saved owner as a dormant preference. Reconcile that startup
+	// state without overwriting the preference from bypass.conf.
+	if allOff && mode == config.BypassDirect {
+		if preference := m.profileDefaults[profile]; preference != "" && preference != config.BypassDirect {
+			mode = preference
+		}
+	}
 	// 3. a non-direct owner must exist and belong to the resolved profile.
 	if mode != "" && mode != config.BypassDirect {
 		role, known := m.roles[mode]
@@ -1368,6 +1405,33 @@ func (m *Manager) bypassOwnerLocked() (string, bool) {
 		return "", false
 	}
 	return mode, true
+}
+
+// beginBypassTransitionLocked closes admission with a new epoch. Callers hold
+// m.mu, and the transition remains active until commit or a proven rollback.
+func (m *Manager) beginBypassTransitionLocked(from, to string) {
+	m.bypassTransitionEpoch++
+	if m.bypassTransitionEpoch == 0 {
+		m.bypassTransitionEpoch++
+	}
+	m.bypassTransition = bypassTransition{
+		Active: true, From: from, To: to,
+		OperationID:  fmt.Sprintf("bypass-%d", m.bypassTransitionEpoch),
+		ActivationID: m.managedActivationID,
+	}
+}
+
+// clearBypassTransitionLocked reopens admission with a fresh epoch so a
+// request queued before the fence cannot become valid again after rollback.
+// Callers hold m.mu.
+func (m *Manager) clearBypassTransitionLocked() {
+	if m.bypassTransition.Active {
+		m.bypassTransitionEpoch++
+		if m.bypassTransitionEpoch == 0 {
+			m.bypassTransitionEpoch++
+		}
+	}
+	m.bypassTransition = bypassTransition{}
 }
 
 // bypassTransitionActive reports whether a global default-route owner switch
@@ -1503,18 +1567,164 @@ func (m *Manager) SetBypassMode(mode string) error {
 	// scoped to the ACTIVE profile and runs the protected handover body
 	// through the profile-aware private path.
 	ctx := context.Background()
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		mode = config.BypassDirect
+	}
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
 	if err := m.rejectSwitchLocked("changing the default route"); err != nil {
 		return err
+	}
+	if retry, err := m.validateEmptyBypassModeRetry(ctx, mode); err != nil {
+		return err
+	} else if !retry {
+		if err := m.rejectPolicyMutationLocked("change the default route", ""); err != nil {
+			return err
+		}
 	}
 	if err := m.rejectConfigUpdateLocked("changing the default route"); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	active := m.activeProfile
+	oldMap := make(map[string]string, len(m.profileDefaults))
+	for profile, preference := range m.profileDefaults {
+		oldMap[profile] = preference
+	}
 	m.mu.Unlock()
-	return m.setBypassModeForProfilePolicyLocked(ctx, active, mode)
+	if active == "" {
+		active = "default"
+	}
+	newMap := make(map[string]string, len(oldMap)+1)
+	for profile, preference := range oldMap {
+		newMap[profile] = preference
+	}
+	newMap[active] = mode
+	defaultsWritten := false
+	if m.configDir != "" {
+		if err := config.WriteProfileDefaults(m.configDir, config.ProfileDefaults{
+			Schema: config.ProfileDefaultsSchema, Profiles: newMap,
+		}); err != nil {
+			return err
+		}
+		defaultsWritten = true
+	}
+	if err := m.setBypassModeForProfilePolicyLocked(ctx, active, mode); err != nil {
+		if defaultsWritten {
+			strictMode, strictErr := config.ReadBypassModeStrict(m.bypassPath())
+			if strictErr != nil {
+				m.mu.Lock()
+				m.quarantinePolicyAuthorityLocked(policyAuthorityProfileDefaults, active, fmt.Sprintf(
+					"the durable default-route owner is unreadable after SetBypassMode failed: %v", strictErr))
+				m.mu.Unlock()
+				return errors.Join(err, fmt.Errorf("read the durable default-route owner after SetBypassMode failed: %w", strictErr))
+			}
+			if strictMode == "" {
+				strictMode = config.BypassDirect
+			}
+			if strictMode == mode {
+				// The target owner is already durable. A later route-proof or
+				// recovery failure must not roll the profile default behind it.
+				m.mu.Lock()
+				m.profileDefaults = newMap
+				m.bumpLocked()
+				m.mu.Unlock()
+				if persistErr := config.WriteProfileDefaults(m.configDir, config.ProfileDefaults{
+					Schema: config.ProfileDefaultsSchema, Profiles: newMap,
+				}); persistErr != nil {
+					m.mu.Lock()
+					m.quarantinePolicyAuthorityLocked(policyAuthorityProfileDefaults, active, fmt.Sprintf(
+						"the target default-route owner is committed but profile defaults could not be retained: %v", persistErr))
+					m.mu.Unlock()
+					return errors.Join(err, fmt.Errorf("retain committed target profile defaults: %w", persistErr))
+				}
+				return err
+			}
+			if restoreErr := config.WriteProfileDefaults(m.configDir, config.ProfileDefaults{
+				Schema: config.ProfileDefaultsSchema, Profiles: oldMap,
+			}); restoreErr != nil {
+				m.mu.Lock()
+				m.quarantinePolicyAuthorityLocked(policyAuthorityProfileDefaults, active, fmt.Sprintf(
+					"the profile-default restore after SetBypassMode failed is unproved: %v", restoreErr))
+				m.mu.Unlock()
+				return errors.Join(err, fmt.Errorf("restore the previous profile defaults: %w", restoreErr))
+			}
+		}
+		return err
+	}
+	m.mu.Lock()
+	m.profileDefaults = newMap
+	m.bumpLocked()
+	m.mu.Unlock()
+	return m.publishDesiredDefaultPolicyProofLocked(ctx)
+}
+
+// validateEmptyBypassModeRetry admits only the exact in-memory retry whose
+// durable owner was restored by ReprovePolicyAuthority and whose failed
+// attempt owned no selected routes. A route-bearing retry needs its durable
+// handover journal and permit proofs; those are never inferred from this
+// no-journal path.
+func (m *Manager) validateEmptyBypassModeRetry(ctx context.Context, requested string) (bool, error) {
+	m.mu.Lock()
+	transition := m.bypassTransition
+	managedActivationID := m.managedActivationID
+	if !transition.Active {
+		m.mu.Unlock()
+		return false, nil
+	}
+	if transition.OperationID == "" || transition.ActivationID != managedActivationID {
+		m.mu.Unlock()
+		return false, fmt.Errorf("pending default-route retry identity does not match the active policy generation")
+	}
+	if transition.To != requested {
+		m.mu.Unlock()
+		return false, fmt.Errorf("default-route handover to %q is still pending; retry its exact target", transition.To)
+	}
+	if m.disconnectAllPending || m.compositionTransition.Active || m.profileCompositionNeedsRestart ||
+		m.roleConfigUpdate.Active || len(m.policyAuthorityBlockers) != 0 ||
+		len(m.bypassHandoverBlockers) != 0 || len(m.bypassRecoveryOwners) != 0 || m.startupBypassDrainOwner != "" {
+		m.mu.Unlock()
+		return false, fmt.Errorf("the pending default-route handover has unrelated recovery blockers")
+	}
+	stateDir := m.stateDir
+	selectedRoutes := m.selectedRoutes
+	from := transition.From
+	m.mu.Unlock()
+
+	if from == "" {
+		from = config.BypassDirect
+	}
+	strictMode, err := config.ReadBypassModeStrict(m.bypassPath())
+	if err != nil {
+		return false, fmt.Errorf("read strict owner for the pending default-route retry: %w", err)
+	}
+	if strictMode == "" {
+		strictMode = config.BypassDirect
+	}
+	if strictMode != from {
+		return false, fmt.Errorf("pending default-route retry expects source %q, durable owner is %q", from, strictMode)
+	}
+	if stateDir != "" {
+		journal, exists, err := ReadProfileSwitchJournal(stateDir)
+		if err != nil {
+			return false, fmt.Errorf("read pending default-route retry journal: %w", err)
+		}
+		if exists {
+			return false, fmt.Errorf("pending default-route retry %s has a durable handover journal and requires route-proof recovery", journal.ID)
+		}
+	}
+	if selectedRoutes == nil {
+		return false, fmt.Errorf("pending default-route retry has no selected-route manager to prove it owns no routes")
+	}
+	intents, err := selectedRoutes.SnapshotBypassIntents(from)
+	if err != nil {
+		return false, fmt.Errorf("inspect source routes for pending default-route retry: %w", err)
+	}
+	if len(intents) != 0 {
+		return false, fmt.Errorf("pending default-route retry has %d selected routes but no matching durable handover journal", len(intents))
+	}
+	return true, nil
 }
 
 // setBypassModeForProfilePolicyLocked performs the protected effective
@@ -1524,6 +1734,27 @@ func (m *Manager) setBypassModeForProfilePolicyLocked(
 	ctx context.Context,
 	profile string,
 	mode string,
+) error {
+	return m.applyBypassModeForProfilePolicyLocked(ctx, profile, mode, true)
+}
+
+// setEffectiveBypassModeForProfilePolicyLocked changes only the rendered and
+// running Leshy policy. Same-profile desired transitions use this path because
+// bypass.conf remains the configured owner while all-off runtime policy is
+// direct.
+func (m *Manager) setEffectiveBypassModeForProfilePolicyLocked(
+	ctx context.Context,
+	profile string,
+	mode string,
+) error {
+	return m.applyBypassModeForProfilePolicyLocked(ctx, profile, mode, false)
+}
+
+func (m *Manager) applyBypassModeForProfilePolicyLocked(
+	ctx context.Context,
+	profile string,
+	mode string,
+	persistConfiguredOwner bool,
 ) error {
 	// The bypass commit is part of the same policy transaction as the profile
 	// and membership edits (AUD1 §2.4): validation and commit must observe one
@@ -1543,12 +1774,39 @@ func (m *Manager) setBypassModeForProfilePolicyLocked(
 	}
 	previous := m.bypassModeLocked()
 	oldOwner, _ := m.bypassOwnerLocked()
+	previousConfiguredOwner := m.configuredBypassOwner
+	configuredOwner := previousConfiguredOwner
+	if configuredOwner == "" {
+		configuredOwner = m.profileDefaults[profile]
+	}
 	m.mu.Unlock()
+	if !persistConfiguredOwner {
+		durableMode, err := config.ReadBypassModeStrict(m.bypassPath())
+		if err != nil {
+			return fmt.Errorf("read configured owner before runtime-only policy change: %w", err)
+		}
+		if durableMode == "" {
+			durableMode = config.BypassDirect
+		}
+		if configuredOwner == "" {
+			configuredOwner = durableMode
+		}
+		if durableMode != configuredOwner {
+			return fmt.Errorf("runtime-only policy change expects configured owner %q, found %q", configuredOwner, durableMode)
+		}
+	}
 
 	newOwner := ""
 	if mode != config.BypassDirect {
 		newOwner = mode
 	}
+	targetMode := mode
+	m.mu.Lock()
+	composition := m.compositionTransition
+	directOwnerProfileTransition := !persistConfiguredOwner && oldOwner == "" && newOwner != "" &&
+		composition.Active && (composition.Intent == ProfileSwitchIntentConnectRole || composition.Intent == ProfileSwitchIntentConnectAll) &&
+		composition.FromDefault == config.BypassDirect && composition.ToDefault == newOwner
+	m.mu.Unlock()
 
 	// PC8A §1.2: capture the exact bypass.conf image BEFORE any mutation. A
 	// pre-existing unreadable file is an error here, never "absent" — the
@@ -1570,35 +1828,89 @@ func (m *Manager) setBypassModeForProfilePolicyLocked(
 	// external bypass intents, so the drain below is a real fence, not a
 	// window an Ensure can slip into.
 	m.mu.Lock()
-	m.bypassTransition = bypassTransition{Active: true, From: oldOwner, To: newOwner}
+	if m.bypassTransition.Active {
+		if m.bypassTransition.From != oldOwner || m.bypassTransition.To != targetMode {
+			m.mu.Unlock()
+			return fmt.Errorf("a different default-route handover %q -> %q is still fenced",
+				m.bypassTransition.From, m.bypassTransition.To)
+		}
+		// An explicit exact retry retains the original fence identity.
+	} else {
+		m.beginBypassTransitionLocked(oldOwner, targetMode)
+	}
 	m.mu.Unlock()
 
-	// PC8B §2.2: role->role is a protected handover; role->direct is an
-	// explicit operator intent that retires the old catch-all evidence
-	// through the plain drain path (no target to preflight or apply to).
-	handover := oldOwner != "" && newOwner != "" && oldOwner != newOwner && m.selectedRoutes != nil && m.selectedRoutes.ManagesRole(oldOwner)
+	// Role-to-role and role-to-direct changes share one protected recovery
+	// state machine. Direct has a source-only journal and no target route.
+	handover := oldOwner != "" && oldOwner != newOwner && m.selectedRoutes != nil && m.selectedRoutes.ManagesRole(oldOwner)
 	var intents []BypassHandoverIntent
-	if oldOwner != "" && newOwner == "" && m.selectedRoutes != nil && m.selectedRoutes.ManagesRole(oldOwner) {
-		// role->direct: retire the old owner's catch-all evidence through
-		// the plain drain (no protected handover needed — there is no
-		// target to preflight or transfer to).
-		if err := m.selectedRoutes.FlushBypassOwner(ctx, oldOwner); err != nil {
-			return fmt.Errorf("drain the global default-route zone from role %q: %w", oldOwner, err)
-		}
-	}
+	pendingHandover := false
 	if handover {
-		// PC8B §2.2 step 1: capture the transfer set first.
-		captured, err := m.selectedRoutes.SnapshotBypassIntents(oldOwner)
+		var captured []BypassHandoverIntent
+		var err error
+		if newOwner == "" {
+			captured, err = m.selectedRoutes.PrepareBypassDirectHandover(ctx, oldOwner)
+		} else {
+			captured, err = m.selectedRoutes.PrepareBypassHandover(ctx, oldOwner, newOwner)
+		}
 		if err != nil {
-			return fmt.Errorf("snapshot the transferred intents from role %q: %w", oldOwner, err)
+			m.mu.Lock()
+			m.clearBypassTransitionLocked()
+			m.mu.Unlock()
+			return fmt.Errorf("snapshot the bypass intents from role %q: %w", oldOwner, err)
 		}
 		intents = captured
-		// R8B §2.3/§2.5: preflight the target BEFORE any destructive
-		// mutation — readiness, interface, per-family readiness, and
-		// normalize/preflight for every transferred prefix.
-		if err := m.selectedRoutes.PreflightBypassTarget(ctx, newOwner, intents); err != nil {
-			return fmt.Errorf("the default-route handover to role %q cannot start: %w", newOwner, err)
+		if len(intents) > 0 {
+			if newOwner != "" {
+				// R8B §2.3/§2.5: preflight the target BEFORE any destructive
+				// mutation — readiness, interface, per-family readiness, and
+				// every transferred prefix.
+				if err := m.selectedRoutes.PreflightBypassTarget(ctx, newOwner, intents); err != nil {
+					m.mu.Lock()
+					m.clearBypassTransitionLocked()
+					m.mu.Unlock()
+					return fmt.Errorf("the default-route handover to role %q cannot start: %w", newOwner, err)
+				}
+			}
+			operationID, _, err := m.selectedRoutes.BeginBypassHandoverJournal(oldOwner, targetMode, intents)
+			if err != nil {
+				m.mu.Lock()
+				m.registerBypassHandoverBlockerLocked(oldOwner, m.bypassTransition.OperationID,
+					m.bypassTransition.ActivationID, "writing the durable handover journal failed")
+				m.mu.Unlock()
+				return fmt.Errorf("durably record the default-route handover: %w", err)
+			}
+			m.mu.Lock()
+			activationID := m.bypassTransition.ActivationID
+			if m.bypassTransition.OperationID != operationID || m.bypassTransition.From != oldOwner || m.bypassTransition.To != targetMode {
+				m.registerBypassHandoverBlockerLocked(oldOwner, operationID, activationID,
+					"journal and in-memory transition identities differ")
+				m.mu.Unlock()
+				return fmt.Errorf("the durable bypass handover does not match the active owner transition")
+			}
+			m.registerBypassHandoverBlockerLocked(oldOwner, operationID, activationID,
+				"protected route transfer is pending")
+			m.mu.Unlock()
+			pendingHandover = true
 		}
+	}
+	resumePendingHandover := func() error {
+		if !pendingHandover {
+			return nil
+		}
+		durableMode, err := config.ReadBypassModeStrict(m.bypassPath())
+		if err != nil {
+			return fmt.Errorf("read the durable bypass mode before recovery: %w", err)
+		}
+		if persistConfiguredOwner {
+			m.mu.Lock()
+			m.bypassMode = durableMode
+			m.bypassModeLoaded = true
+			m.mu.Unlock()
+		} else if durableMode != configuredOwner {
+			return fmt.Errorf("runtime-only handover recovery expected configured owner %q, found %q", configuredOwner, durableMode)
+		}
+		return m.resumeBypassHandoverPolicyLocked(ctx, oldOwner)
 	}
 	if handover {
 		// PC8B §2.2 (2026-11-17 post-X1 audit): protected A->B handover.
@@ -1610,20 +1922,37 @@ func (m *Manager) setBypassModeForProfilePolicyLocked(
 		// role is NEVER frozen wholesale (ordinary role-zone routes stay
 		// live through the whole handover).
 		if err := m.selectedRoutes.ParkAndWithdrawBypass(ctx, oldOwner); err != nil {
-			// Nothing is committed yet: the old policy is still live, the
-			// bypass file untouched. Clear the fence and report.
-			m.mu.Lock()
-			m.bypassTransition = bypassTransition{}
-			m.mu.Unlock()
-			return fmt.Errorf("the protected default-route handover from role %q: %w", oldOwner, err)
+			if !persistConfiguredOwner {
+				return fmt.Errorf("the committed runtime-only default-route handover from role %q remains pending: %w", oldOwner, err)
+			}
+			recoveryErr := resumePendingHandover()
+			return errors.Join(fmt.Errorf("the protected default-route handover from role %q: %w", oldOwner, err), recoveryErr)
 		}
 	}
 
-	if err := config.WriteBypassMode(m.bypassPath(), mode); err != nil {
-		m.mu.Lock()
-		m.bypassTransition = bypassTransition{}
-		m.mu.Unlock()
-		return err
+	if persistConfiguredOwner {
+		if err := config.WriteBypassMode(m.bypassPath(), mode); err != nil {
+			rollback := m.rollbackBypassPolicyLocked(ctx, previous, bypassSnapshot, oldPolicy, true, handover)
+			var recoveryErr error
+			m.mu.Lock()
+			if rollback == nil {
+				m.bypassMode = previous
+				m.bypassModeLoaded = true
+				m.configuredBypassOwner = previousConfiguredOwner
+			} else {
+				m.quarantinePolicyAuthorityLocked(policyAuthoritySourcePolicy, profile, "the default-route handover rollback is unproved: "+rollback.Error())
+			}
+			m.mu.Unlock()
+			if rollback == nil {
+				recoveryErr = resumePendingHandover()
+				if !pendingHandover && recoveryErr == nil {
+					m.mu.Lock()
+					m.clearBypassTransitionLocked()
+					m.mu.Unlock()
+				}
+			}
+			return errors.Join(err, rollback, recoveryErr)
+		}
 	}
 	// The committed bypass cache moves to the target BEFORE the regenerate:
 	// the renderer must reflect the policy the durable file now carries, and
@@ -1632,111 +1961,84 @@ func (m *Manager) setBypassModeForProfilePolicyLocked(
 	m.mu.Lock()
 	m.bypassMode = mode
 	m.bypassModeLoaded = true
-	m.mu.Unlock()
-	restoreHandover := func() error {
-		// PC8B §2.5: the parks are already Active and the A rows removed —
-		// the rollback must restore the old rows under the parks, prove them,
-		// retire the parks and reopen the admission, exactly like the
-		// target==source crash recovery.
-		product, _ := m.product.Role(oldOwner)
-		if err := m.selectedRoutes.Restore(ctx, oldOwner,
-			product.Validation.Families.IPv4.Ready,
-			product.Validation.Families.IPv6.Ready); err != nil {
-			return err
-		}
-		if err := m.selectedRoutes.ObserveRestoration(ctx, oldOwner); err != nil {
-			return err
-		}
-		m.selectedRoutes.OpenPublication(oldOwner)
-		return nil
+	if persistConfiguredOwner {
+		m.configuredBypassOwner = mode
+	} else {
+		m.configuredBypassOwner = configuredOwner
 	}
+	m.mu.Unlock()
 	if err := m.regenerateLeshyConfigPolicyLocked(); err != nil {
-		rollback := m.rollbackBypassPolicyLocked(ctx, previous, bypassSnapshot, oldPolicy)
-		restoreErr := error(nil)
-		if handover && rollback == nil {
-			restoreErr = restoreHandover()
+		if directOwnerProfileTransition {
+			return m.failPendingDirectOwnerConnectTransition(fmt.Errorf("write the generated owner configuration: %w", err))
 		}
+		rollback := m.rollbackBypassPolicyLocked(ctx, previous, bypassSnapshot, oldPolicy, persistConfiguredOwner, handover)
+		var recoveryErr error
 		m.mu.Lock()
-		if rollback != nil || restoreErr != nil {
-			// PC8A §1.9 / PC8B §2.5: an unproved rollback keeps the fence
-			// armed and quarantines the authority.
-			m.bypassTransition = bypassTransition{Active: true, From: oldOwner, To: newOwner}
-			reason := "the default-route rollback is unproved"
-			if rollback != nil {
-				reason += ": " + rollback.Error()
-			}
-			if restoreErr != nil {
-				reason += "; the old rows are unproved: " + restoreErr.Error()
-			}
-			m.quarantinePolicyAuthorityLocked(reason)
-		} else {
-			m.bypassTransition = bypassTransition{}
-		}
 		m.bypassMode = previous
+		m.configuredBypassOwner = previousConfiguredOwner
 		m.bumpLocked()
-		m.mu.Unlock()
-		return errors.Join(fmt.Errorf("write the generated router configuration: %w", err), rollback, restoreErr)
-	}
-	if err := m.reloadLeshy(ctx); err != nil {
-		rollback := m.rollbackBypassPolicyLocked(ctx, previous, bypassSnapshot, oldPolicy)
-		restoreErr := error(nil)
-		if handover && rollback == nil {
-			restoreErr = restoreHandover()
+		if rollback != nil {
+			m.quarantinePolicyAuthorityLocked(policyAuthoritySourcePolicy, profile, "the default-route rollback is unproved: "+rollback.Error())
 		}
-		m.mu.Lock()
-		if rollback != nil || restoreErr != nil {
-			m.bypassTransition = bypassTransition{Active: true, From: oldOwner, To: newOwner}
-			reason := "the default-route rollback is unproved"
-			if rollback != nil {
-				reason += ": " + rollback.Error()
-			}
-			if restoreErr != nil {
-				reason += "; the old rows are unproved: " + restoreErr.Error()
-			}
-			m.quarantinePolicyAuthorityLocked(reason)
-		} else {
-			m.bypassTransition = bypassTransition{}
-		}
-		m.bypassMode = previous
-		m.bumpLocked()
 		m.mu.Unlock()
-		return errors.Join(fmt.Errorf("reload Leshy after the global default-route change: %w", err), rollback, restoreErr)
+		if rollback == nil && persistConfiguredOwner {
+			recoveryErr = resumePendingHandover()
+			if !pendingHandover && recoveryErr == nil {
+				m.mu.Lock()
+				m.clearBypassTransitionLocked()
+				m.mu.Unlock()
+			}
+		}
+		return errors.Join(fmt.Errorf("write the generated router configuration: %w", err), rollback, recoveryErr)
 	}
-
+	reloadLeshy := m.reloadLeshy
 	if handover {
-		// PC8B §2.2 steps 6-8: apply the captured prefixes on B (park
-		// evidence stays until every B row is proven), then retire the A
-		// parks and records through the canonical retirement. A failure here
-		// leaves the handover pending: the fence stays armed, the authority
-		// quarantined, and the durable bypass.conf + checkpoint evidence
-		// resume the transfer on the next start (or via reproof).
-		// intents were captured before the first destructive mutation.
-		if err := m.selectedRoutes.ApplyBypassToOwner(ctx, newOwner, intents); err != nil {
-			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked(fmt.Sprintf("the default-route handover to %q is pending: %v", newOwner, err))
-			m.bumpLocked()
-			m.mu.Unlock()
-			return fmt.Errorf("apply the transferred prefixes to role %q: %w", newOwner, err)
+		reloadLeshy = m.reloadLeshyForBypassHandover
+	} else if directOwnerProfileTransition {
+		reloadLeshy = func(reloadCtx context.Context) error {
+			return m.reloadLeshyForDirectOwnerConnectRole(reloadCtx, false)
 		}
-		if err := m.selectedRoutes.CommitBypassHandover(ctx, oldOwner, intents); err != nil {
-			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked(fmt.Sprintf("the default-route handover cleanup for %q is pending: %v", oldOwner, err))
-			m.bumpLocked()
-			m.mu.Unlock()
-			return fmt.Errorf("retire the transferred evidence from role %q: %w", oldOwner, err)
+	}
+	if err := reloadLeshy(ctx); err != nil {
+		if directOwnerProfileTransition {
+			return m.failPendingDirectOwnerConnectTransition(err)
 		}
-		// The new owner is the live bypass surface: open its admission.
-		m.selectedRoutes.OpenPublication(newOwner)
+		rollback := m.rollbackBypassPolicyLocked(ctx, previous, bypassSnapshot, oldPolicy, persistConfiguredOwner, handover)
+		var recoveryErr error
+		m.mu.Lock()
+		m.bypassMode = previous
+		m.configuredBypassOwner = previousConfiguredOwner
+		m.bumpLocked()
+		if rollback != nil {
+			m.quarantinePolicyAuthorityLocked(policyAuthoritySourcePolicy, profile, "the default-route rollback is unproved: "+rollback.Error())
+		}
+		m.mu.Unlock()
+		if rollback == nil && persistConfiguredOwner {
+			recoveryErr = resumePendingHandover()
+			if !pendingHandover && recoveryErr == nil {
+				m.mu.Lock()
+				m.clearBypassTransitionLocked()
+				m.mu.Unlock()
+			}
+		}
+		return errors.Join(fmt.Errorf("reload Leshy after the global default-route change: %w", err), rollback, recoveryErr)
 	}
 
-	m.mu.Lock()
-	m.bypassTransition = bypassTransition{}
-	// R8B §2.4: a fully committed default-route switch (policy written,
-	// Leshy reloaded, protected handover complete) is itself the authority
-	// proof — clear any earlier rollback/handover quarantine.
-	m.clearPolicyAuthorityAfterProofLocked()
-	m.bumpLocked()
-	m.mu.Unlock()
+	if pendingHandover {
+		if err := m.resumeBypassHandoverPolicyLocked(ctx, oldOwner); err != nil {
+			return fmt.Errorf("resume the committed default-route handover: %w", err)
+		}
+	} else {
+		// A direct-owner ConnectAll has a second, zone-promotion reload after
+		// this owner reload. Keep the synthetic bypass fence armed until that
+		// promotion has published its exact zone and passed fresh route proof.
+		if !directOwnerProfileTransition || composition.Intent != ProfileSwitchIntentConnectAll {
+			m.mu.Lock()
+			m.clearBypassTransitionLocked()
+			m.bumpLocked()
+			m.mu.Unlock()
+		}
+	}
 	return nil
 }
 
@@ -1746,20 +2048,27 @@ func (m *Manager) setBypassModeForProfilePolicyLocked(
 // stays armed for the whole sequence, so no bypass intent can commit between
 // the failure and the restored policy. Best effort: the caller's error stays
 // visible even when the rollback itself fails. The caller holds policyMu.
-func (m *Manager) rollbackBypassPolicyLocked(ctx context.Context, previous string, bypassSnapshot policyFileSnapshot, oldPolicy leshyRenderPolicy) error {
+func (m *Manager) rollbackBypassPolicyLocked(ctx context.Context, previous string, bypassSnapshot policyFileSnapshot, oldPolicy leshyRenderPolicy, restoreConfiguredOwner bool, handover bool) error {
 	if previous == "" {
 		previous = config.BypassDirect
 	}
 	var errs []error
-	// PC8A §1.2: restore the exact pre-transaction bypass.conf image durably —
-	// an absent file is durably absent again, not rewritten as "direct".
-	if err := bypassSnapshot.Restore(); err != nil {
-		errs = append(errs, fmt.Errorf("restore the previous default route: %w", err))
+	if restoreConfiguredOwner {
+		// PC8A §1.2: restore the exact pre-transaction bypass.conf image
+		// durably — an absent file is durably absent again, not rewritten as
+		// "direct".
+		if err := bypassSnapshot.Restore(); err != nil {
+			errs = append(errs, fmt.Errorf("restore the previous default route: %w", err))
+		}
 	}
 	if err := m.writeLeshyConfigPolicyLocked(oldPolicy); err != nil {
 		errs = append(errs, fmt.Errorf("restore the generated router configuration: %w", err))
 	}
-	if err := m.reloadLeshy(ctx); err != nil {
+	reloadLeshy := m.reloadLeshy
+	if handover {
+		reloadLeshy = m.reloadLeshyForBypassHandover
+	}
+	if err := reloadLeshy(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("restore the Leshy reload: %w", err))
 	}
 	return errors.Join(errs...)
@@ -1782,16 +2091,24 @@ func (m *Manager) SetRoutingListLive(ctx context.Context, name, content string) 
 	if name == config.BypassList {
 		return fmt.Errorf("bypass is a global rule, not a list")
 	}
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	if err := m.rejectPolicyMutationLocked("change a routing list", ""); err != nil {
+		return err
+	}
 	// R8A §1.4: every routing list belongs to exactly one loaded role — an
-	// orphan list would become a live Leshy zone the core later denies.
+	// orphan list would become a live Leshy zone the core later denies. Keep
+	// this check under policyMu so a concurrent retirement cannot remove the
+	// role between validation and the list/config writes.
 	m.mu.Lock()
 	_, known := m.roles[name]
 	m.mu.Unlock()
 	if !known {
 		return fmt.Errorf("unknown role %q for the routing list", name)
 	}
-	m.policyMu.Lock()
-	defer m.policyMu.Unlock()
+	if err := m.rejectManagedRoleLifecycleConflict(name); err != nil {
+		return err
+	}
 
 	dir := m.routingDirectory()
 	listPath := filepath.Join(dir, name+".txt")
@@ -1813,7 +2130,7 @@ func (m *Manager) SetRoutingListLive(ctx context.Context, name, content string) 
 		rollbackErr := m.rollbackRoutingListPolicy(ctx, snapshot, oldPolicy)
 		if rollbackErr != nil {
 			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked("the routing-list rollback is unproved: " + rollbackErr.Error())
+			m.quarantinePolicyAuthorityLocked(policyAuthoritySourcePolicy, name, "the routing-list rollback is unproved: "+rollbackErr.Error())
 			m.mu.Unlock()
 		}
 		return errors.Join(
@@ -1823,7 +2140,7 @@ func (m *Manager) SetRoutingListLive(ctx context.Context, name, content string) 
 		rollbackErr := m.rollbackRoutingListPolicy(ctx, snapshot, oldPolicy)
 		if rollbackErr != nil {
 			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked("the routing-list rollback is unproved: " + rollbackErr.Error())
+			m.quarantinePolicyAuthorityLocked(policyAuthoritySourcePolicy, name, "the routing-list rollback is unproved: "+rollbackErr.Error())
 			m.mu.Unlock()
 		}
 		return errors.Join(

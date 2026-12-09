@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/smollgreymouse/kikimora/toad/internal/config"
@@ -55,10 +56,14 @@ var errProfileSwitchAborted = errors.New("profile switch was superseded")
 // applyProfileSwitchOptions carries the already-validated inputs of one
 // switch. Both modes are validated by the caller against the live composition.
 type applyProfileSwitchOptions struct {
-	fromProfile string
-	toProfile   string
-	fromDefault string
-	toDefault   string
+	fromProfile       string
+	toProfile         string
+	fromDefault       string
+	toDefault         string
+	configuredDefault string
+	intent            string
+	previous          *PersistedDesiredState
+	target            *PersistedDesiredState
 }
 
 // beginCompositionTransitionLocked claims the policy right for one switch.
@@ -281,13 +286,21 @@ func (m *Manager) promoteProfileWarmup(ctx context.Context, roleName, transition
 		m.mu.Unlock()
 		return fmt.Errorf("role %q is not warm-ready for promotion", roleName)
 	}
+	directOwnerConnectAll := m.stateDir != "" && m.selectedRoutes != nil && m.managedActivationID != "" &&
+		m.compositionTransition.Intent == ProfileSwitchIntentConnectAll &&
+		m.compositionTransition.FromDefault == config.BypassDirect &&
+		m.compositionTransition.ToDefault != config.BypassDirect
+	if directOwnerConnectAll {
+		m.mu.Unlock()
+		return m.promoteDirectOwnerConnectAllRole(ctx, transitionID, roleName, false)
+	}
 	r.profileWarmupID = ""
 	r.profileWarmupReady = false
 	m.roles[roleName] = r
 	m.bumpLocked()
 	m.mu.Unlock()
 
-	return m.activateReadyRole(ctx, roleName)
+	return m.activateReadyRole(ctx, roleName, nil)
 }
 
 // activeProfileSwitchTargets resolves the durable side of one switch under
@@ -335,6 +348,9 @@ func (m *Manager) activeProfileSwitchTargets(name string) (applyProfileSwitchOpt
 				return applyProfileSwitchOptions{}, false, err
 			}
 		}
+	}
+	if err := m.rejectRemovalPendingDesiredTargetLocked("switch active profile", m.targetDesiredLocked(name)); err != nil {
+		return applyProfileSwitchOptions{}, false, err
 	}
 	return applyProfileSwitchOptions{
 		fromProfile: fromProfile,
@@ -423,14 +439,22 @@ func (m *Manager) stagedTargetRoleLocked(mode string) (bool, error) {
 // happens only after the handover succeeded.
 func (m *Manager) SetActiveProfile(name string) error {
 	ctx := context.Background()
+	m.policyMu.Lock()
+	if err := m.rejectPolicyMutationLocked("change the active profile", ""); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
 	options, changedProfile, err := m.activeProfileSwitchTargets(name)
 	if err != nil || !changedProfile {
+		m.policyMu.Unlock()
 		return err
 	}
-	staged, err := m.planProfileSwitch(options)
+	staged, err := m.planProfileSwitch(ctx, options)
 	if err != nil {
+		m.policyMu.Unlock()
 		return err
 	}
+	m.policyMu.Unlock()
 	return m.runProfileSwitch(ctx, options, staged)
 }
 
@@ -438,15 +462,24 @@ func (m *Manager) SetActiveProfile(name string) error {
 type profileSwitchPlan struct {
 	transitionID string
 	stagedRole   string
+	ctx          context.Context
+	cancel       context.CancelFunc
+	done         chan struct{}
+	previous     PersistedDesiredState
 }
 
 // planProfileSwitch claims the transition token and stages the target default
 // role. The caller must resolve options from a policyMu-serialized read.
-func (m *Manager) planProfileSwitch(options applyProfileSwitchOptions) (profileSwitchPlan, error) {
+func (m *Manager) planProfileSwitch(ctx context.Context, options applyProfileSwitchOptions) (profileSwitchPlan, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(ctx)
 	m.mu.Lock()
 	staged, err := m.stagedTargetRoleLocked(options.toDefault)
 	if err != nil {
 		m.mu.Unlock()
+		cancel()
 		return profileSwitchPlan{}, err
 	}
 	stagedRole := ""
@@ -456,38 +489,237 @@ func (m *Manager) planProfileSwitch(options applyProfileSwitchOptions) (profileS
 	id, err := m.beginCompositionTransitionLocked(options.fromProfile, options.toProfile, stagedRole)
 	if err != nil {
 		m.mu.Unlock()
+		cancel()
 		return profileSwitchPlan{}, err
 	}
+	previous := m.previousDesiredLocked()
+	if options.previous != nil {
+		previous = clonePersistedDesiredState(*options.previous)
+	}
+	done := make(chan struct{})
+	m.compositionTransition.Cancel = cancel
+	m.compositionTransition.Done = done
+	m.compositionTransition.FromDefault = options.fromDefault
+	m.compositionTransition.ToDefault = options.toDefault
+	m.compositionTransition.Intent = options.intent
+	m.compositionTransition.PreviousDesired = clonePersistedDesiredState(previous)
+	m.compositionTransition.TargetDesired = m.switchTargetDesiredLocked(options)
 	m.mu.Unlock()
-	return profileSwitchPlan{transitionID: id, stagedRole: stagedRole}, nil
+	return profileSwitchPlan{
+		transitionID: id,
+		stagedRole:   stagedRole,
+		ctx:          runCtx,
+		cancel:       cancel,
+		done:         done,
+		previous:     previous,
+	}, nil
 }
 
 // runProfileSwitch executes the switch phases. It releases every lock across
 // the readiness wait and re-verifies the transition token after each
 // reacquisition.
 func (m *Manager) runProfileSwitch(ctx context.Context, options applyProfileSwitchOptions, plan profileSwitchPlan) error {
+	if plan.ctx != nil {
+		ctx = plan.ctx
+	}
+	if plan.done != nil {
+		defer close(plan.done)
+	}
+	if plan.cancel != nil {
+		defer plan.cancel()
+	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Lock()
+		m.clearCompositionTransitionLocked(plan.transitionID)
+		m.mu.Unlock()
+		return errors.Join(errProfileSwitchAborted, err)
+	}
 	// Phase A: durable "prepared" journal before any policy mutation. A
 	// development core without a state directory has no durable desired state
 	// either (saveDesiredSnapshot is a no-op there), so the switch keeps its
 	// in-memory atomicity and the journal stays unavailable — exactly like
 	// every other state file of that mode.
+	m.policyMu.Lock()
+	m.mu.Lock()
+	stopOwnsAdmission := m.disconnectAllPending && options.intent == ProfileSwitchIntentDisconnectAll &&
+		m.compositionTransition.Active && m.compositionTransition.ID == plan.transitionID &&
+		m.compositionTransition.Kind == ProfileSwitchIntentDisconnectAll
+	blockedByStop := m.disconnectAllPending && !stopOwnsAdmission
+	var targetAdmissionErr error
+	if !blockedByStop {
+		targetAdmissionErr = m.rejectRemovalPendingDesiredTargetLocked(
+			"apply the profile transition", m.switchTargetDesiredLocked(options))
+	}
+	m.mu.Unlock()
+	if blockedByStop {
+		m.policyMu.Unlock()
+		m.mu.Lock()
+		m.clearCompositionTransitionLocked(plan.transitionID)
+		m.mu.Unlock()
+		return errProfileSwitchAborted
+	}
+	if targetAdmissionErr != nil {
+		m.policyMu.Unlock()
+		m.mu.Lock()
+		m.clearCompositionTransitionLocked(plan.transitionID)
+		m.mu.Unlock()
+		return targetAdmissionErr
+	}
+	var previousDrainReceipt *BypassDrainReceipt
 	if m.stateDir != "" {
 		journal := ProfileSwitchJournal{
-			Schema:          ProfileSwitchJournalSchema,
-			Phase:           ProfileSwitchPrepared,
-			ID:              plan.transitionID,
-			FromProfile:     options.fromProfile,
-			ToProfile:       options.toProfile,
-			FromDefault:     options.fromDefault,
-			ToDefault:       options.toDefault,
-			PreviousDesired: m.previousDesired(),
-			TargetDesired:   m.targetDesired(options.toProfile),
+			Operation:         ProfileSwitchOperation,
+			Intent:            options.intent,
+			Schema:            ProfileSwitchJournalSchema,
+			Phase:             ProfileSwitchPrepared,
+			ID:                plan.transitionID,
+			FromProfile:       options.fromProfile,
+			ToProfile:         options.toProfile,
+			FromDefault:       options.fromDefault,
+			ToDefault:         options.toDefault,
+			ConfiguredDefault: options.configuredDefault,
+			PreviousDesired:   clonePersistedDesiredState(plan.previous),
+			TargetDesired:     m.switchTargetDesired(options),
+		}
+		old, exists, err := ReadProfileSwitchJournal(m.stateDir)
+		if err != nil {
+			m.policyMu.Unlock()
+			m.mu.Lock()
+			m.clearCompositionTransitionLocked(plan.transitionID)
+			m.mu.Unlock()
+			return fmt.Errorf("read the previous profile-switch journal: %w", err)
+		}
+		if exists && old.StopRequest != nil {
+			if options.intent != ProfileSwitchIntentDisconnectAll {
+				m.policyMu.Unlock()
+				m.mu.Lock()
+				m.clearCompositionTransitionLocked(plan.transitionID)
+				m.mu.Unlock()
+				return fmt.Errorf("DisconnectAll stop request %s must finish before another profile transaction", old.StopRequest.ID)
+			}
+			if old.BypassHandover != nil && old.BypassHandover.Outcome != BypassHandoverOutcomeDrainedAllOff {
+				m.policyMu.Unlock()
+				m.mu.Lock()
+				m.clearCompositionTransitionLocked(plan.transitionID)
+				m.mu.Unlock()
+				return fmt.Errorf("profile-switch journal %s still owns undrained route proofs", old.ID)
+			}
+			if old.DrainReceipt == nil {
+				if old.BypassHandover == nil || m.selectedRoutes == nil {
+					m.policyMu.Unlock()
+					m.mu.Lock()
+					m.clearCompositionTransitionLocked(plan.transitionID)
+					m.mu.Unlock()
+					return fmt.Errorf("profile-switch journal %s has no durable all-off drain receipt", old.ID)
+				}
+				m.mu.Lock()
+				roles := make([]string, 0, len(m.managedSelectedRoles))
+				for role, managed := range m.managedSelectedRoles {
+					if managed {
+						roles = append(roles, role)
+					}
+				}
+				activationID := m.managedActivationID
+				modeGeneration := m.modeGeneration
+				m.mu.Unlock()
+				updated, receiptErr := m.selectedRoutes.persistBypassDrainReceipt(
+					ctx, m.stateDir, old.ID, roles, activationID, modeGeneration,
+				)
+				if receiptErr != nil {
+					m.policyMu.Unlock()
+					m.mu.Lock()
+					m.clearCompositionTransitionLocked(plan.transitionID)
+					m.mu.Unlock()
+					return fmt.Errorf("prove and preserve the pending DisconnectAll drain before journal replacement: %w", receiptErr)
+				}
+				old = updated
+			}
+			if old.DrainReceipt == nil {
+				m.policyMu.Unlock()
+				m.mu.Lock()
+				m.clearCompositionTransitionLocked(plan.transitionID)
+				m.mu.Unlock()
+				return fmt.Errorf("profile-switch journal %s has no durable all-off drain receipt", old.ID)
+			}
+			receiptCopy := *old.DrainReceipt
+			receiptCopy.Hold.OperationID = plan.transitionID
+			journal.DrainReceipt = &receiptCopy
+			copy := *old.StopRequest
+			copy.SwitchID = plan.transitionID
+			journal.StopRequest = &copy
+			previousReceipt := *old.DrainReceipt
+			previousDrainReceipt = &previousReceipt
+		}
+		if options.intent == ProfileSwitchIntentDisconnectAll && journal.StopRequest == nil {
+			m.mu.Lock()
+			var request *ProfileSwitchStopRequest
+			if m.pendingStopRequest != nil {
+				copy := *m.pendingStopRequest
+				request = &copy
+			}
+			activationID := m.managedActivationID
+			modeGeneration := m.modeGeneration
+			m.mu.Unlock()
+			if request == nil {
+				requestID, requestErr := NewProfileSwitchID()
+				if requestErr != nil {
+					m.policyMu.Unlock()
+					m.mu.Lock()
+					m.clearCompositionTransitionLocked(plan.transitionID)
+					m.mu.Unlock()
+					return requestErr
+				}
+				request = &ProfileSwitchStopRequest{
+					ID: requestID, ActivationID: activationID, ModeGeneration: modeGeneration, Intent: "all_off",
+				}
+			}
+			request.SwitchID = plan.transitionID
+			journal.StopRequest = request
 		}
 		if err := WriteProfileSwitchJournal(m.stateDir, journal); err != nil {
-			return m.abortProfileSwitch(ctx, plan, err)
+			m.policyMu.Unlock()
+			m.mu.Lock()
+			m.clearCompositionTransitionLocked(plan.transitionID)
+			m.mu.Unlock()
+			return err
+		}
+		if previousDrainReceipt != nil {
+			if err := m.selectedRoutes.rebindBypassDrainCheckpointGuard(*previousDrainReceipt, *journal.DrainReceipt); err != nil {
+				m.policyMu.Unlock()
+				return fmt.Errorf("rebind the immutable checkpoint guard to the successor DisconnectAll journal: %w", err)
+			}
+		}
+		if journal.StopRequest != nil {
+			m.mu.Lock()
+			copy := *journal.StopRequest
+			m.pendingStopRequest = &copy
+			previous := clonePersistedDesiredState(journal.PreviousDesired)
+			m.pendingStopPrevious = &previous
+			m.disconnectAllPending = true
+			if journal.DrainReceipt != nil {
+				hold := journal.DrainReceipt.Hold
+				m.bypassTransition = bypassTransition{
+					Active: true, From: hold.SourceRole, To: config.BypassDirect,
+					OperationID: journal.ID, ActivationID: hold.ActivationID,
+				}
+			}
+			m.bumpLocked()
+			m.mu.Unlock()
+		}
+		if previousDrainReceipt != nil {
+			if err := m.selectedRoutes.rebindBypassDrainReceiptHold(ctx, *previousDrainReceipt, *journal.DrainReceipt); err != nil {
+				m.policyMu.Unlock()
+				return fmt.Errorf("rebind the deny-only route hold to the successor DisconnectAll journal: %w", err)
+			}
 		}
 	}
-
+	if options.intent == ProfileSwitchIntentConnectAll || options.intent == ProfileSwitchIntentConnectRole {
+		if err := m.saveDesiredSnapshot(ctx, m.switchTargetDesired(options)); err != nil {
+			m.policyMu.Unlock()
+			return m.abortProfileSwitch(ctx, plan, fmt.Errorf("persist the prepared connect intent: %w", err))
+		}
+	}
+	m.policyMu.Unlock()
 	// Phase B: stage and validate the target default, with no lock held.
 	if plan.stagedRole != "" {
 		m.mu.Lock()
@@ -534,6 +766,18 @@ func (m *Manager) runProfileSwitch(ctx context.Context, options applyProfileSwit
 
 	// Phase C: persist the target intent, then perform the protected handover.
 	m.policyMu.Lock()
+	if err := m.rejectPolicyMutationLocked("continue the active profile switch", plan.transitionID); err != nil {
+		m.policyMu.Unlock()
+		return m.abortProfileSwitch(ctx, plan, err)
+	}
+	m.mu.Lock()
+	phaseCTargetAdmissionErr := m.rejectRemovalPendingDesiredTargetLocked(
+		"continue the profile transition", m.switchTargetDesiredLocked(options))
+	m.mu.Unlock()
+	if phaseCTargetAdmissionErr != nil {
+		m.policyMu.Unlock()
+		return m.abortProfileSwitch(ctx, plan, phaseCTargetAdmissionErr)
+	}
 	defer m.policyMu.Unlock()
 	if err := m.commitProfileSwitchLocked(ctx, options, plan); err != nil {
 		if errors.Is(err, errProfileSwitchAborted) {
@@ -560,38 +804,123 @@ func (m *Manager) targetDesired(profile string) PersistedDesiredState {
 	return m.targetDesiredLocked(profile)
 }
 
+func (m *Manager) switchTargetDesired(options applyProfileSwitchOptions) PersistedDesiredState {
+	if options.target == nil {
+		return m.targetDesired(options.toProfile)
+	}
+	return clonePersistedDesiredState(*options.target)
+}
+
+func (m *Manager) switchTargetDesiredLocked(options applyProfileSwitchOptions) PersistedDesiredState {
+	if options.target == nil {
+		return m.targetDesiredLocked(options.toProfile)
+	}
+	return clonePersistedDesiredState(*options.target)
+}
+
+func clonePersistedDesiredState(state PersistedDesiredState) PersistedDesiredState {
+	state.Schema = DesiredStateSchema
+	roles := state.Roles
+	state.Roles = make(map[string]bool, len(roles))
+	for role, enabled := range roles {
+		state.Roles[role] = enabled
+	}
+	if state.ActiveProfile == "" {
+		state.ActiveProfile = "default"
+	}
+	return state
+}
+
 // abortProfileSwitch rolls a failed switch all the way back to the previous
 // composition. It is the single rollback path of phases A and B.
 func (m *Manager) abortProfileSwitch(ctx context.Context, plan profileSwitchPlan, cause error) error {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	var errs []error
 	if plan.stagedRole != "" {
-		if err := m.rollbackProfileWarmup(ctx, plan.stagedRole, plan.transitionID); err != nil {
+		if err := m.rollbackProfileWarmup(cleanupCtx, plan.stagedRole, plan.transitionID); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	// Restore the previous desired composition: phase C may already have
 	// written the target intent.
 	m.mu.Lock()
-	previous := m.previousDesiredLocked()
+	previous := clonePersistedDesiredState(plan.previous)
 	m.mu.Unlock()
-	if err := m.saveDesiredSnapshot(ctx, previous); err != nil {
+	if err := m.saveDesiredSnapshot(cleanupCtx, previous); err != nil {
 		errs = append(errs, fmt.Errorf("restore the previous desired state: %w", err))
 	}
 	if m.stateDir != "" {
-		if err := RemoveProfileSwitchJournal(m.stateDir); err != nil {
-			errs = append(errs, fmt.Errorf("remove the profile-switch journal: %w", err))
+		journal, exists, err := ReadProfileSwitchJournal(m.stateDir)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read the profile-switch journal before rollback cleanup: %w", err))
+		} else if !exists {
+			errs = append(errs, fmt.Errorf("profile-switch journal is missing before rollback cleanup"))
+		} else {
+			if journal.Operation == "" {
+				journal.Operation = ProfileSwitchOperation
+			}
+			if journal.ID != plan.transitionID || journal.Operation != ProfileSwitchOperation {
+				errs = append(errs, fmt.Errorf("profile-switch journal changed before rollback cleanup"))
+			} else {
+				strictMode, strictErr := config.ReadBypassModeStrict(m.bypassPath())
+				if strictErr != nil {
+					errs = append(errs, fmt.Errorf("read the committed owner before rollback cleanup: %w", strictErr))
+				} else {
+					if strictMode == "" {
+						strictMode = config.BypassDirect
+					}
+					expectedStrictMode := journal.FromDefault
+					if journal.Schema >= ProfileSwitchJournalSchema && journal.Intent != "" {
+						expectedStrictMode = journal.ConfiguredDefault
+					}
+					if strictMode != expectedStrictMode {
+						errs = append(errs, fmt.Errorf("rollback cleanup expects configured owner %q, found %q", expectedStrictMode, strictMode))
+					}
+				}
+				m.mu.Lock()
+				store := m.desiredStore
+				m.mu.Unlock()
+				if store != nil {
+					persisted, loadErr := store.Load(cleanupCtx)
+					if loadErr != nil {
+						errs = append(errs, fmt.Errorf("read restored desired state before rollback cleanup: %w", loadErr))
+					} else if !persistedDesiredStatesEqual(persisted, journal.PreviousDesired) {
+						errs = append(errs, fmt.Errorf("rollback cleanup has not durably restored the previous desired state"))
+					}
+				}
+				if journal.BypassHandover != nil && !journal.BypassHandover.SourceRestored() {
+					errs = append(errs, fmt.Errorf("route rollback for profile-switch %s has no complete source-restored proof", plan.transitionID))
+				}
+				if len(errs) == 0 && journal.BypassHandover != nil {
+					if m.selectedRoutes == nil {
+						errs = append(errs, fmt.Errorf("profile-switch rollback has no selected-route final proof reader"))
+					} else if err := m.selectedRoutes.VerifyBypassHandoverFinalProof(cleanupCtx); err != nil {
+						errs = append(errs, fmt.Errorf("fresh route proof before profile-switch rollback cleanup: %w", err))
+					}
+				}
+				if len(errs) == 0 && journal.StopRequest == nil {
+					if err := RemoveProfileSwitchJournal(m.stateDir); err != nil {
+						errs = append(errs, fmt.Errorf("remove the proven profile-switch journal: %w", err))
+					} else if m.selectedRoutes != nil {
+						if err := m.selectedRoutes.ReleaseBypassHandoverFences(plan.transitionID); err != nil {
+							errs = append(errs, fmt.Errorf("release the proven profile-switch route fences: %w", err))
+						}
+					}
+				}
+			}
 		}
 	}
-	m.mu.Lock()
-	m.clearCompositionTransitionLocked(plan.transitionID)
-	m.mu.Unlock()
 	if joined := errors.Join(errs...); joined != nil {
 		m.mu.Lock()
-		m.quarantinePolicyAuthorityLocked(fmt.Sprintf(
+		m.quarantinePolicyAuthorityLocked(policyAuthorityProfileSwitch, plan.transitionID, fmt.Sprintf(
 			"the profile-switch rollback is unproved: %v", joined))
 		m.mu.Unlock()
 		return fmt.Errorf("%w (rollback unproved: %v)", cause, joined)
 	}
+	m.mu.Lock()
+	m.clearCompositionTransitionLocked(plan.transitionID)
+	m.mu.Unlock()
 	return cause
 }
 
@@ -606,13 +935,19 @@ func (m *Manager) commitProfileSwitchLocked(
 		m.mu.Unlock()
 		return errProfileSwitchAborted
 	}
-	target := m.targetDesiredLocked(options.toProfile)
+	target := m.switchTargetDesiredLocked(options)
 	m.mu.Unlock()
 
-	// The target intent becomes durable BEFORE the effective owner moves: a
-	// crash between the two is resolved by the journal to the target.
+	// Durable desired intent is the replay authority. Once committed, startup
+	// completes the corresponding effective-owner policy even when bypass.conf
+	// continues to hold the configured owner for an all-off transition.
 	if err := m.saveDesiredSnapshot(ctx, target); err != nil {
 		return m.abortProfileSwitch(ctx, plan, err)
+	}
+	if options.intent != "" {
+		m.mu.Lock()
+		m.configuredBypassOwner = options.configuredDefault
+		m.mu.Unlock()
 	}
 	if m.stateDir != "" {
 		if err := MarkProfileSwitchPhase(m.stateDir, plan.transitionID, ProfileSwitchBypassInProgress); err != nil {
@@ -626,39 +961,107 @@ func (m *Manager) commitProfileSwitchLocked(
 	// unprotected no-op mutation of live policy).
 	var handoverErr error
 	if options.fromDefault != options.toDefault {
-		handoverErr = m.setBypassModeForProfilePolicyLocked(ctx, options.toProfile, options.toDefault)
+		if options.intent != "" {
+			handoverErr = m.setEffectiveBypassModeForProfilePolicyLocked(ctx, options.toProfile, options.toDefault)
+		} else {
+			handoverErr = m.setBypassModeForProfilePolicyLocked(ctx, options.toProfile, options.toDefault)
+		}
 	}
 	if handoverErr != nil {
-		// The helper proved its own rollback to the previous owner before
-		// returning. Restore the previous durable intent to match.
-		m.mu.Lock()
-		previous := m.previousDesiredLocked()
-		m.mu.Unlock()
-		if restoreErr := m.saveDesiredSnapshot(ctx, previous); restoreErr != nil {
+		committedMode := ""
+		if options.intent != "" {
 			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked(fmt.Sprintf(
-				"the profile-switch desired restore after the failed handover is unproved: %v", restoreErr))
+			committedMode = m.effectiveBypassModeLocked()
 			m.mu.Unlock()
-			return fmt.Errorf("%w (desired restore failed: %v)", handoverErr, restoreErr)
+			strictMode, strictErr := config.ReadBypassModeStrict(m.bypassPath())
+			if strictErr != nil {
+				m.mu.Lock()
+				m.quarantinePolicyAuthorityLocked(policyAuthorityProfileSwitch, plan.transitionID,
+					"the configured owner after the failed runtime handover is unproved: "+strictErr.Error())
+				m.mu.Unlock()
+				return errors.Join(handoverErr, strictErr)
+			}
+			if strictMode == "" {
+				strictMode = config.BypassDirect
+			}
+			if strictMode != options.configuredDefault {
+				return errors.Join(handoverErr, fmt.Errorf("configured owner changed during the runtime-only handover: expected %q, found %q", options.configuredDefault, strictMode))
+			}
+			if options.intent == ProfileSwitchIntentConnectRole &&
+				options.fromDefault == config.BypassDirect && options.toDefault != config.BypassDirect {
+				// Direct-to-owner has no old selected-route handover journal. If
+				// the scoped Leshy reload or its route proof fails, retain the exact
+				// ConnectRole journal and both admission fences for startup recovery.
+				return fmt.Errorf("direct-to-owner ConnectRole %s remains pending: %w", plan.transitionID, handoverErr)
+			}
+		} else {
+			strictMode, strictErr := config.ReadBypassModeStrict(m.bypassPath())
+			if strictErr != nil {
+				m.mu.Lock()
+				m.quarantinePolicyAuthorityLocked(policyAuthorityProfileSwitch, plan.transitionID,
+					"the effective owner after the failed handover is unproved: "+strictErr.Error())
+				m.mu.Unlock()
+				return errors.Join(handoverErr, strictErr)
+			}
+			if strictMode == "" {
+				strictMode = config.BypassDirect
+			}
+			committedMode = strictMode
 		}
-		return m.abortProfileSwitch(ctx, plan, handoverErr)
+		if committedMode != options.toDefault {
+			if options.intent != "" {
+				m.mu.Lock()
+				m.quarantinePolicyAuthorityLocked(policyAuthorityProfileSwitch, plan.transitionID,
+					"durable desired intent is committed but its effective-owner handover remains pending")
+				m.mu.Unlock()
+				return errors.Join(handoverErr, fmt.Errorf("profile transition %s keeps its committed desired intent while the effective-owner handover is pending", plan.transitionID))
+			}
+			// The source owner remains committed: restore the previous durable
+			// intent and let the existing abort path remove the prepared operation.
+			m.mu.Lock()
+			previous := m.previousDesiredLocked()
+			m.mu.Unlock()
+			if restoreErr := m.saveDesiredSnapshot(ctx, previous); restoreErr != nil {
+				m.mu.Lock()
+				m.quarantinePolicyAuthorityLocked(policyAuthorityProfileSwitch, plan.transitionID, fmt.Sprintf(
+					"the profile-switch desired restore after the failed handover is unproved: %v", restoreErr))
+				m.mu.Unlock()
+				return fmt.Errorf("%w (desired restore failed: %v)", handoverErr, restoreErr)
+			}
+			return m.abortProfileSwitch(ctx, plan, handoverErr)
+		}
+		Debugf("profile switch %s: route handover remains pending after owner commit: %v", plan.transitionID, handoverErr)
 	}
 	// The target profile's configured preference now matches the committed
 	// effective owner; the source profile's preference keeps whatever it
 	// configured (an inactive profile is pure metadata).
-	if err := m.profileSwitchOwnsTarget(ctx, options.toProfile, options.toDefault); err != nil {
-		// The bypass and desired commit already happened, so this is a
-		// preference-write warning, not a traffic rollback. Startup
-		// reconciliation re-derives the active profile's preference from
-		// strict bypass.conf.
-		Debugf("profile switch %s: writing the target preference failed: %v", plan.transitionID, err)
+	if options.intent == "" {
+		if err := m.profileSwitchOwnsTarget(ctx, options.toProfile, options.toDefault); err != nil {
+			// The bypass and desired commit already happened, so this is a
+			// preference-write warning, not a traffic rollback. Startup
+			// reconciliation re-derives the active profile's preference from
+			// strict bypass.conf.
+			Debugf("profile switch %s: writing the target preference failed: %v", plan.transitionID, err)
+		}
 	}
-	// A failed phase-mark write is not a rollback condition: strict bypass is
-	// already the target and TargetDesired is durable, so startup recovery
-	// rolls forward deterministically.
+	// A failed phase-mark write is not a rollback condition: target desired state
+	// is durable and startup recovery resolves the runtime policy from that
+	// committed intent.
 	if m.stateDir != "" {
 		if err := MarkProfileSwitchPhase(m.stateDir, plan.transitionID, ProfileSwitchBypassCommitted); err != nil {
+			if options.intent == ProfileSwitchIntentConnectAll && options.fromDefault == config.BypassDirect && options.toDefault != config.BypassDirect {
+				return m.failPendingDirectOwnerConnectTransition(fmt.Errorf("persist the bypass_committed phase before zone promotion: %w", err))
+			}
 			Debugf("profile switch %s: bypass_committed phase mark failed: %v", plan.transitionID, err)
+		}
+		if options.intent == ProfileSwitchIntentConnectAll && options.fromDefault == config.BypassDirect && options.toDefault != config.BypassDirect {
+			journal, exists, err := ReadProfileSwitchJournal(m.stateDir)
+			if err != nil || !exists || journal.ID != plan.transitionID || journal.Phase != ProfileSwitchBypassCommitted {
+				if err != nil {
+					return m.failPendingDirectOwnerConnectTransition(fmt.Errorf("verify bypass_committed before zone promotion: %w", err))
+				}
+				return m.failPendingDirectOwnerConnectTransition(fmt.Errorf("the ConnectAll journal is not durably at bypass_committed"))
+			}
 		}
 	}
 
@@ -690,15 +1093,6 @@ func (m *Manager) commitProfileSwitchLocked(
 	m.bumpLocked()
 	m.mu.Unlock()
 
-	if m.stateDir != "" {
-		if err := MarkProfileSwitchPhase(m.stateDir, plan.transitionID, ProfileSwitchDesiredCommitted); err != nil {
-			Debugf("profile switch %s: desired_committed phase mark failed: %v", plan.transitionID, err)
-		}
-		if err := RemoveProfileSwitchJournal(m.stateDir); err != nil {
-			Debugf("profile switch %s: journal removal failed: %v", plan.transitionID, err)
-		}
-	}
-
 	// Promotion is post-commit convergence: it never rolls the traffic
 	// decision back to A.
 	if plan.stagedRole != "" {
@@ -708,19 +1102,291 @@ func (m *Manager) commitProfileSwitchLocked(
 			m.mu.Unlock()
 			Debugf("profile switch %s: promoting the target default %q failed: %v",
 				plan.transitionID, plan.stagedRole, err)
+			if options.intent == ProfileSwitchIntentConnectAll && options.fromDefault == config.BypassDirect && options.toDefault != config.BypassDirect {
+				return m.failPendingDirectOwnerConnectTransition(err)
+			}
 		}
 	}
 
+	if options.intent != ProfileSwitchIntentDisconnectAll && options.intent != ProfileSwitchIntentConnectAll {
+		// ConnectAll performs role startup synchronously after this transaction
+		// releases policyMu. A concurrent settlement can claim startInFlight and
+		// make ConnectAll return before the launcher has actually started the role.
+		m.scheduleProfileSettlement(epoch, changed, want)
+	}
 	m.mu.Lock()
-	m.clearCompositionTransitionLocked(plan.transitionID)
+	managedDirectOwnerConnectAll := m.selectedRoutes != nil && m.managedActivationID != ""
 	m.mu.Unlock()
-
-	m.scheduleProfileSettlement(epoch, changed, want)
+	directOwnerConnectAll := managedDirectOwnerConnectAll && options.intent == ProfileSwitchIntentConnectAll &&
+		options.fromDefault == config.BypassDirect && options.toDefault != config.BypassDirect
+	if m.stateDir != "" && !directOwnerConnectAll {
+		if err := MarkProfileSwitchPhase(m.stateDir, plan.transitionID, ProfileSwitchDesiredCommitted); err != nil {
+			return fmt.Errorf("mark the desired profile state committed: %w", err)
+		}
+	}
+	if options.intent == ProfileSwitchIntentDisconnectAll {
+		// DisconnectAll stops/releases roles without policyMu held; its caller
+		// finalizes this journal only after that cleanup succeeds.
+		return nil
+	}
+	finalized, err := m.finalizeProfileSwitchLocked(ctx, plan.transitionID)
+	if err != nil {
+		return err
+	}
+	if !finalized {
+		return fmt.Errorf("profile switch %s is committed but its route handover is still fenced", plan.transitionID)
+	}
 	return nil
 }
 
-// profileSwitchOwnsTarget publishes the target default preference as the
-// target profile's configured default after the handover committed.
+// finalizeProfileSwitchLocked closes the outer policy transaction only after
+// both its effective owner and durable desired state agree and any nested route
+// handover has a complete proof. The caller holds policyMu.
+func (m *Manager) finalizeProfileSwitchLocked(ctx context.Context, id string) (bool, error) {
+	if m.stateDir == "" {
+		m.mu.Lock()
+		m.clearCompositionTransitionLocked(id)
+		if m.disconnectAllPending {
+			m.clearPendingStopRequestLocked()
+		}
+		m.mu.Unlock()
+		return true, m.publishDesiredDefaultPolicyProofLocked(ctx)
+	}
+	journal, exists, err := ReadProfileSwitchJournal(m.stateDir)
+	if err != nil {
+		return false, fmt.Errorf("read the profile-switch transaction before finalization: %w", err)
+	}
+	if !exists || journal.ID != id {
+		return false, fmt.Errorf("profile-switch transaction %s is missing or has been replaced", id)
+	}
+	if journal.StopRequest != nil && journal.StopRequest.SwitchID != journal.ID {
+		return false, nil
+	}
+	if journal.Operation == "" {
+		journal.Operation = ProfileSwitchOperation
+	}
+	m.mu.Lock()
+	managedDirectOwnerConnectAll := m.selectedRoutes != nil && m.managedActivationID != ""
+	m.mu.Unlock()
+	directOwnerConnectAll := managedDirectOwnerConnectAll && journal.Intent == ProfileSwitchIntentConnectAll &&
+		journal.FromDefault == config.BypassDirect && journal.ToDefault != config.BypassDirect
+	if journal.Operation != ProfileSwitchOperation ||
+		(journal.Phase != ProfileSwitchDesiredCommitted && journal.Phase != ProfileSwitchCheckpointCleanupPending &&
+			!(directOwnerConnectAll && journal.Phase == ProfileSwitchBypassCommitted)) {
+		return false, fmt.Errorf("profile-switch transaction %s is not ready for finalization", id)
+	}
+	if journal.Intent == ProfileSwitchIntentDisconnectAll && !journal.RolesReleased {
+		return false, nil
+	}
+	dormantOwner := ""
+	if journal.Intent == ProfileSwitchIntentDisconnectAll {
+		profile := journal.ToProfile
+		if profile == "" {
+			profile = journal.FromProfile
+		}
+		if profile == "" {
+			profile = "default"
+		}
+		m.mu.Lock()
+		configDir := m.configDir
+		defaults := make(map[string]string, len(m.profileDefaults))
+		for name, mode := range m.profileDefaults {
+			defaults[name] = mode
+		}
+		m.mu.Unlock()
+		if configDir != "" {
+			persisted, err := config.ReadProfileDefaults(configDir)
+			if err != nil {
+				return false, fmt.Errorf("read the saved profile default before disconnect-all finalization: %w", err)
+			}
+			if !sameStringMap(defaults, persisted.Profiles) {
+				return false, fmt.Errorf("saved profile defaults differ from the committed manager state before disconnect-all finalization")
+			}
+			defaults = persisted.Profiles
+		}
+		dormantOwner = defaults[profile]
+		if dormantOwner == "" {
+			dormantOwner = config.BypassDirect
+		}
+		if journal.Schema >= ProfileSwitchJournalSchema && dormantOwner != journal.ConfiguredDefault {
+			return false, fmt.Errorf("disconnect-all configured owner %q differs from saved profile preference %q", journal.ConfiguredDefault, dormantOwner)
+		}
+	}
+	strictMode, err := config.ReadBypassModeStrict(m.bypassPath())
+	if err != nil {
+		return false, fmt.Errorf("read the committed owner before profile-switch finalization: %w", err)
+	}
+	if strictMode == "" {
+		strictMode = config.BypassDirect
+	}
+	expectedStrictMode := journal.ToDefault
+	if journal.Schema >= ProfileSwitchJournalSchema && journal.Intent != "" {
+		expectedStrictMode = journal.ConfiguredDefault
+	}
+	if strictMode != expectedStrictMode {
+		return false, fmt.Errorf("profile-switch transaction %s expects configured owner %q, found %q", id, expectedStrictMode, strictMode)
+	}
+	if journal.Schema >= ProfileSwitchJournalSchema && journal.Intent != "" {
+		m.mu.Lock()
+		effectiveMode := m.effectiveBypassModeLocked()
+		m.mu.Unlock()
+		if effectiveMode != journal.ToDefault {
+			return false, fmt.Errorf("profile-switch transaction %s expects effective owner %q, found %q", id, journal.ToDefault, effectiveMode)
+		}
+	}
+	m.mu.Lock()
+	store := m.desiredStore
+	m.mu.Unlock()
+	if store != nil {
+		persisted, err := store.Load(ctx)
+		if err != nil {
+			return false, fmt.Errorf("read durable desired state before profile-switch finalization: %w", err)
+		}
+		if !persistedDesiredStatesEqual(persisted, journal.TargetDesired) {
+			return false, fmt.Errorf("profile-switch transaction %s has not durably committed its target desired state", id)
+		}
+	}
+	if journal.BypassHandover != nil && !journal.BypassHandover.Complete() {
+		return false, nil
+	}
+	if directOwnerConnectAll {
+		if err := m.verifyConnectAllPromotionProof(ctx, journal); err != nil {
+			return false, fmt.Errorf("fresh ConnectAll promotion proof before journal removal: %w", err)
+		}
+	}
+	if journal.BypassHandover != nil {
+		if m.selectedRoutes == nil {
+			return false, fmt.Errorf("profile-switch finalization has no selected-route proof reader")
+		}
+		if err := m.selectedRoutes.VerifyBypassHandoverFinalProof(ctx); err != nil {
+			return false, fmt.Errorf("fresh route proof before profile-switch finalization: %w", err)
+		}
+	}
+	if journal.DrainReceipt != nil {
+		if m.selectedRoutes == nil {
+			return false, fmt.Errorf("profile-switch finalization has no drain-receipt proof reader")
+		}
+		m.mu.Lock()
+		managedRoles := make([]string, 0, len(m.managedSelectedRoles))
+		for role, managed := range m.managedSelectedRoles {
+			if managed {
+				managedRoles = append(managedRoles, role)
+			}
+		}
+		m.mu.Unlock()
+		sort.Strings(managedRoles)
+		hold := journal.DrainReceipt.Hold
+		if journal.Phase == ProfileSwitchCheckpointCleanupPending {
+			if err := m.selectedRoutes.restoreBypassDrainCheckpointCleanupPlan(
+				ctx, journal, managedRoles, hold.ActivationID, hold.ModeGeneration, false,
+			); err != nil {
+				return false, fmt.Errorf("replay the receipt-bound checkpoint cleanup plan: %w", err)
+			}
+			if err := m.selectedRoutes.verifyBypassDrainCheckpointCleanup(ctx, journal, managedRoles, hold.ActivationID, hold.ModeGeneration); err != nil {
+				return false, fmt.Errorf("fresh route and checkpoint proof before disconnect-all finalization: %w", err)
+			}
+		} else {
+			if err := m.selectedRoutes.verifyBypassDrainReceipt(ctx, journal, managedRoles, hold.ActivationID, hold.ModeGeneration); err != nil {
+				return false, fmt.Errorf("fresh route and checkpoint proof before disconnect-all finalization: %w", err)
+			}
+			if journal.StopRequest != nil {
+				plan, err := m.selectedRoutes.prepareBypassDrainCheckpointCleanupPlan(journal, managedRoles, hold.ActivationID, hold.ModeGeneration)
+				if err != nil {
+					return false, fmt.Errorf("prepare the receipt-bound checkpoint cleanup plan: %w", err)
+				}
+				journal.Schema = ProfileSwitchJournalCheckpointCleanupSchema
+				journal.Phase = ProfileSwitchCheckpointCleanupPending
+				journal.CheckpointCleanup = &plan
+				if err := WriteProfileSwitchJournal(m.stateDir, journal); err != nil {
+					return false, fmt.Errorf("durably record the receipt-bound checkpoint cleanup plan: %w", err)
+				}
+				if err := m.selectedRoutes.restoreBypassDrainCheckpointCleanupPlan(
+					ctx, journal, managedRoles, hold.ActivationID, hold.ModeGeneration, false,
+				); err != nil {
+					return false, fmt.Errorf("apply the receipt-bound checkpoint cleanup plan: %w", err)
+				}
+				if err := m.selectedRoutes.verifyBypassDrainCheckpointCleanup(ctx, journal, managedRoles, hold.ActivationID, hold.ModeGeneration); err != nil {
+					return false, fmt.Errorf("fresh route and checkpoint proof after cleanup: %w", err)
+				}
+			}
+		}
+	}
+	interruptedUpdateID := ""
+	if journal.StopRequest != nil && journal.StopRequest.InterruptedRoleUpdate != nil {
+		interruptedUpdateID = journal.StopRequest.InterruptedRoleUpdate.ID
+	}
+	if err := RemoveProfileSwitchJournal(m.stateDir); err != nil {
+		return false, fmt.Errorf("remove the completed profile-switch transaction: %w", err)
+	}
+	if journal.DrainReceipt != nil && m.selectedRoutes != nil {
+		if err := m.selectedRoutes.releaseBypassDrainReceiptHold(ctx, *journal.DrainReceipt); err != nil {
+			return false, fmt.Errorf("release the finalized all-off deny-only route hold: %w", err)
+		}
+		if journal.Phase == ProfileSwitchCheckpointCleanupPending {
+			if err := m.selectedRoutes.releaseBypassDrainCheckpointCleanupGuard(journal); err != nil {
+				return false, fmt.Errorf("release the finalized checkpoint cleanup guard: %w", err)
+			}
+		} else if err := m.selectedRoutes.releaseBypassDrainCheckpointGuard(*journal.DrainReceipt); err != nil {
+			return false, fmt.Errorf("consume the finalized all-off checkpoint guard: %w", err)
+		}
+	} else if m.selectedRoutes != nil {
+		if err := m.selectedRoutes.ReleaseBypassHandoverFences(id); err != nil {
+			return false, fmt.Errorf("release the completed profile-switch route fences: %w", err)
+		}
+	}
+	if journal.BypassHandover != nil {
+		m.finishBypassHandover(journal.BypassHandover.SourceRole)
+	} else if journal.DrainReceipt != nil {
+		m.finishBypassHandover(journal.DrainReceipt.Hold.SourceRole)
+	}
+	m.mu.Lock()
+	if journal.Intent == ProfileSwitchIntentDisconnectAll {
+		m.configuredBypassOwner = dormantOwner
+	}
+	m.clearCompositionTransitionLocked(id)
+	if directOwnerConnectAll {
+		m.clearBypassTransitionLocked()
+		m.connectAllPromotionProof = nil
+	}
+	if journal.StopRequest != nil {
+		m.clearPendingStopRequestLocked()
+	}
+	m.mu.Unlock()
+	if interruptedUpdateID != "" {
+		if err := m.cleanupRoleConfigUpdateJournalIfProven(interruptedUpdateID); err != nil {
+			return true, fmt.Errorf("clean the resolved interrupted role update: %w", err)
+		}
+	}
+	if err := m.publishDesiredDefaultPolicyProofLocked(ctx); err != nil {
+		return true, fmt.Errorf("prove the committed desired/default policy: %w", err)
+	}
+	if directOwnerConnectAll && m.selectedRoutes != nil {
+		// The durable journal and synthetic-bypass fence have been consumed only
+		// after the exact publication and route proof. Open ordinary DNS admission
+		// last so no intent can race promotion or finalization.
+		m.selectedRoutes.OpenPublication(journal.ToDefault)
+	}
+	return true, nil
+}
+
+func (m *Manager) markDisconnectAllRolesReleased(id string) error {
+	if m.stateDir == "" {
+		return nil
+	}
+	journal, exists, err := ReadProfileSwitchJournal(m.stateDir)
+	if err != nil {
+		return fmt.Errorf("read disconnect-all transaction after role cleanup: %w", err)
+	}
+	if !exists || journal.ID != id || journal.Operation != ProfileSwitchOperation ||
+		journal.Intent != ProfileSwitchIntentDisconnectAll || journal.Phase != ProfileSwitchDesiredCommitted {
+		return fmt.Errorf("disconnect-all transaction %s changed before role cleanup was recorded", id)
+	}
+	journal.RolesReleased = true
+	return WriteProfileSwitchJournal(m.stateDir, journal)
+}
+
+// profileSwitchOwnsTarget durably publishes a profile's configured default
+// preference and updates the manager's committed preference cache.
 func (m *Manager) profileSwitchOwnsTarget(ctx context.Context, profile, mode string) error {
 	m.mu.Lock()
 	clone := make(map[string]string, len(m.profileDefaults)+1)
@@ -740,6 +1406,7 @@ func (m *Manager) profileSwitchOwnsTarget(ctx context.Context, profile, mode str
 	}
 	m.mu.Lock()
 	m.profileDefaults = clone
+	m.configuredBypassOwner = mode
 	m.bumpLocked()
 	m.mu.Unlock()
 	return nil

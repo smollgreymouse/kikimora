@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,6 +14,21 @@ import (
 	"github.com/smollgreymouse/kikimora/toad/internal/lockfile"
 	"github.com/smollgreymouse/kikimora/toad/internal/routing"
 )
+
+// startupModeRecovery holds the current durable side and the uncommitted target
+// of a mode journal while startup replays lifecycle and desired state. The
+// target is never installed as startupCommitted until its config digest and
+// marker/generation transaction have both been verified.
+type startupModeRecovery struct {
+	transition     ManagedLeshyTransition
+	decision       transitionRecoveryDecision
+	current        committedManagedState
+	observedMarker *managedModeMarker
+	markerObserved bool
+	desired        PersistedDesiredState
+	rendered       []byte
+	prepared       bool
+}
 
 // The K17 schema2 activation transaction (Production Plan D3-D7).
 //
@@ -151,6 +167,9 @@ func (m *Manager) managedZoneNamesStrict() ([]string, error) {
 func (m *Manager) EnableManagedLeshy(socket, authFile string, capabilities []string) (ManagedLeshyModeStatus, error) {
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
+	if err := m.rejectPolicyMutationLocked("enable managed Leshy mode", ""); err != nil {
+		return ManagedLeshyModeStatus{}, err
+	}
 	if socket == "" {
 		return ManagedLeshyModeStatus{}, fmt.Errorf("managed mode requires the kikimora_socket path")
 	}
@@ -292,6 +311,9 @@ func (m *Manager) EnableManagedLeshy(socket, authFile string, capabilities []str
 func (m *Manager) DisableManagedLeshy(authFile string) (ManagedLeshyModeStatus, error) {
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
+	if err := m.rejectPolicyMutationLocked("disable managed Leshy mode", ""); err != nil {
+		return ManagedLeshyModeStatus{}, err
+	}
 	if m.stateDir == "" {
 		return ManagedLeshyModeStatus{}, fmt.Errorf("managed mode requires the core state directory")
 	}
@@ -704,6 +726,518 @@ func (m *Manager) RecoverManagedModeTransition() (bool, error) {
 	// gate; this settles a live-core recovery.
 	m.settleModeTransitionGate()
 	return true, nil
+}
+
+// beginStartupModeTransitionRecovery retains a found journal until startup has
+// restored lifecycle and selected the exact durable desired snapshot. It reads
+// only the currently committed generation/marker side; the journal target is
+// a candidate, not published authority.
+func (m *Manager) beginStartupModeTransitionRecovery() (committedManagedState, bool, error) {
+	if m.stateDir == "" {
+		return committedManagedState{}, false, nil
+	}
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	transition, found, err := ReadTransitionJournal(m.stateDir)
+	if err != nil {
+		return committedManagedState{}, false, err
+	}
+	if !found {
+		return committedManagedState{}, false, nil
+	}
+	committed, err := ReadCommittedModeGeneration(m.stateDir)
+	if err != nil {
+		return committedManagedState{}, false, err
+	}
+	decision, err := planTransitionRecovery(committed, transition)
+	if err != nil {
+		return committedManagedState{}, false, err
+	}
+	var current committedManagedState
+	var observedMarker *managedModeMarker
+	markerObserved := transition.Schema == managedLeshyTransitionSchema
+	if markerObserved {
+		current, observedMarker, err = m.loadStartupTransitionState(transition, decision, committed)
+	} else {
+		current, err = m.loadCommittedManagedStateDescriptor()
+	}
+	if err != nil {
+		return committedManagedState{}, false, err
+	}
+	if err := validateStartupTransitionSide(transition, decision, current); err != nil {
+		return committedManagedState{}, false, err
+	}
+	copy := *transition
+	copy.Zones = append([]string(nil), transition.Zones...)
+	pending := &startupModeRecovery{
+		transition: copy, decision: decision, current: current,
+		observedMarker: cloneManagedModeMarker(observedMarker), markerObserved: markerObserved,
+	}
+	m.mu.Lock()
+	m.startupModeRecovery = pending
+	m.modeTransitionInFlight = true
+	m.modeTransitionPhase = string(transition.Phase)
+	m.modeTransitionIDFingerprint = transitionIDFingerprint(transition.ID)
+	m.mu.Unlock()
+	return current, true, nil
+}
+
+// loadStartupTransitionState is deliberately narrower than
+// loadCommittedManagedStateDescriptor. It permits a schema2 journal to explain
+// the marker side of an interrupted transition while keeping the committed
+// generation authoritative. Ordinary committed-state loads remain strict.
+func (m *Manager) loadStartupTransitionState(
+	transition *ManagedLeshyTransition,
+	decision transitionRecoveryDecision,
+	committed uint64,
+) (committedManagedState, *managedModeMarker, error) {
+	if transition == nil || transition.Schema != managedLeshyTransitionSchema {
+		return committedManagedState{}, nil, fmt.Errorf("startup mode recovery requires a schema2 transition")
+	}
+	marker, found, err := m.readManagedMarkerFile()
+	if err != nil {
+		return committedManagedState{}, nil, err
+	}
+	sourceMatch := transitionMarkerMatchesSide(
+		transition, transition.From, transition.FromActivationID, transition.FromGeneration, marker, found)
+	targetMatch := transitionMarkerMatchesSide(
+		transition, transition.To, transition.ToActivationID, transition.ToGeneration, marker, found)
+
+	switch decision {
+	case transitionRecoveryRollForward:
+		if committed != transition.FromGeneration {
+			return committedManagedState{}, nil, fmt.Errorf("startup mode recovery source generation %d does not match committed counter %d", transition.FromGeneration, committed)
+		}
+		allowed := false
+		switch transition.Phase {
+		case ManagedTransitionPrepared:
+			allowed = sourceMatch
+		case ManagedTransitionConfigWritten:
+			allowed = sourceMatch || targetMatch
+		case ManagedTransitionMarkerWritten:
+			allowed = targetMatch
+		}
+		if !allowed {
+			return committedManagedState{}, nil, fmt.Errorf("startup mode recovery marker does not match a permitted journal side for phase %q", transition.Phase)
+		}
+		// The counter still names From even when the marker operation already
+		// reached To. Preserve the source descriptor for checkpoint restoration;
+		// a removed managed marker is reconstructed from the journal identity.
+		state := transitionSideDescriptor(
+			transition.From, transition.FromGeneration, transition.FromActivationID,
+			transition, marker, sourceMatch)
+		return state, cloneManagedModeMarker(marker), nil
+	case transitionRecoveryVerifyAndClean:
+		if committed != transition.ToGeneration {
+			return committedManagedState{}, nil, fmt.Errorf("startup mode recovery target generation %d does not match committed counter %d", transition.ToGeneration, committed)
+		}
+		if transition.Phase != ManagedTransitionMarkerWritten || !targetMatch {
+			return committedManagedState{}, nil, fmt.Errorf("startup mode recovery committed target does not match the journal marker side")
+		}
+		state := transitionSideDescriptor(
+			transition.To, transition.ToGeneration, transition.ToActivationID,
+			transition, marker, true)
+		return state, cloneManagedModeMarker(marker), nil
+	default:
+		return committedManagedState{}, nil, fmt.Errorf("startup mode recovery has an unknown journal decision")
+	}
+}
+
+func transitionMarkerMatchesSide(
+	transition *ManagedLeshyTransition,
+	mode ManagedLeshyMode,
+	activationID string,
+	generation uint64,
+	marker *managedModeMarker,
+	found bool,
+) bool {
+	if mode == ManagedLeshyLocal {
+		return !found && marker == nil
+	}
+	return found && marker != nil && marker.Schema == managedModeMarkerSchema &&
+		marker.Socket == transition.Socket && equalZoneSets(marker.ManagedZones, transition.Zones) &&
+		marker.ActivationID == activationID && marker.ModeGeneration == generation
+}
+
+func transitionSideDescriptor(
+	mode ManagedLeshyMode,
+	generation uint64,
+	activationID string,
+	transition *ManagedLeshyTransition,
+	marker *managedModeMarker,
+	markerMatches bool,
+) committedManagedState {
+	if mode == ManagedLeshyLocal {
+		return committedManagedState{Generation: generation}
+	}
+	if !markerMatches || marker == nil {
+		marker = &managedModeMarker{
+			Schema: managedModeMarkerSchema, Socket: transition.Socket,
+			ManagedZones: append([]string(nil), transition.Zones...),
+			ActivationID: activationID, ModeGeneration: generation,
+		}
+	} else {
+		marker = cloneManagedModeMarker(marker)
+	}
+	return committedManagedState{Generation: generation, Managed: true, Marker: marker}
+}
+
+func cloneManagedModeMarker(marker *managedModeMarker) *managedModeMarker {
+	if marker == nil {
+		return nil
+	}
+	copy := *marker
+	copy.ManagedZones = append([]string(nil), marker.ManagedZones...)
+	return &copy
+}
+
+func sameObservedManagedMarker(left, right *managedModeMarker) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return left.Schema == right.Schema && left.Socket == right.Socket && left.CoreVersion == right.CoreVersion &&
+		left.ActivationID == right.ActivationID && left.ModeGeneration == right.ModeGeneration &&
+		equalZoneSets(left.ManagedZones, right.ManagedZones)
+}
+
+func validateStartupTransitionSide(transition *ManagedLeshyTransition, decision transitionRecoveryDecision, current committedManagedState) error {
+	if transition == nil {
+		return fmt.Errorf("startup mode recovery has no transition journal")
+	}
+	switch decision {
+	case transitionRecoveryRollForward:
+		if current.Generation != transition.FromGeneration {
+			return fmt.Errorf("startup mode recovery source generation %d does not match journal generation %d", current.Generation, transition.FromGeneration)
+		}
+		if transition.From == ManagedLeshyManaged {
+			if !current.Managed || current.Marker == nil || current.Marker.ActivationID != transition.FromActivationID {
+				return fmt.Errorf("startup mode recovery cannot prove the exact committed managed source identity")
+			}
+		} else if current.Managed || current.Marker != nil {
+			return fmt.Errorf("startup mode recovery expects a local source, but a managed marker is committed")
+		}
+	case transitionRecoveryVerifyAndClean:
+		if current.Generation != transition.ToGeneration {
+			return fmt.Errorf("startup mode recovery target generation %d does not match the journal generation %d", current.Generation, transition.ToGeneration)
+		}
+		if err := verifyTransitionMarker(transition, current); err != nil {
+			return fmt.Errorf("startup mode recovery: %w", err)
+		}
+	default:
+		return fmt.Errorf("startup mode recovery has an unknown journal decision")
+	}
+	return nil
+}
+
+func verifyTransitionMarker(transition *ManagedLeshyTransition, current committedManagedState) error {
+	if transition.To == ManagedLeshyLocal {
+		if current.Managed || current.Marker != nil {
+			return fmt.Errorf("the committed local target still has a managed marker")
+		}
+		return nil
+	}
+	marker := current.Marker
+	if !current.Managed || marker == nil {
+		return fmt.Errorf("the committed managed target has no schema2 marker")
+	}
+	switch {
+	case marker.Socket != transition.Socket:
+		return fmt.Errorf("marker socket %q does not match the journal %q", marker.Socket, transition.Socket)
+	case !equalZoneSets(marker.ManagedZones, transition.Zones):
+		return fmt.Errorf("marker zones %v do not match the journal zones %v", marker.ManagedZones, transition.Zones)
+	case marker.ActivationID != transition.ToActivationID:
+		return fmt.Errorf("marker activation does not match the journal")
+	case marker.ModeGeneration != transition.ToGeneration:
+		return fmt.Errorf("marker generation %d does not match the journal generation %d", marker.ModeGeneration, transition.ToGeneration)
+	}
+	return nil
+}
+
+// PrepareStartupModeTransition proves the target config in memory against the
+// durable desired snapshot selected by runServe. It does not write the config,
+// marker, or generation. For all-off startup, CompleteStartupBypassDrain calls
+// the finalizer only after its route/checkpoint proofs.
+func (m *Manager) PrepareStartupModeTransition(desired PersistedDesiredState) error {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+
+	m.mu.Lock()
+	pending := m.startupModeRecovery
+	store := m.desiredStore
+	desiredSnapshot := m.desiredRenderSnapshot
+	m.mu.Unlock()
+	if pending == nil {
+		return nil
+	}
+	if desiredSnapshot == nil || !persistedDesiredStatesEqual(*desiredSnapshot, desired) {
+		return fmt.Errorf("startup mode recovery desired snapshot differs from the prepared routing intent")
+	}
+	if store == nil {
+		return fmt.Errorf("startup mode recovery has no durable desired-state store")
+	}
+	stored, err := store.Load(context.Background())
+	if err != nil {
+		if !IsDesiredStateMissing(err) || !desiredStateAllOff(desired) {
+			return fmt.Errorf("read durable desired state for startup mode recovery: %w", err)
+		}
+	} else {
+		stored = m.DesiredForStartup(stored)
+		if !persistedDesiredStatesEqual(stored, desired) {
+			return fmt.Errorf("startup mode recovery desired snapshot no longer matches durable desired state")
+		}
+	}
+
+	transition := pending.transition
+	if transition.Schema == 1 {
+		upgraded, upgradeErr := m.upgradeLegacyTransitionJournal(m.leshyConfigFile(), &transition)
+		if upgradeErr != nil {
+			return upgradeErr
+		}
+		transition = *upgraded
+	}
+	target := &leshyModeTarget{
+		Mode: transition.To, Socket: transition.Socket,
+		ActivationID: transition.ToActivationID, ModeGeneration: transition.ToGeneration,
+	}
+	rendered, err := m.renderLeshyConfigForTarget(target)
+	if err != nil {
+		return fmt.Errorf("render the startup mode transition target in memory: %w", err)
+	}
+	digest, err := transitionConfigDigest(&transition, rendered)
+	if err != nil {
+		return fmt.Errorf("digest the startup mode transition target: %w", err)
+	}
+	if digest != transition.ConfigSHA256 {
+		return fmt.Errorf("startup mode transition target digest %s does not match the journaled %s", digest, transition.ConfigSHA256)
+	}
+
+	m.mu.Lock()
+	if m.startupModeRecovery == nil || m.startupModeRecovery.transition.ID != transition.ID {
+		m.mu.Unlock()
+		return fmt.Errorf("startup mode transition changed while its target config was rendered")
+	}
+	m.startupModeRecovery.transition = transition
+	m.startupModeRecovery.desired = clonePersistedDesiredState(desired)
+	m.startupModeRecovery.rendered = append([]byte(nil), rendered...)
+	m.startupModeRecovery.prepared = true
+	m.mu.Unlock()
+	return nil
+}
+
+// CompleteStartupModeTransition either finalizes the retained mode journal or,
+// when no journal exists, runs the ordinary strict startup config gate.
+func (m *Manager) CompleteStartupModeTransition() error {
+	m.mu.Lock()
+	pending := m.startupModeRecovery != nil
+	prepared := pending && m.startupModeRecovery.prepared
+	m.mu.Unlock()
+	if !pending {
+		return m.VerifyStartupLeshyConfig()
+	}
+	if !prepared {
+		return fmt.Errorf("startup mode transition config has not been proven against desired state")
+	}
+	return m.finalizeStartupModeTransition()
+}
+
+func (m *Manager) finalizeStartupModeTransition() error {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	m.mu.Lock()
+	pending := m.startupModeRecovery
+	if pending == nil || !pending.prepared {
+		m.mu.Unlock()
+		return fmt.Errorf("startup mode transition is not prepared")
+	}
+	recovery := *pending
+	recovery.observedMarker = cloneManagedModeMarker(pending.observedMarker)
+	recovery.rendered = append([]byte(nil), pending.rendered...)
+	recovery.desired = clonePersistedDesiredState(pending.desired)
+	m.mu.Unlock()
+
+	lock, err := lockfile.Acquire(m.writerLockFile())
+	if err != nil {
+		return fmt.Errorf("finalize the startup mode transition: the writer lock is busy: %w", err)
+	}
+	defer lock.Close()
+
+	transition, found, err := ReadTransitionJournal(m.stateDir)
+	if err != nil {
+		return err
+	}
+	if !found || !sameTransitionRecoveryBinding(transition, &recovery.transition) {
+		return fmt.Errorf("the startup mode transition journal changed before config publication")
+	}
+	committed, err := ReadCommittedModeGeneration(m.stateDir)
+	if err != nil {
+		return err
+	}
+	decision, err := planTransitionRecovery(committed, transition)
+	if err != nil {
+		return err
+	}
+	if decision != recovery.decision {
+		return fmt.Errorf("the startup mode transition's committed side changed before config publication")
+	}
+	if err := m.verifyStartupDesiredSnapshotMatches(recovery.desired); err != nil {
+		return err
+	}
+	var current committedManagedState
+	if transition.Schema == managedLeshyTransitionSchema {
+		var observedMarker *managedModeMarker
+		current, observedMarker, err = m.loadStartupTransitionState(transition, decision, committed)
+		if err != nil {
+			return err
+		}
+		if recovery.markerObserved && !sameObservedManagedMarker(observedMarker, recovery.observedMarker) {
+			return fmt.Errorf("the startup mode transition marker changed before config publication")
+		}
+	} else {
+		current, err = m.loadCommittedManagedStateDescriptor()
+		if err != nil {
+			return err
+		}
+	}
+	if err := validateStartupTransitionSide(transition, decision, current); err != nil {
+		return err
+	}
+	if err := m.verifyStartupDesiredSnapshot(recovery.desired); err != nil {
+		return err
+	}
+	target := &leshyModeTarget{
+		Mode: transition.To, Socket: transition.Socket,
+		ActivationID: transition.ToActivationID, ModeGeneration: transition.ToGeneration,
+	}
+	rendered, err := m.renderLeshyConfigForTarget(target)
+	if err != nil {
+		return fmt.Errorf("re-render the startup mode transition target before publication: %w", err)
+	}
+	digest, err := transitionConfigDigest(transition, rendered)
+	if err != nil {
+		return err
+	}
+	if digest != transition.ConfigSHA256 {
+		return fmt.Errorf("startup mode transition target changed before publication: digest %s does not match the journaled %s", digest, transition.ConfigSHA256)
+	}
+	if err := fsutil.WriteAtomicFile(m.leshyConfigFile(), rendered, 0o644); err != nil {
+		return fmt.Errorf("write the proven startup mode transition config: %w", err)
+	}
+	data, err := os.ReadFile(m.leshyConfigFile())
+	if err != nil {
+		return fmt.Errorf("read back the startup mode transition config: %w", err)
+	}
+	if got, err := transitionConfigDigest(transition, data); err != nil {
+		return err
+	} else if got != transition.ConfigSHA256 {
+		return fmt.Errorf("read-back startup mode transition digest %s does not match the journaled %s", got, transition.ConfigSHA256)
+	}
+
+	if decision == transitionRecoveryRollForward {
+		if err := m.commitStartupTransitionMetadata(transition); err != nil {
+			return err
+		}
+	}
+	if err := m.verifyTransitionTarget(m.leshyConfigFile(), transition); err != nil {
+		return err
+	}
+	targetState := transitionTargetDescriptor(transition)
+	if err := m.RestoreCommittedManagedState(targetState); err != nil {
+		return fmt.Errorf("restore the verified startup mode target: %w", err)
+	}
+	if err := RemoveTransitionJournal(m.stateDir); err != nil {
+		return err
+	}
+	m.settleModeTransitionGate()
+	state, err := m.LoadCommittedManagedState()
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.startupCommitted = state
+	m.startupModeRecovery = nil
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) verifyStartupDesiredSnapshot(expected PersistedDesiredState) error {
+	m.mu.Lock()
+	store := m.desiredStore
+	m.mu.Unlock()
+	if store == nil {
+		return fmt.Errorf("startup mode recovery has no durable desired-state store")
+	}
+	stored, err := store.Load(context.Background())
+	if err != nil {
+		if IsDesiredStateMissing(err) && desiredStateAllOff(expected) {
+			return nil
+		}
+		return fmt.Errorf("re-read durable desired state before mode config publication: %w", err)
+	}
+	stored = m.DesiredForStartup(stored)
+	if !persistedDesiredStatesEqual(stored, expected) {
+		return fmt.Errorf("durable desired state changed before mode config publication")
+	}
+	return nil
+}
+
+func sameTransitionRecoveryBinding(current, expected *ManagedLeshyTransition) bool {
+	return current != nil && expected != nil && current.ID == expected.ID &&
+		current.Schema == expected.Schema && current.From == expected.From && current.To == expected.To &&
+		current.FromActivationID == expected.FromActivationID && current.ToActivationID == expected.ToActivationID &&
+		current.Socket == expected.Socket && current.FromGeneration == expected.FromGeneration &&
+		current.ToGeneration == expected.ToGeneration && current.ConfigSHA256 == expected.ConfigSHA256 &&
+		equalZoneSets(current.Zones, expected.Zones)
+}
+
+func transitionTargetDescriptor(transition *ManagedLeshyTransition) committedManagedState {
+	if transition.To == ManagedLeshyLocal {
+		return committedManagedState{Generation: transition.ToGeneration}
+	}
+	return committedManagedState{
+		Generation: transition.ToGeneration,
+		Managed:    true,
+		Marker: &managedModeMarker{
+			Socket: transition.Socket, ManagedZones: append([]string(nil), transition.Zones...),
+			ActivationID: transition.ToActivationID, ModeGeneration: transition.ToGeneration,
+		},
+	}
+}
+
+func (m *Manager) commitStartupTransitionMetadata(transition *ManagedLeshyTransition) error {
+	mode := transition.To
+	socket, activationID := "", ""
+	if mode == ManagedLeshyManaged {
+		socket, activationID = transition.Socket, transition.ToActivationID
+		if err := m.writeManagedMarker(socket, transition.Zones, activationID, transition.ToGeneration); err != nil {
+			return err
+		}
+	} else {
+		if err := m.clearManagedMarker(); err != nil {
+			return err
+		}
+		if err := m.drainEmptySelectedCheckpoints(transition); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	m.managedSocket = socket
+	m.managedActivationID = activationID
+	m.modeGeneration = transition.ToGeneration
+	m.mu.Unlock()
+	if err := WriteCommittedModeGeneration(m.stateDir, transition.ToGeneration); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) verifyStartupDesiredSnapshotMatches(expected PersistedDesiredState) error {
+	m.mu.Lock()
+	current := m.desiredRenderSnapshot
+	m.mu.Unlock()
+	if current == nil || !persistedDesiredStatesEqual(*current, expected) {
+		return fmt.Errorf("startup desired snapshot changed during mode recovery")
+	}
+	return nil
 }
 
 // upgradeLegacyTransitionJournal converts a schema-1 journal left by an

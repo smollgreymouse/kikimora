@@ -12211,3 +12211,113 @@ the role/zone claim has been narrowed to a zone mismatch with a matching digest
 while the role remains `new`. Four focused tests passed on Ubuntu `.51` against
 the recorded partial overlay. Asa did not rerun them and did not review the dirty
 worktree. No product implementation changed; full R8A acceptance remains open.
+
+## 2026-12-09 — managed-retirement live retry identity
+
+Added `TestManagedRoleRemovalRetryKeepsRetirementOperationIdentity`. The fixture
+resource driver completes its resource cleanup and then reports an injected
+failure. The first `RemoveTunnelCtx("retiring")` leaves the original
+`managedRoleRetiring` tombstone; retry through the same Manager sees the same
+`OperationID`, completes removal, clears the tombstone, unloads `retiring`, and
+retains sibling `keep`.
+
+The focused set passed on Ubuntu VM `.51` (`internal/control` 0.086s, exit 0):
+
+~~~bash
+go test -p=1 -count=1 \
+  -run '^(TestManagedRoleRemovalRetryKeepsRetirementOperationIdentity|TestManagedRoleRetirementCrashRestartMatrix|TestFinishManagedRoleRetirementRetriesAfterReloadFailure|TestProveManagedRoleResourcesCleanRejectsLiveResources|TestProveManagedRoleResourcesCleanRemovesEmptyCheckpoint)$' \
+  ./internal/control
+~~~
+
+Host and VM SHA-256 for `managed_role_retirement_test.go` match:
+`f974d1e5955adfad0f345085805676c328a44e6a939d22b8f57e4a1ad4c17cfd`.
+
+Asa's first review noted that a generic call count did not prove both resource
+release attempts belonged to the retiring role. The assertion now requires the
+exact role sequence `["retiring", "retiring"]`; the same VM test set passed
+again. Asa's follow-up closed that finding with no further gap in the bounded
+slice. The evidence covers a same-Manager retry after an error reported after
+successful fixture cleanup; it does not cover partial kernel cleanup failure
+or full production-state restoration. No product implementation changed and
+the overall R8A/Ubuntu production-readiness gates remain open.
+
+## 2026-12-09 — managed-retirement startup proof and Asa review
+
+Early startup replay now performs retirement cleanup without restarting Leshy
+and retains each `resources_clean` tombstone and original `OperationID`. The
+finalizer runs after desired-state restore, startup transitions, deferred roles
+and pending `DisconnectAll`, immediately before `MarkStartupReady`. It prepares
+the final policy and permit for the already queued `leshy.service` `start` job.
+It accepts the exact job ID/type while systemd reports `waiting` or `running`,
+does not stop/requeue it, and clears the tombstone only after the authenticated
+`ExecStartPre` consumes the permit, the active invocation/process/config are
+verified, and source plus desired/default policy are re-proved.
+
+On Ubuntu `.51`, the focused `TestManagedRoleRetirementCrashRestartMatrix` passed
+all nine crash/replay cutpoints through `before_tombstone_clear`. Its observer
+begins with the same queued job waiting (`active=false`), exercises the Core
+barrier on that ID/type, transitions it to running, and consumes the permit once.
+Substituted job, invocation, operation ID and config digest preserve the same
+durable tombstone. The additional focused retirement tests also passed.
+
+The focused and full package commands passed on the Ubuntu VM:
+
+~~~bash
+go test -p=1 -count=1 \
+  -run '^(TestManagedRoleRetirementCrashRestartMatrix|TestProveManagedRoleResourcesCleanRejectsLiveResources|TestProveManagedRoleResourcesCleanRemovesEmptyCheckpoint|TestFinishManagedRoleRetirementRetainsTombstoneUntilFinalProof)$' \
+  ./internal/control
+go test -p=1 -count=1 ./internal/control ./cmd/kikimora-core
+~~~
+
+The full packages passed: `internal/control` 53.396s and `cmd/kikimora-core`
+2.949s. The complete `toad` module source archive matched on host and VM at
+SHA-256 `4e4883fb185cf01b37a3bc82a3b16ca4719d0199e72a82977f954a459015190a`;
+tests ran under `/dev/shm/kikimora-r8a-retirement-proof-20261209/toad`. This is a
+dirty-worktree module snapshot, not an exact release candidate or whole-repo
+source identity.
+
+Asa's first review found the test observer had hidden the systemd `waiting`
+state. The implementation and test were corrected to accept a waiting exact job
+and require absence of a job ID before reusing an active receipt. Asa's follow-up
+confirmed the blocker closed and found no other blocker in the scoped code. The
+review was limited to this implementation and test evidence.
+
+Installed-systemd acceptance remains open: on the candidate package, prove the
+real queued job passes its first `ExecStartPre`, Leshy applies the final policy,
+and the tombstone is removed only after both policy proofs. The VM package is
+still `1.4.0+diag.20261207.12`; Core and Leshy are active. This source test did
+not alter a package, service, VPN profile or system configuration. Overall R8A
+and Ubuntu production-readiness gates remain open.
+
+## 2026-12-09 — Qt UI build, integrated package attempt, and Asa stop point
+
+A deterministic source archive from the dirty worktree matched on host and Ubuntu
+VM `.51` at SHA-256
+`ce863c8faf96accd60f80a8e3f968467f5c366e19d0b9e7c6b2e5fff0e0e4eec`. CMake
+configuration and `cmake --build /tmp/kikimora-ui-build --target kikimora-ui
+--parallel 1` passed with Qt 6.10.2. This was an application build only; no Qt
+CTest suites ran. The earlier `ui-visual-state` aggregate-state failures remain
+unverified and are not marked fixed. The production Qt pin remains 6.8.3, with
+6.10.2 accepted for this test run.
+
+The integrated diagnostic package build was launched on `.51` from that exact
+archive, with base SHA `bfcee05e5b751a6af5ffcf7b768cabaf05cee551`, pinned Leshy
+SHA `b87fea8d0145f9c5261b9854f8af2ac659fc0695`, and `KIKIMORA_REQUIRE_UI=1`.
+`vm.py` timed out while reading SSH output; the remote process outcome and
+artifact presence/checksums are unknown. Do not retry until the VM's current
+process, logs, output directory and disk state have been inspected.
+
+After the timeout, the helper still discovered `.51`; ping and TCP/22 connected,
+but SSH emitted no protocol banner and the canonical `vm.py run ubuntu
+"hostname"` failed. Last successful remote reads showed package
+`1.4.0+diag.20261207.12`, Core and Leshy active, and `graphical.target` active.
+`/etc/kikimora` measured 52 KiB and `/var/lib/kikimora` 12 KiB. No package
+install/purge or VPN-profile, service, or system configuration change occurred.
+
+Asa reviewed this stop point and recommends no further VM mutation until SSH
+returns. On recovery: inspect services, free space, build process/logs and any
+existing artifact; validate it before considering a rebuild. Next prove the
+installed-systemd retirement replay succeeds on the first attempt without
+timeout/retry, then continue exact release-candidate acceptance. R8A remains
+current; Qt CTest, installed-systemd, exact-candidate and Ubuntu
+production-readiness gates remain open.

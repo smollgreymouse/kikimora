@@ -37,9 +37,13 @@ const roleConfigUpdatePoll = 100 * time.Millisecond
 // replacement. There is never more than one: a second edit would have to reason
 // about two generations of the same process.
 type roleConfigUpdateState struct {
-	Active bool
-	Role   string
-	Token  uint64
+	Active    bool
+	Role      string
+	Token     uint64
+	JournalID string
+	Revoked   bool
+	Cancel    context.CancelFunc
+	Done      chan struct{}
 }
 
 // UpdateRole applies one explicit role patch.
@@ -53,6 +57,14 @@ func (m *Manager) UpdateRole(ctx context.Context, patch RolePatch) error {
 	}
 
 	m.policyMu.Lock()
+	if err := m.rejectSwitchLocked("editing a role configuration"); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
+	if err := m.rejectPolicyMutationLocked("edit a role configuration", ""); err != nil {
+		m.policyMu.Unlock()
+		return err
+	}
 	// Preflight: every other policy transaction must be quiet, because this one
 	// may replace the running process of the role it edits.
 	m.mu.Lock()
@@ -118,16 +130,42 @@ func (m *Manager) UpdateRole(ctx context.Context, patch RolePatch) error {
 
 	// A connected role commits the update token first: the subscription then
 	// closes every UI mutation gate while the process is replaced.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	updateCtx, cancelUpdate := context.WithCancel(ctx)
+	updateDone := make(chan struct{})
 	m.mu.Lock()
 	token, beginErr := m.beginRoleConfigUpdateLocked(role)
+	if beginErr == nil {
+		m.roleConfigUpdate.Cancel = cancelUpdate
+		m.roleConfigUpdate.Done = updateDone
+	}
 	m.mu.Unlock()
 	if beginErr != nil {
+		cancelUpdate()
+		close(updateDone)
 		m.policyMu.Unlock()
 		return beginErr
 	}
+	journalID, journalErr := m.prepareRoleConfigUpdateJournal(role, token, oldImage, candidate, secretUpdate)
+	if journalErr != nil {
+		cancelUpdate()
+		close(updateDone)
+		m.finishRoleConfigUpdate(token)
+		m.policyMu.Unlock()
+		return journalErr
+	}
+	m.mu.Lock()
+	if m.roleConfigUpdate.Active && m.roleConfigUpdate.Token == token {
+		m.roleConfigUpdate.JournalID = journalID
+	}
+	m.mu.Unlock()
 	m.policyMu.Unlock()
 
-	return m.applyConnectedRoleConfig(ctx, role, oldCfg, candidate, oldImage, secretUpdate, token)
+	defer close(updateDone)
+	defer cancelUpdate()
+	return m.applyConnectedRoleConfig(updateCtx, role, oldCfg, candidate, oldImage, secretUpdate, token, journalID)
 }
 
 // RolePatchError carries the stable field keys of a rejected patch. It keeps the
@@ -270,6 +308,7 @@ func (m *Manager) applyConnectedRoleConfig(
 	oldImage policyFileSnapshot,
 	secretEdit *roleSecretEdit,
 	token uint64,
+	journalID string,
 ) error {
 	committed := false
 	defer func() {
@@ -281,25 +320,68 @@ func (m *Manager) applyConnectedRoleConfig(
 	}()
 
 	if err := m.writeRoleSecretEdit(secretEdit); err != nil {
-		m.finishRoleConfigUpdate(token)
-		return err
+		restoreErr := m.restoreRoleSecretEdit(secretEdit)
+		phase := roleConfigUpdateRollbackProven
+		if restoreErr != nil {
+			phase = roleConfigUpdateRollbackUnknown
+		}
+		phaseErr := markRoleConfigUpdatePhase(m.stateDir, journalID, phase)
+		if restoreErr == nil && phaseErr == nil {
+			_ = m.cleanupRoleConfigUpdateJournalIfUnreferenced(journalID)
+			m.finishRoleConfigUpdate(token)
+		} else {
+			m.mu.Lock()
+			m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName,
+				"role configuration update preparation could not be rolled back: "+errors.Join(restoreErr, phaseErr).Error())
+			m.mu.Unlock()
+		}
+		return errors.Join(err, restoreErr, phaseErr)
 	}
 	bindRoleSecretPath(candidate, secretEdit)
 	m.mu.Lock()
 	configPath := m.roles[roleName].configPath
 	m.mu.Unlock()
 	if err := config.ReplaceTunnelConfig(configPath, candidate); err != nil {
-		restoreErr := m.restoreRoleSecretEdit(secretEdit)
-		m.finishRoleConfigUpdate(token)
-		return errors.Join(err, restoreErr)
+		restoreConfigErr := restorePolicyFile(oldImage)
+		restoreSecretErr := m.restoreRoleSecretEdit(secretEdit)
+		rollbackErr := errors.Join(restoreConfigErr, restoreSecretErr)
+		phase := roleConfigUpdateRollbackProven
+		if rollbackErr != nil {
+			phase = roleConfigUpdateRollbackUnknown
+		}
+		phaseErr := markRoleConfigUpdatePhase(m.stateDir, journalID, phase)
+		if rollbackErr == nil && phaseErr == nil {
+			_ = m.cleanupRoleConfigUpdateJournalIfUnreferenced(journalID)
+			m.finishRoleConfigUpdate(token)
+		} else {
+			m.mu.Lock()
+			m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName,
+				"role configuration replacement rollback is unproved: "+errors.Join(rollbackErr, phaseErr).Error())
+			m.mu.Unlock()
+		}
+		return errors.Join(err, rollbackErr, phaseErr)
 	}
 
 	m.mu.Lock()
 	r, ok := m.roles[roleName]
 	if !ok {
 		m.mu.Unlock()
-		m.finishRoleConfigUpdate(token)
-		return fmt.Errorf("role %q disappeared during the edit", roleName)
+		restoreErr := errors.Join(restorePolicyFile(oldImage), m.restoreRoleSecretEdit(secretEdit))
+		phase := roleConfigUpdateRollbackProven
+		if restoreErr != nil {
+			phase = roleConfigUpdateRollbackUnknown
+		}
+		phaseErr := markRoleConfigUpdatePhase(m.stateDir, journalID, phase)
+		if restoreErr == nil && phaseErr == nil {
+			_ = m.cleanupRoleConfigUpdateJournalIfUnreferenced(journalID)
+			m.finishRoleConfigUpdate(token)
+		} else {
+			m.mu.Lock()
+			m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName,
+				"role configuration disappeared during an unproved update rollback: "+errors.Join(restoreErr, phaseErr).Error())
+			m.mu.Unlock()
+		}
+		return errors.Join(fmt.Errorf("role %q disappeared during the edit", roleName), restoreErr, phaseErr)
 	}
 	r.cfg = candidate
 	oldGeneration := uint64(0)
@@ -310,11 +392,30 @@ func (m *Manager) applyConnectedRoleConfig(
 	driver := m.recoveryDriver
 	m.bumpLocked()
 	m.mu.Unlock()
+	if journalID != "" {
+		if err := markRoleConfigUpdatePhase(m.stateDir, journalID, roleConfigUpdateCandidateWritten); err != nil {
+			return m.rollbackRoleConfig(roleName, oldCfg, oldImage, secretEdit, token, oldGeneration, epoch, driver,
+				fmt.Errorf("record the replacement role config phase: %w", err))
+		}
+	}
 
 	if driver == nil {
 		restoreErr := m.restoreRoleConfig(roleName, oldCfg, oldImage, secretEdit)
-		m.finishRoleConfigUpdate(token)
-		return errors.Join(errors.New("no recovery driver is configured"), restoreErr)
+		phase := roleConfigUpdateRollbackProven
+		if restoreErr != nil {
+			phase = roleConfigUpdateRollbackUnknown
+		}
+		phaseErr := markRoleConfigUpdatePhase(m.stateDir, journalID, phase)
+		if restoreErr == nil && phaseErr == nil {
+			_ = m.cleanupRoleConfigUpdateJournalIfUnreferenced(journalID)
+			m.finishRoleConfigUpdate(token)
+		} else {
+			m.mu.Lock()
+			m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName,
+				"role configuration update could not be verified and restored: "+errors.Join(restoreErr, phaseErr).Error())
+			m.mu.Unlock()
+		}
+		return errors.Join(errors.New("no recovery driver is configured"), restoreErr, phaseErr)
 	}
 
 	// Prove the new configuration on a replacement process. A successful launch
@@ -329,16 +430,39 @@ func (m *Manager) applyConnectedRoleConfig(
 		return m.rollbackRoleConfig(roleName, oldCfg, oldImage, secretEdit, token, oldGeneration, epoch, driver, recoverErr)
 	}
 
-	waitErr := m.waitForReconfiguredRole(roleName, token, oldGeneration, roleConfigUpdateTimeout)
+	waitErr := m.waitForReconfiguredRole(ctx, roleName, token, oldGeneration, roleConfigUpdateTimeout, false)
 	if waitErr != nil {
 		return m.rollbackRoleConfig(roleName, oldCfg, oldImage, secretEdit, token,
 			m.currentRoleGeneration(roleName), epoch, driver, waitErr)
 	}
 
 	m.mu.Lock()
+	if !m.roleConfigUpdateTokenActiveLocked(roleName, token) {
+		m.mu.Unlock()
+		return m.rollbackRoleConfig(roleName, oldCfg, oldImage, secretEdit, token,
+			m.currentRoleGeneration(roleName), epoch, driver,
+			fmt.Errorf("the role configuration update token was superseded"))
+	}
 	if !m.roleConfigUpdateCurrentLocked(roleName, token) {
 		m.mu.Unlock()
-		return fmt.Errorf("the role configuration update token was superseded")
+		return m.rollbackRoleConfig(roleName, oldCfg, oldImage, secretEdit, token,
+			m.currentRoleGeneration(roleName), epoch, driver,
+			fmt.Errorf("the role configuration update was revoked by DisconnectAll"))
+	}
+	if journalID != "" {
+		if err := markRoleConfigUpdatePhase(m.stateDir, journalID, roleConfigUpdateCommitted); err != nil {
+			m.mu.Unlock()
+			return m.rollbackRoleConfig(roleName, oldCfg, oldImage, secretEdit, token,
+				m.currentRoleGeneration(roleName), epoch, driver,
+				fmt.Errorf("record the committed role config phase: %w", err))
+		}
+		if err := m.cleanupRoleConfigUpdateJournalIfUnreferenced(journalID); err != nil {
+			m.roleConfigUpdate.Revoked = true
+			m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName,
+				"the committed role configuration update journal could not be cleaned: "+err.Error())
+			m.mu.Unlock()
+			return fmt.Errorf("role configuration committed but its recovery journal remains: %w", err)
+		}
 	}
 	m.finishRoleConfigUpdateLocked(roleName, token)
 	m.bumpLocked()
@@ -349,11 +473,15 @@ func (m *Manager) applyConnectedRoleConfig(
 
 // waitForReconfiguredRole waits for a replacement generation that is genuinely
 // Ready — a launched process is not a working connection.
-func (m *Manager) waitForReconfiguredRole(roleName string, token, oldGeneration uint64, timeout time.Duration) error {
+func (m *Manager) waitForReconfiguredRole(ctx context.Context, roleName string, token, oldGeneration uint64, timeout time.Duration, allowRevoked bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	deadline := time.Now().Add(timeout)
 	for {
 		m.mu.Lock()
-		if !m.roleConfigUpdateCurrentLocked(roleName, token) {
+		if !m.roleConfigUpdateTokenActiveLocked(roleName, token) ||
+			(!allowRevoked && !m.roleConfigUpdateCurrentLocked(roleName, token)) {
 			m.mu.Unlock()
 			return fmt.Errorf("the role configuration update token was superseded")
 		}
@@ -366,8 +494,12 @@ func (m *Manager) waitForReconfiguredRole(roleName string, token, oldGeneration 
 		if time.Now().After(deadline) {
 			return fmt.Errorf("the new configuration did not reach Ready within %s", timeout)
 		}
+		timer := time.NewTimer(roleConfigUpdatePoll)
 		select {
-		case <-time.After(roleConfigUpdatePoll):
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
 		}
 	}
 }
@@ -385,11 +517,28 @@ func (m *Manager) rollbackRoleConfig(
 	driver core.RecoveryDriver,
 	cause error,
 ) error {
+	var phaseErr error
+	m.mu.Lock()
+	stateDir := m.stateDir
+	journalID := ""
+	if m.roleConfigUpdate.Active && m.roleConfigUpdate.Token == token {
+		journalID = m.roleConfigUpdate.JournalID
+	}
+	m.mu.Unlock()
+	if journalID != "" {
+		phaseErr = markRoleConfigUpdatePhase(stateDir, journalID, roleConfigUpdateRollbackUnknown)
+	}
 	if err := m.restoreRoleConfig(roleName, oldCfg, oldImage, secretEdit); err != nil {
 		m.mu.Lock()
-		m.quarantinePolicyAuthorityLocked("role configuration rollback is unproved: " + err.Error())
+		m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName, "role configuration rollback is unproved: "+err.Error())
 		m.mu.Unlock()
-		return errors.Join(cause, err)
+		return errors.Join(cause, phaseErr, err)
+	}
+	if phaseErr != nil {
+		m.mu.Lock()
+		m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName, "role configuration rollback journal is unproved: "+phaseErr.Error())
+		m.mu.Unlock()
+		return errors.Join(cause, phaseErr)
 	}
 	engine := core.Engine{
 		Controller:            m.product,
@@ -399,15 +548,31 @@ func (m *Manager) rollbackRoleConfig(
 	recoverErr := engine.RecoverAction(context.Background(), roleName, m.currentRoleOperation(roleName), epoch, core.ActionReloadConfig)
 	if recoverErr != nil && !errors.Is(recoverErr, core.ErrToadRestartPending) {
 		m.mu.Lock()
-		m.quarantinePolicyAuthorityLocked("role configuration rollback is unproved: " + recoverErr.Error())
+		m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName, "role configuration rollback is unproved: "+recoverErr.Error())
 		m.mu.Unlock()
 		return errors.Join(cause, recoverErr)
 	}
-	if waitErr := m.waitForReconfiguredRole(roleName, token, failedGeneration, roleConfigUpdateTimeout); waitErr != nil {
+	rollbackCtx, cancel := context.WithTimeout(context.Background(), roleConfigUpdateTimeout)
+	defer cancel()
+	if waitErr := m.waitForReconfiguredRole(rollbackCtx, roleName, token, failedGeneration, roleConfigUpdateTimeout, true); waitErr != nil {
 		m.mu.Lock()
-		m.quarantinePolicyAuthorityLocked("role configuration rollback is unproved: " + waitErr.Error())
+		m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName, "role configuration rollback is unproved: "+waitErr.Error())
 		m.mu.Unlock()
 		return errors.Join(cause, waitErr)
+	}
+	if journalID != "" {
+		if err := markRoleConfigUpdatePhase(stateDir, journalID, roleConfigUpdateRollbackProven); err != nil {
+			m.mu.Lock()
+			m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName, "role configuration rollback proof could not be persisted: "+err.Error())
+			m.mu.Unlock()
+			return errors.Join(cause, err)
+		}
+		if err := m.cleanupRoleConfigUpdateJournalIfUnreferenced(journalID); err != nil {
+			m.mu.Lock()
+			m.quarantinePolicyAuthorityLocked(policyAuthorityRoleConfiguration, roleName, "role configuration rollback journal could not be cleaned: "+err.Error())
+			m.mu.Unlock()
+			return errors.Join(cause, err)
+		}
 	}
 	m.mu.Lock()
 	m.finishRoleConfigUpdateLocked(roleName, token)
@@ -460,12 +625,16 @@ func (m *Manager) beginRoleConfigUpdateLocked(role string) (uint64, error) {
 
 // roleConfigUpdateCurrentLocked reports whether token still owns the slot.
 func (m *Manager) roleConfigUpdateCurrentLocked(role string, token uint64) bool {
+	return m.roleConfigUpdateTokenActiveLocked(role, token) && !m.roleConfigUpdate.Revoked
+}
+
+func (m *Manager) roleConfigUpdateTokenActiveLocked(role string, token uint64) bool {
 	return m.roleConfigUpdate.Active && m.roleConfigUpdate.Role == role && m.roleConfigUpdate.Token == token
 }
 
 // finishRoleConfigUpdateLocked clears the slot when token owns it.
 func (m *Manager) finishRoleConfigUpdateLocked(role string, token uint64) {
-	if !m.roleConfigUpdateCurrentLocked(role, token) {
+	if !m.roleConfigUpdateTokenActiveLocked(role, token) {
 		return
 	}
 	m.roleConfigUpdate = roleConfigUpdateState{}

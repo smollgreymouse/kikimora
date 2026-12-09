@@ -124,14 +124,31 @@ QStringList runContractRows(const SemanticBackend &backend)
 
     // --- row: remove loaded stopped role removes it live ---
     {
+        // The membership edit above joins the active profile, so the core
+        // reconciles desired state for the whole active composition. Stop that
+        // composition explicitly to make this row's "stopped role" precondition
+        // true in the live-core lane too.
+        core->disconnectAll();
+        backend.settle();
         const QString requestId = core->removeTunnel(backend.loadedStoppedRole);
         backend.settle();
         const bool removed = findRowById(core, backend.loadedStoppedRoleId).isNull();
+        const QString lifecycle = QStringLiteral("coreState=%1 commandChannelReady=%2 startupReady=%3 "
+                                                  "compositionTransition=%4 [%5->%6] managed=%7 "
+                                                  "routeAuthorityReady=%8 activeProfile=%9")
+            .arg(core->coreState())
+            .arg(core->commandChannelReady())
+            .arg(core->startupReady())
+            .arg(core->compositionTransitionActive())
+            .arg(core->profileTransitionFrom(), core->profileTransitionTo())
+            .arg(core->managedMode())
+            .arg(core->routeAuthorityReady())
+            .arg(core->activeProfile());
         record(QStringLiteral("remove-loaded-stopped-role-live"), removed,
                QStringLiteral("loaded stopped role %1 survived removeTunnel + settle (lane %2; "
-                              "requestId=%3 lastCommandError=%4)")
+                              "requestId=%3 lastCommandError=%4; %5)")
                    .arg(backend.loadedStoppedRoleId, backend.lane, requestId,
-                        core->lastCommandError()));
+                         core->lastCommandError(), lifecycle));
     }
 
     // --- row: command rejection produces a completion result ---

@@ -8,7 +8,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 source "$ROOT/lib/netns.sh"
 
 require_root
-require_commands ip ss curl python3 openssl ocpasswd ocserv openconnect awk grep sed
+require_commands ip ss curl python3 openssl ocpasswd ocserv openconnect awk grep sed jq
 ensure_tun_device
 
 TOAD_BIN="${TOAD_BIN:-$ROOT/../../../toad/kikimora-toad}"
@@ -27,10 +27,24 @@ SERVER_IF="oc-server0"
 TUN_IF="kk-oc0"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/toad-openconnect-interop.XXXXXX")"
 STATE_DIR="$TMP/state"
+CORE_STATE_DIR="$TMP/core-state"
+CONFIG_DIR="$TMP/configs"
+ROLE_STATE_DIR="$TMP/role-state"
+SECRETS_DIR="$TMP/secrets"
+OWNERSHIP_CONFIG="$TMP/ownership.toml"
+ENDPOINT_PROVIDER_DIR="$TMP/providers"
+PUBLICATION_DIR="$TMP/publication"
+LESHY_ROOT="$TMP/leshy"
 OCSERV_PID=""
 TOAD_PID=""
 CORE_SOCKET=""
 PAYLOAD_PID=""
+CORE_STATUS_JSON=""
+
+trace_harness() {
+    [[ "${KIKIMORA_TEST_RECOVERY_TRACE:-}" == "1" ]] || return 0
+    printf '%s [harness-trace] %s\n' "$(date -u --iso-8601=ns)" "$*"
+}
 
 cleanup() {
     local status=$?
@@ -56,7 +70,14 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-mkdir -p "$STATE_DIR"
+mkdir -p "$STATE_DIR" "$CORE_STATE_DIR" "$CONFIG_DIR" "$ROLE_STATE_DIR" \
+    "$SECRETS_DIR" "$ENDPOINT_PROVIDER_DIR" "$PUBLICATION_DIR" "$LESHY_ROOT/domains"
+cat >"$OWNERSHIP_CONFIG" <<'EOF'
+routing_owner = "go"
+tunnel_owner = "go"
+endpoint_owner = "go"
+EOF
+printf 'default\n' >"$CONFIG_DIR/profiles.list"
 # ocserv worker processes run as nobody and must be able to traverse to the
 # worker<->main/sec-mod IPC socket under $TMP. Keep directory listing forbidden
 # while allowing path traversal; all credential/key files remain mode 0600.
@@ -64,7 +85,14 @@ chmod 0711 "$TMP"
 chmod 0700 "$STATE_DIR"
 
 netns_create_pair "$CLIENT_NS" "$SERVER_NS" "$CLIENT_IF" "$SERVER_IF" "192.0.2.1/30" "192.0.2.2/30"
-assert_no_default_route "$CLIENT_NS"
+if [[ -n "$CORE_BIN" ]]; then
+    # Core-managed role admission needs a real underlay snapshot. Keep the
+    # default synthetic and confined to this namespace; the gateway is the
+    # local ocserv peer, with no NAT or public route.
+    ip -n "$CLIENT_NS" route add default via 192.0.2.2 dev "$CLIENT_IF"
+else
+    assert_no_default_route "$CLIENT_NS"
+fi
 assert_no_default_route "$SERVER_NS"
 assert_no_root_interface "$TUN_IF"
 
@@ -135,12 +163,17 @@ wait_until 5000 ocserv_listening || {
     exit 1
 }
 
-cat >"$TMP/toad.toml" <<EOF
+cat >"$CONFIG_DIR/openconnect.toml" <<EOF
 name = "openconnect-interop"
 protocol = "openconnect"
 interface = "$TUN_IF"
+profiles = ["default"]
 mtu = 1380
 state_dir = "$STATE_DIR"
+leshy_zone = "primary"
+
+[endpoint_policy]
+rule_priority = 52
 
 [openconnect]
 gateway = "https://192.0.2.2:4443"
@@ -154,7 +187,7 @@ disable_ipv6 = true
 reconnect_timeout = 20
 openconnect_binary = "$OPENCONNECT_BIN"
 EOF
-chmod 0600 "$TMP/toad.toml"
+chmod 0600 "$CONFIG_DIR/openconnect.toml"
 
 run_ui_test() {
     local mode="$1"
@@ -165,10 +198,34 @@ run_ui_test() {
         || { echo "ERROR: headless UI test failed (mode=$mode)" >&2; exit 1; }
 }
 
+core_underlay_ready() {
+    CORE_STATUS_JSON="$(ip netns exec "$CLIENT_NS" "$CORE_BIN" status \
+        --socket "$CORE_SOCKET" --json 2>&1)" || return 1
+    jq -e '
+        .startup_ready == true and
+        .route_authority_ready == true and
+        .observers.netlink_healthy == true and
+        .observers.underlay_converger_healthy == true and
+        (.underlay.epoch // 0) > 0 and
+        (.underlay.ipv4 != null or .underlay.ipv6 != null)
+    ' <<<"$CORE_STATUS_JSON" >/dev/null
+}
+
 if [[ -n "$CORE_BIN" ]]; then
     CORE_SOCKET="$TMP/core.sock"
-    ip netns exec "$CLIENT_NS" "$CORE_BIN" serve --socket "$CORE_SOCKET" \
-        --toad-binary "$TOAD_BIN" --config "$TMP/toad.toml" >"$TMP/toad.log" 2>&1 &
+    ip netns exec "$CLIENT_NS" env KIKIMORA_RESTART_MARKER="$TMP/core-restart.pending" \
+        "$CORE_BIN" serve --socket "$CORE_SOCKET" \
+        --config-dir "$CONFIG_DIR" --state-dir "$CORE_STATE_DIR" \
+        --ownership-config "$OWNERSHIP_CONFIG" \
+        --role-state-dir "$ROLE_STATE_DIR" --secrets-dir "$SECRETS_DIR" \
+        --endpoint-provider-dir "$ENDPOINT_PROVIDER_DIR" \
+        --leshy-publication-dir "$PUBLICATION_DIR" \
+        --leshy-config "$LESHY_ROOT/config.toml" \
+        --routing-dir "$LESHY_ROOT/domains" \
+        --bypass-config "$LESHY_ROOT/bypass.json" \
+        --leshy-startup-gate-socket "${CORE_SOCKET}.leshy-startup" \
+        --toad-binary "$TOAD_BIN" --leshy-reload=false \
+        --diagnostics-host-sources=false >"$TMP/toad.log" 2>&1 &
     TOAD_PID=$!
     for _ in $(seq 1 100); do
         [[ -S "$CORE_SOCKET" ]] && break
@@ -176,6 +233,11 @@ if [[ -n "$CORE_BIN" ]]; then
         sleep 0.05
     done
     [[ -S "$CORE_SOCKET" ]] || { echo "ERROR: timed out waiting for Kikimora core socket" >&2; exit 1; }
+    if ! wait_until 15000 core_underlay_ready; then
+        echo "ERROR: Core did not converge the synthetic underlay before OpenConnect admission" >&2
+        printf '%s\n' "$CORE_STATUS_JSON" >&2
+        exit 1
+    fi
     if [[ -n "$UI_TEST_BIN" ]]; then
         run_ui_test lifecycle
     else
@@ -183,12 +245,20 @@ if [[ -n "$CORE_BIN" ]]; then
             || { echo "ERROR: Kikimora core failed to connect OpenConnect role" >&2; exit 1; }
     fi
 else
-    ip netns exec "$CLIENT_NS" "$TOAD_BIN" run -config "$TMP/toad.toml" >"$TMP/toad.log" 2>&1 &
+    ip netns exec "$CLIENT_NS" "$TOAD_BIN" run -config "$CONFIG_DIR/openconnect.toml" >"$TMP/toad.log" 2>&1 &
     TOAD_PID=$!
 fi
 
 wait_until 15000 ip -n "$CLIENT_NS" link show dev "$TUN_IF" >/dev/null 2>&1 || {
     echo "ERROR: $TUN_IF did not appear" >&2
+    if [[ -n "$CORE_BIN" ]]; then
+        CORE_STATUS_JSON="$(ip netns exec "$CLIENT_NS" "$CORE_BIN" status \
+            --socket "$CORE_SOCKET" --json 2>&1 || true)"
+        echo "--- Core status after TUN timeout ---" >&2
+        printf '%s\n' "$CORE_STATUS_JSON" >&2
+        jq -r '.roles[]? | {id, state, desired_enabled, available_actions, recovery, validation, endpoint}' \
+            <<<"$CORE_STATUS_JSON" >&2 || true
+    fi
     exit 1
 }
 assert_process_alive "$TOAD_PID" kikimora-toad
@@ -227,12 +297,41 @@ assert_ifindex "$CLIENT_NS" "$TUN_IF" "$IFINDEX" "initial payload"
 
 # Ordinary underlay loss must be recovered by the same OpenConnect child and
 # must not recreate the route-target TUN.
+trace_harness "underlay-link-down interface=$CLIENT_IF"
 ip -n "$CLIENT_NS" link set "$CLIENT_IF" down
 sleep 1
 assert_ifindex "$CLIENT_NS" "$TUN_IF" "$IFINDEX" "underlay down"
+trace_harness "underlay-link-up interface=$CLIENT_IF"
 ip -n "$CLIENT_NS" link set "$CLIENT_IF" up
+if [[ -n "$CORE_BIN" ]]; then
+    # A manually-added default route is removed when its veth goes down. Restore
+    # the synthetic gateway route as the underlay comes back so Core can observe
+    # and reconcile a real endpoint path for the reconnect.
+    ip -n "$CLIENT_NS" route replace default via 192.0.2.2 dev "$CLIENT_IF"
+    trace_harness "synthetic-default-route-restored gateway=192.0.2.2 interface=$CLIENT_IF"
+fi
+diagnose_recovery_path() {
+    if [[ -n "$CORE_BIN" ]]; then
+        CORE_STATUS_JSON="$(ip netns exec "$CLIENT_NS" "$CORE_BIN" status \
+            --socket "$CORE_SOCKET" --json 2>&1 || true)"
+        echo "--- Core status after underlay recovery failure ---" >&2
+        jq '{startup_ready, route_authority_ready, observers, underlay,
+             roles: [.roles[]? | {id, state, reason, desired_enabled, pid, generation,
+                                  operation, validated_underlay_epoch, endpoint,
+                                  recovery, validation, publication}]}' \
+            <<<"$CORE_STATUS_JSON" >&2 || true
+        echo "--- client rules/routes/neighbours ---" >&2
+        ip -n "$CLIENT_NS" rule show >&2 || true
+        ip -n "$CLIENT_NS" route show table all >&2 || true
+        ip -n "$CLIENT_NS" route get 192.0.2.2 >&2 || true
+        ip -n "$CLIENT_NS" neigh show dev "$CLIENT_IF" >&2 || true
+        echo "--- server neighbours ---" >&2
+        ip -n "$SERVER_NS" neigh show dev "$SERVER_IF" >&2 || true
+    fi
+}
 wait_until 15000 probe_payload || {
     echo "ERROR: OpenConnect did not recover after underlay down/up" >&2
+    diagnose_recovery_path
     exit 1
 }
 assert_ifindex "$CLIENT_NS" "$TUN_IF" "$IFINDEX" "underlay recovery"
@@ -251,4 +350,8 @@ wait_until 5000 bash -c "! ip -n '$CLIENT_NS' link show dev '$TUN_IF' >/dev/null
     exit 1
 }
 
+if [[ "${KIKIMORA_TEST_RECOVERY_TRACE:-}" == "1" ]]; then
+    echo "--- recovery trace ---" >&2
+    grep -E '\[(core-)?recovery-trace\]' "$TMP/toad.log" >&2 || true
+fi
 echo "Toad OpenConnect interop passed: real ocserv payload and underlay recovery kept ifindex=$IFINDEX"

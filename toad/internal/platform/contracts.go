@@ -83,6 +83,36 @@ type RouteManager interface {
 	SubscribeSelectedRouteInvalidations(context.Context) (<-chan SelectedRouteInvalidation, error)
 }
 
+// SelectedRouteHandoverManager is the optional, narrowly scoped path for a
+// durable bypass-owner transfer. It is intentionally separate from
+// RouteManager's ordinary selected-route methods so journal park authority
+// cannot widen normal route preflight or reconciliation.
+type SelectedRouteHandoverManager interface {
+	ArmSelectedRouteHandoverFence(context.Context, routing.HandoverParkAuthorization) error
+	ReleaseSelectedRouteHandoverFence(context.Context, string) error
+	// SetSelectedRouteHandoverHold installs, converts, or rebinds a deny-only
+	// hold. A nil previous value installs from a validated durable receipt and
+	// revokes any exact matching writer fence for the same operation. A non-nil
+	// previous value atomically rebinds that hold without opening the prefix.
+	SetSelectedRouteHandoverHold(context.Context, *routing.SelectedRouteHandoverHold, routing.SelectedRouteHandoverHold) error
+	// ReleaseSelectedRouteHandoverHold removes a deny-only hold only when the
+	// complete identity and revision still match the durable receipt.
+	ReleaseSelectedRouteHandoverHold(context.Context, routing.SelectedRouteHandoverHold) error
+	WithdrawHandoverSourceRoute(context.Context, routing.SelectedRoute, routing.HandoverParkAuthorization) error
+	RestoreHandoverSourceRoute(context.Context, routing.SelectedRouteDesired, *routing.SelectedRoute, routing.HandoverParkAuthorization) (SelectedReconcileResult, error)
+	RemoveHandoverTargetRoute(context.Context, routing.SelectedRoute, routing.HandoverParkAuthorization) error
+	PreflightTransferredSelectedRoute(context.Context, netip.Prefix, routing.SelectedRouteIdentity, *routing.SelectedRoute, routing.HandoverParkAuthorization) error
+	ReconcileTransferredSelectedRoute(context.Context, routing.SelectedRouteDesired, *routing.SelectedRoute, routing.HandoverParkAuthorization) (SelectedReconcileResult, error)
+}
+
+// SelectedRouteHandoverParkFinalizer removes the exact source park only after
+// proving the selected route in the native forwarding lookup both before and
+// after deletion. Implementations serialize the proof and mutation with every
+// platform route writer; unsupported platforms keep the park and fence.
+type SelectedRouteHandoverParkFinalizer interface {
+	RemoveHandoverSourceParkAfterRestore(context.Context, routing.HandoverParkAuthorization) error
+}
+
 // SelectedRouteObservation is the §31.9 observation-sequence surface: the
 // reconciler reads the current sequence to suppress stale zero-I/O fast
 // paths as soon as an event has reached the process.

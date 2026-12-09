@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/smollgreymouse/kikimora/toad/internal/config"
 	"github.com/smollgreymouse/kikimora/toad/internal/endpoint"
 	"github.com/smollgreymouse/kikimora/toad/internal/leshy"
 	"github.com/smollgreymouse/kikimora/toad/internal/parking"
@@ -113,6 +114,7 @@ func newTeardownManager(t *testing.T, name string) (*Manager, *recoveryDriver, *
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.monitorCancel()
 	t.Cleanup(func() { _ = manager.Close() })
 
@@ -229,11 +231,22 @@ func TestDisconnectAllReleasesEveryRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pubDir := filepath.Join(dir, "pub")
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:      filepath.Join(dir, "leshy", "config.toml"),
+		RoutingDir:       filepath.Join(dir, "routing"),
+		BypassConfig:     filepath.Join(dir, "leshy", "bypass.conf"),
+		LeshyPublication: pubDir,
+		RoleStateRoot:    filepath.Join(dir, "state", "toads"),
+		SecretsDir:       filepath.Join(dir, "secrets"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetLeshyReloadHook(func(context.Context) error { return nil })
 	manager.monitorCancel()
 	defer func() { _ = manager.Close() }()
 	routes := &teardownRouteManager{}
 	kernel := &routing.Fake{}
-	pubDir := filepath.Join(dir, "pub")
 	driver := NewRecoveryDriver(manager, RecoveryServices{
 		Executor: kernel,
 		Routes:   routes,
@@ -329,6 +342,7 @@ func TestReleaseProductMatchesDisconnectAllState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.monitorCancel()
 	routes := &teardownRouteManager{}
 	kernel := &routing.Fake{}
@@ -380,6 +394,117 @@ func TestReleaseProductMatchesDisconnectAllState(t *testing.T) {
 	// The deferred Close must not fight the release: it observes shuttingDown.
 	if err := manager.Close(); err != nil {
 		t.Fatalf("Close after ReleaseProduct: %v", err)
+	}
+}
+
+func TestReleaseProductRendersAllOffLeshyWithoutChangingDurablePolicy(t *testing.T) {
+	dir := t.TempDir()
+	roleConfig := writeConfigWithZone(t, dir, "primary", "openconnect", "primary")
+	manager, err := NewManager([]string{roleConfig}, &fakeLauncher{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolateManagerRuntime(t, manager, dir)
+	if manager.monitorCancel != nil {
+		manager.monitorCancel()
+	}
+	if err := os.MkdirAll(filepath.Dir(manager.bypassPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteBypassMode(manager.bypassPath(), "primary"); err != nil {
+		t.Fatal(err)
+	}
+	defaults := config.ProfileDefaults{
+		Schema:   config.ProfileDefaultsSchema,
+		Profiles: map[string]string{"default": "primary"},
+	}
+	if err := config.WriteProfileDefaults(dir, defaults); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(dir, "state", "core")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetStateDir(stateDir)
+	if err := manager.writeManagedMarker("/run/kikimora/core.sock", []string{"primary"}, "0123456789abcdef0123456789abcdef", 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteCommittedModeGeneration(stateDir, 7); err != nil {
+		t.Fatal(err)
+	}
+	marker, found, err := manager.readManagedMarkerFile()
+	if err != nil || !found {
+		t.Fatalf("read managed marker: found=%v err=%v", found, err)
+	}
+	manager.applyManagedMarker(marker)
+	manager.mu.Lock()
+	manager.roles["primary"].enabled = true
+	manager.bypassMode = "primary"
+	manager.bypassModeLoaded = true
+	durableDesired := PersistedDesiredState{
+		Schema: DesiredStateSchema, ActiveProfile: "default", Roles: map[string]bool{"primary": true},
+	}
+	desiredCopy := clonePersistedDesiredState(durableDesired)
+	manager.desiredRenderSnapshot = &desiredCopy
+	manager.mu.Unlock()
+
+	bypassBefore, err := os.ReadFile(manager.bypassPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultsBefore, err := os.ReadFile(config.ProfileDefaultsPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.RegenerateLeshyConfig(); err != nil {
+		t.Fatalf("initial Leshy render: %v", err)
+	}
+	beforeZones, err := config.ReadLeshyZones(manager.leshyConfigFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	containsBypass := func(zones []config.LeshyZone) bool {
+		for _, zone := range zones {
+			if zone.Name == "bypass" {
+				return true
+			}
+		}
+		return false
+	}
+	if !containsBypass(beforeZones) {
+		t.Fatalf("precondition: generated config has no bypass zone: %+v", beforeZones)
+	}
+
+	if err := manager.ReleaseProduct(context.Background()); err != nil {
+		t.Fatalf("ReleaseProduct: %v", err)
+	}
+	afterZones, err := config.ReadLeshyZones(manager.leshyConfigFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsBypass(afterZones) {
+		t.Fatalf("graceful stop left the synthetic bypass zone: %+v", afterZones)
+	}
+	bypassAfter, err := os.ReadFile(manager.bypassPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(bypassAfter) != string(bypassBefore) {
+		t.Fatal("graceful stop changed the persisted bypass owner")
+	}
+	defaultsAfter, err := os.ReadFile(config.ProfileDefaultsPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(defaultsAfter) != string(defaultsBefore) {
+		t.Fatal("graceful stop changed the persisted profile default")
+	}
+	manager.mu.Lock()
+	gotDesired := clonePersistedDesiredState(*manager.desiredRenderSnapshot)
+	roleStillDesired := manager.roles["primary"].enabled
+	manager.mu.Unlock()
+	if !persistedDesiredStatesEqual(gotDesired, durableDesired) || !roleStillDesired {
+		t.Fatalf("graceful stop changed durable desired state: snapshot=%+v roleEnabled=%v", gotDesired, roleStillDesired)
 	}
 }
 
@@ -446,6 +571,7 @@ func TestDisconnectRoleLeavesSiblingResourcesAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.monitorCancel()
 	defer func() { _ = manager.Close() }()
 	pubDir := filepath.Join(dir, "pub")

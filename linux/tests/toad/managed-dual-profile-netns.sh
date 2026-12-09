@@ -21,7 +21,7 @@
 # leshy.service while the shared writer lock is needed, and the run asserts
 # that the /etc tree digest is identical before and after.
 #
-# Usage (root on the disposable lab VM):
+# Usage (root on the Ubuntu VM):
 #   sudo bash linux/tests/toad/managed-dual-profile-netns.sh \
 #       --core /abs/kikimora-core \
 #       --ready-toad /abs/ready-toad \
@@ -84,7 +84,9 @@ V4_CATCH="203.0.113.99"
 CORE_PID=""
 LESHY_PID=""
 STUB_PID=""
+WATCH_PID=""
 LESHY_SERVICE_WAS_ACTIVE=""
+DNS_SERVICE_WAS_ACTIVE=""
 
 note() { echo "== $*"; }
 pass() { echo "PASS: $*"; }
@@ -106,6 +108,8 @@ print_diagnostics() {
     echo "--- leshy.log ---"; tail -60 "$ROOT/leshy.log" 2>/dev/null || true
     echo "--- ready-toad.log ---"; tail -40 "$ROOT/ready-toad.log" 2>/dev/null || true
     echo "--- d13.out ---"; cat "$ROOT/d13.out" 2>/dev/null || true
+    echo "--- d14-watch.jsonl (tail) ---"; tail -20 "$ROOT/d14-watch.jsonl" 2>/dev/null || true
+    echo "--- d14.out ---"; cat "$ROOT/d14.out" 2>/dev/null || true
 }
 
 cleanup() {
@@ -123,10 +127,16 @@ cleanup() {
     if [[ -n "${STUB_PID:-}" ]]; then
         kill "$STUB_PID" 2>/dev/null || true
     fi
+    if [[ -n "${WATCH_PID:-}" ]]; then
+        kill "$WATCH_PID" 2>/dev/null || true
+    fi
     ip netns del "$NS" >/dev/null 2>&1 || true
     rm -rf "$ROOT" >/dev/null 2>&1 || true
     if [[ -n "$LESHY_SERVICE_WAS_ACTIVE" ]]; then
         systemctl start leshy >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$DNS_SERVICE_WAS_ACTIVE" ]]; then
+        systemctl start kikimora-leshy-dns.service >/dev/null 2>&1 || true
     fi
 }
 on_exit() {
@@ -137,14 +147,20 @@ on_exit() {
 }
 trap on_exit EXIT
 
-# AUD3 §4.6: only the installed leshy.service is stopped (shared writer lock)
-# and restored exactly as found. The /etc/kikimora/leshy tree is never
-# modified; its digest is asserted unchanged at the end of the run.
+# AUD3 §4.6: the installed leshy.service is stopped (shared writer lock), which
+# also stops its PartOf DNS companion. Restore both units to their prior active
+# state. The /etc/kikimora/leshy tree is never modified; its digest is asserted
+# unchanged at the end of the run.
 for stale_ns in $(ip netns list 2>/dev/null | awk '{print $1}' | grep '^kk-dual-profile-' || true); do
     ip netns del "$stale_ns" >/dev/null 2>&1 || true
 done
 if systemctl is-active leshy >/dev/null 2>&1; then
     LESHY_SERVICE_WAS_ACTIVE=1
+fi
+if systemctl is-active kikimora-leshy-dns.service >/dev/null 2>&1; then
+    DNS_SERVICE_WAS_ACTIVE=1
+fi
+if [[ -n "$LESHY_SERVICE_WAS_ACTIVE" ]]; then
     systemctl stop leshy >/dev/null 2>&1 || true
 fi
 sleep 1
@@ -261,6 +277,7 @@ start_core() {
     KIKIMORA_RESTART_MARKER="$ROOT/core-restart.pending" \
     ip netns exec "$NS" "$CORE" serve \
         --socket "$SOCKET" \
+        --leshy-startup-gate-socket "$ROOT/leshy-startup.sock" \
         --state-dir "$STATE" \
         --leshy-publication-dir "$PUB" \
         --leshy-config "$LESHY_CONFIG" \
@@ -540,24 +557,26 @@ grep -q 'rcode=0 answers=1' "$ROOT/d12-aaaa.out" || die "D12: Leshy did not rout
 pass "D12: the same secondary domain re-ensured and re-owned its routes with no Leshy restart and no routeprobe fallback"
 
 note "D13: rapid both -> primary-only -> both keeps the latest intent"
-OP_BEFORE=$(role_field secondary operation)
+GENERATION_BEFORE=$(role_field secondary generation)
+PID_BEFORE=$(role_field secondary pid)
 ip netns exec "$NS" "$CORE" profiles use --socket "$SOCKET" primary-only > /dev/null
 ip netns exec "$NS" "$CORE" profiles use --socket "$SOCKET" both > /dev/null
-# The rapid pair starts a new secondary generation. Wait until that generation
-# is Ready with a live process and stays stable, otherwise a DNS intent can be
-# recorded against the departing process and retired with it.
+# The rapid pair removes and recreates the secondary process. The exposed
+# Toad generation and child PID identify that replacement; operation is the
+# role action counter and may stay unchanged across a profile switch.
 deadline=120
-until [[ "$(role_field secondary operation)" -gt "$OP_BEFORE" &&
+until [[ "$(role_field secondary generation)" != "$GENERATION_BEFORE" &&
+         "$(role_field secondary pid)" != "$PID_BEFORE" &&
          "$(role_field secondary state)" == "Ready" &&
          "$(role_field secondary pid)" != "0" ]]; do
     deadline=$((deadline - 1))
     [[ $deadline -gt 0 ]] || die "D13: secondary did not converge to a stable Ready generation"
     sleep 0.5
 done
-STABLE_OP=$(role_field secondary operation)
+STABLE_GENERATION=$(role_field secondary generation)
 STABLE_PID=$(role_field secondary pid)
 sleep 1
-[[ "$STABLE_OP" == "$(role_field secondary operation)" && "$STABLE_PID" == "$(role_field secondary pid)" ]] || die "D13: secondary generation kept churning"
+[[ "$STABLE_GENERATION" == "$(role_field secondary generation)" && "$STABLE_PID" == "$(role_field secondary pid)" ]] || die "D13: secondary generation kept churning"
 # AUD3 §4.4: the rapid leave/rejoin repeats the same-prefix DNS proof for the
 # DEPARTED role — its registry was retired, so the SAME domain must re-ensure
 # through the managed chain with no Leshy restart, no manual RetryRole and no
@@ -579,29 +598,52 @@ grep -q 'rcode=0 answers=1' "$ROOT/d13-secondary.out" || die "D13: Leshy did not
 [[ "$(top_field active_profile)" == "both" ]] || die "D13: the active profile is not the newest intent"
 pass "D13: both roles re-ensured the same domains through the managed chain after the rapid switch"
 
-# --- D14/D15: bypass/profile compatibility ----------------------------------
-note "D14: an incompatible profile switch is rejected"
+# --- D14/D15: per-profile default and atomic handover ------------------------
+note "D14: one profile switch applies a different default without a direct gap"
 api --method SetBypassMode --params '{"mode":"secondary"}' > /dev/null \
     || die "D14: SetBypassMode(secondary) failed"
-set +e
-ip netns exec "$NS" "$CORE" profiles use --socket "$SOCKET" primary-only > "$ROOT/d14.out" 2>&1
-D14_RC=$?
-set -e
-[[ $D14_RC -ne 0 ]] || die "D14: the incompatible profile switch was accepted"
-[[ "$(top_field active_profile)" == "both" ]] || die "D14: the active profile moved despite the rejection"
-api --method SetBypassMode --params '{"mode":"direct"}' > /dev/null \
-    || die "D14: resetting the default route failed"
-pass "D14: the core rejected a profile that disables the default-route role"
+dnsq catchall.test 1 > "$ROOT/d14-before.out"
+wait_route4 "$V4_CATCH" "$IF1"
+api --method SetProfileDefault --params '{"profile":"primary-only","mode":"primary"}' > /dev/null \
+    || die "D14: configuring primary-only's inactive default failed"
+ip netns exec "$NS" "$CORE" watch --socket "$SOCKET" --json > "$ROOT/d14-watch.jsonl" 2>&1 &
+WATCH_PID=$!
+deadline=100
+until grep -q '"bypass_mode":"secondary"' "$ROOT/d14-watch.jsonl" 2>/dev/null; do
+    deadline=$((deadline - 1))
+    [[ $deadline -gt 0 ]] || die "D14: the revisioned watcher did not observe the source default"
+    sleep 0.05
+done
+ip netns exec "$NS" "$CORE" profiles use --socket "$SOCKET" primary-only > "$ROOT/d14.out" 2>&1 \
+    || die "D14: the atomic switch to primary-only failed: $(cat "$ROOT/d14.out")"
+wait_role primary Ready
+wait_role_not_ready secondary
+[[ "$(top_field active_profile)" == "primary-only" ]] || die "D14: the target profile was not committed"
+[[ "$(top_field bypass_mode)" == "primary" ]] || die "D14: the target profile's primary default was not committed"
+PRIMARY_ENSURES_BEFORE=$(role_field primary selected_routes.ensures)
+dnsq catchall.test 1 > "$ROOT/d14-after.out"
+PRIMARY_ENSURES_AFTER=$(role_field primary selected_routes.ensures)
+[[ "$PRIMARY_ENSURES_AFTER" -gt "$PRIMARY_ENSURES_BEFORE" ]] || die "D14: the same catch-all intent was not ensured by primary"
+wait_route4 "$V4_CATCH" "$IF0"
+wait_route_gone "$V4_CATCH" "$IF1"
+kill "$WATCH_PID" 2>/dev/null || true
+wait "$WATCH_PID" 2>/dev/null || true
+WATCH_PID=""
+if grep -q '"bypass_mode":"direct"' "$ROOT/d14-watch.jsonl"; then
+    die "D14: a revision exposed direct while the default owner was changing"
+fi
+pass "D14: one profile switch moved the same default intent from secondary to primary without a direct snapshot"
 
-note "D15: direct -> switch profile -> choose the new default role"
-ip netns exec "$NS" "$CORE" profiles use --socket "$SOCKET" primary-only > /dev/null \
-    || die "D15: switching to primary-only with bypass=direct failed"
-api --method SetBypassMode --params '{"mode":"primary"}' > /dev/null \
-    || die "D15: choosing primary as the default route in primary-only failed"
+note "D15: returning to both restores its stored secondary default"
 ip netns exec "$NS" "$CORE" profiles use --socket "$SOCKET" both > /dev/null \
-    || die "D15: returning to both with bypass=primary failed"
+    || die "D15: returning to both failed"
 wait_role secondary Ready
-pass "D15: the default route and profile order stayed compatible"
+[[ "$(top_field active_profile)" == "both" ]] || die "D15: the both profile was not restored"
+[[ "$(top_field bypass_mode)" == "secondary" ]] || die "D15: the stored secondary default was not restored"
+dnsq catchall.test 1 > "$ROOT/d15.out"
+wait_route4 "$V4_CATCH" "$IF1"
+wait_route_gone "$V4_CATCH" "$IF0"
+pass "D15: the source profile recovered its own persisted default"
 
 # --- D16a/D16b: graceful stop vs transient restart (AUD4 §5.2) ---------------
 # AUD4 (2026-11-16 post-e7ec9c2 audit §5): the two shutdown semantics are
@@ -616,10 +658,14 @@ demand_stage_ownership() {
     dnsq primary.test 28 > /dev/null
     dnsq secondary.test 1 > /dev/null
     dnsq secondary.test 28 > /dev/null
+    # Keep one real synthetic catch-all row active alongside ordinary role
+    # rows so graceful and transient teardown exercise bypass ownership too.
+    dnsq catchall.test 1 > /dev/null
     wait_route4 "$V4_0" "$IF0"
     wait_route6 "$V6_0" "$IF0"
     wait_route4 "$V4_1" "$IF1"
     wait_route6 "$V6_1" "$IF1"
+    wait_route4 "$V4_CATCH" "$IF1"
 }
 
 note "D16a: a graceful stop (no restart marker) releases the network; start self-heals through demand"
@@ -630,8 +676,8 @@ kill "$CORE_PID" 2>/dev/null || true
 wait "$CORE_PID" 2>/dev/null || true
 CORE_PID=""
 # ReleaseProduct retired the selected ownership (admission frozen, registry
-# and checkpoints rewritten empty at a new generation) and removed the
-# selected rows from the kernel. The FileBridge publication files are
+# emptied and empty checkpoints durably removed) and removed the selected rows
+# from the kernel. The FileBridge publication files are
 # content-neutral once the interface is gone: the withdrawn publication
 # identity is the snapshot's published=false with the surviving zone, which
 # is what the restarted core republishes below.
@@ -639,10 +685,15 @@ CORE_PID=""
 ! v4_owned "$V4_1" "$IF1" || die "D16a: the secondary selected row survived the graceful release"
 ! v6_owned "$V6_0" "$IF0" || die "D16a: the primary AAAA row survived the graceful release"
 ! v6_owned "$V6_1" "$IF1" || die "D16a: the secondary AAAA row survived the graceful release"
+! v4_owned "$V4_CATCH" "$IF1" || die "D16a: the synthetic bypass row survived the graceful release"
 for role in primary secondary; do
     python3 - "$STATE/$role/selected-routes.json" <<'PYD16A' || die "D16a: $role checkpoint kept ownership after the graceful release"
 import json, sys
-with open(sys.argv[1]) as handle:
+try:
+    handle = open(sys.argv[1])
+except FileNotFoundError:
+    sys.exit(0)
+with handle:
     checkpoint = json.load(handle)
 entries = checkpoint.get("entries", [])
 parked = [entry for entry in entries if entry.get("park")]
@@ -710,8 +761,15 @@ wait_role primary Ready 120
 wait_role secondary Ready 120
 RESTORED_AFTER_A=$(role_field primary selected_routes.restores)
 RESTORED_AFTER_B=$(role_field secondary selected_routes.restores)
-[[ "$RESTORED_AFTER_A" -gt "$RESTORED_BEFORE_A" ]] || die "D16b: primary did not restore ownership from the checkpoint (before=$RESTORED_BEFORE_A after=$RESTORED_AFTER_A)"
-[[ "$RESTORED_AFTER_B" -gt "$RESTORED_BEFORE_B" ]] || die "D16b: secondary did not restore ownership from the checkpoint (before=$RESTORED_BEFORE_B after=$RESTORED_AFTER_B)"
+# `restores` is an in-memory SelectedRouteManager counter, so the replacement
+# core starts a fresh counter block. Comparing it with the previous process's
+# value is not a restart invariant. Require startup Restore to have run in the
+# new process; the checkpoint park, active-route readback and park-retirement
+# assertions below prove that this restore completed successfully.
+note "D16b restore calls (per-process counter): primary $RESTORED_BEFORE_A -> $RESTORED_AFTER_A; secondary $RESTORED_BEFORE_B -> $RESTORED_AFTER_B"
+[[ "$RESTORED_AFTER_A" -gt 0 ]] || die "D16b: primary startup Restore did not run (new-process counter=$RESTORED_AFTER_A)"
+[[ "$RESTORED_AFTER_B" -gt 0 ]] || die "D16b: secondary startup Restore did not run (new-process counter=$RESTORED_AFTER_B)"
+wait_route4 "$V4_CATCH" "$IF1" || die "D16b: the synthetic bypass row was not restored from the checkpoint"
 # The parks retire only after the exact restored ownership is observed.
 deadline=120
 until [[ "$(role_field primary selected_routes.park_active)" == "0" &&
@@ -758,7 +816,13 @@ ip netns exec "$NS" "$ROUTEPROBE" --socket "$SOCKET" --auth-file "$AUTH_FILE" \
 pass "D17: the conflict was refused without mutating the first owner"
 
 # --- D18: DisconnectAll drains both roles and all selected records ----------
-note "D18: DisconnectAll drains both roles and every owned selected record"
+note "D18: DisconnectAll drains ordinary and synthetic bypass selected records"
+[[ "$(top_field bypass_mode)" == "secondary" ]] || die "D18: expected secondary to own the configured default before all-off"
+BYPASS_PREFERENCE_BEFORE="$(cat "$BYPASS_CONFIG")"
+[[ "$BYPASS_PREFERENCE_BEFORE" == "secondary" ]] || die "D18: durable bypass preference is not secondary"
+dnsq catchall.test 1 > "$ROOT/d18-catchall-before.out"
+wait_route4 "$V4_CATCH" "$IF1"
+pass "D18: synthetic bypass prefix is selected through secondary before all-off"
 ip netns exec "$NS" "$CORE" disconnect-all --socket "$SOCKET" > /dev/null
 wait_role_not_ready primary
 wait_role_not_ready secondary
@@ -767,7 +831,13 @@ for role in primary secondary; do
 done
 ! v4_owned "$V4_0" "$IF0" || die "D18: primary v4 route survived"
 ! v4_owned "$V4_1" "$IF1" || die "D18: secondary v4 route survived"
-pass "D18: both roles and all owned selected records were drained"
+! v4_owned "$V4_CATCH" "$IF1" || die "D18: the synthetic bypass route survived"
+[[ "$(top_field bypass_mode)" == "direct" ]] || die "D18: effective bypass did not become direct"
+[[ "$(cat "$BYPASS_CONFIG")" == "$BYPASS_PREFERENCE_BEFORE" ]] || die "D18: DisconnectAll changed the durable bypass preference"
+dnsq catchall.test 1 > "$ROOT/d18-catchall-direct.out" || die "D18: direct catch-all DNS resolution failed"
+grep -q 'rcode=0 answers=1' "$ROOT/d18-catchall-direct.out" || die "D18: direct catch-all DNS response was not successful"
+! v4_owned "$V4_CATCH" "$IF1" || die "D18: direct catch-all query recreated the synthetic tunnel route"
+pass "D18: all owned records drained, effective owner is direct, and configured preference stayed secondary"
 
 # AUD3 §4.6: the run must not have touched the installed /etc/kikimora/leshy
 # tree in any way.

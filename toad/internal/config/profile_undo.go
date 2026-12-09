@@ -15,10 +15,9 @@ import (
 // returned errors only; a process or power loss between the file writes and
 // the desired-state persistence can otherwise leave a half-committed
 // composition that startup would accept. The journal stores the exact
-// ORIGINAL images needed to undo one incomplete transaction, is written
-// durably BEFORE any policy mutation, and a journal that still exists at
-// process start always means "the previous composition did not reach its
-// commit point": recovery rolls the files back and consumes the journal.
+// ORIGINAL images needed to undo one incomplete transaction and is written
+// durably BEFORE any policy mutation. A schema-2 prepared journal (or schema-1
+// journal) rolls back; a schema-2 committed journal only needs cleanup.
 
 const ProfileCompositionUndoSchema = 2
 
@@ -86,10 +85,51 @@ func MarkProfileCompositionCommitted(stateDir string) error {
 		return err
 	}
 	if undo == nil {
-		return nil
+		return errors.New("profile composition undo journal is missing before commit")
 	}
 	undo.Phase = ProfileUndoCommitted
 	return fsutil.WriteAtomicJSON(ProfileCompositionUndoPath(stateDir), undo, 0o600)
+}
+
+// ConfirmProfileCompositionUndoPhase resolves an ambiguous phase-write error.
+// Re-syncing the parent directory and re-reading the journal distinguishes a
+// durable prepared marker (which must roll back) from a durable committed marker
+// (which must complete). A visible value without a successful directory sync is
+// not treated as durable proof.
+func ConfirmProfileCompositionUndoPhase(stateDir string) (ProfileCompositionUndoPhase, error) {
+	path := ProfileCompositionUndoPath(stateDir)
+	undo, err := ReadProfileCompositionUndo(stateDir)
+	if err != nil {
+		return "", err
+	}
+	if undo == nil {
+		return "", errors.New("profile composition undo journal is missing while resolving commit")
+	}
+	phase := undo.Phase
+	if undo.Schema == 1 {
+		phase = ProfileUndoPrepared
+	}
+	if phase != ProfileUndoPrepared && phase != ProfileUndoCommitted {
+		return "", fmt.Errorf("profile composition undo journal has unsupported phase %q", phase)
+	}
+	if err := fsutil.SyncDir(filepath.Dir(path)); err != nil {
+		return "", fmt.Errorf("confirm profile composition journal directory: %w", err)
+	}
+	confirmed, err := ReadProfileCompositionUndo(stateDir)
+	if err != nil {
+		return "", err
+	}
+	if confirmed == nil {
+		return "", errors.New("profile composition undo journal disappeared while resolving commit")
+	}
+	confirmedPhase := confirmed.Phase
+	if confirmed.Schema == 1 {
+		confirmedPhase = ProfileUndoPrepared
+	}
+	if confirmedPhase != phase {
+		return "", fmt.Errorf("profile composition undo journal phase changed from %q to %q while resolving commit", phase, confirmedPhase)
+	}
+	return phase, nil
 }
 
 // RemoveProfileCompositionUndo durably removes the journal after a proven
@@ -117,6 +157,10 @@ func ReadProfileCompositionUndo(stateDir string) (*ProfileCompositionUndo, error
 	// treats them as prepared. Schema2 is the live format.
 	if undo.Schema != ProfileCompositionUndoSchema && undo.Schema != 1 {
 		return nil, fmt.Errorf("profile composition undo journal schema %d is not supported", undo.Schema)
+	}
+	if undo.Schema == ProfileCompositionUndoSchema &&
+		undo.Phase != ProfileUndoPrepared && undo.Phase != ProfileUndoCommitted {
+		return nil, fmt.Errorf("profile composition undo journal phase %q is not supported", undo.Phase)
 	}
 	return &undo, nil
 }

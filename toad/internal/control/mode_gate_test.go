@@ -275,6 +275,7 @@ func stageCommittedManagedTarget(t *testing.T, activation string) (*Manager, str
 	if err != nil {
 		t.Fatal(err)
 	}
+	transition.Phase = ManagedTransitionMarkerWritten
 	if err := WriteTransitionJournal(stateDir, *transition); err != nil {
 		t.Fatal(err)
 	}
@@ -328,6 +329,8 @@ func TestCommittedManagedTargetVerifiesEveryJournalField(t *testing.T) {
 
 	t.Run("exact target verifies and converges", func(t *testing.T) {
 		manager, _, stateDir := stageCommittedManagedTarget(t, activation)
+		desired := PersistedDesiredState{ActiveProfile: "default", Roles: map[string]bool{"primary": true}}
+		stageDesiredState(t, manager, stateDir, desired)
 		state, err := manager.StartupManagedAuthority(stateDir)
 		if err != nil {
 			t.Fatalf("the exact target must verify: %v", err)
@@ -335,8 +338,17 @@ func TestCommittedManagedTargetVerifiesEveryJournalField(t *testing.T) {
 		if !state.Managed || state.Generation != 1 {
 			t.Fatalf("descriptor: %#v", state)
 		}
+		if err := manager.PrepareStartupRoutingIntent(desired); err != nil {
+			t.Fatalf("prepare durable desired intent: %v", err)
+		}
+		if err := manager.PrepareStartupModeTransition(desired); err != nil {
+			t.Fatalf("prepare the exact target digest: %v", err)
+		}
+		if err := manager.CompleteStartupModeTransition(); err != nil {
+			t.Fatalf("finalize the exact target: %v", err)
+		}
 		if _, found, _ := ReadTransitionJournal(stateDir); found {
-			t.Fatal("the journal must be removed after verification")
+			t.Fatal("the journal must be removed after desired/config proof")
 		}
 	})
 }

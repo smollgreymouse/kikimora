@@ -47,6 +47,8 @@ private:
 
     QString m_coreBinary;
     QString m_toadBinary;
+    QString m_alphaInterface;
+    QString m_betaInterface;
     // A short root keeps the deepest derived socket path (state/<role>/control.sock)
     // under the 104-byte AF_UNIX sun_path limit on darwin, where the default
     // per-class template ("real-core-e2e-test-XXXXXX") pushes it over. The
@@ -58,6 +60,8 @@ private:
     QString m_socket;
     QString m_configDir;
     QString m_publication;
+    bool m_alphaInterfaceCreated = false;
+    bool m_betaInterfaceCreated = false;
     bool m_running = false;
     bool m_exitNormal = true;
 };

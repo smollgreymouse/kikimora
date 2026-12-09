@@ -381,6 +381,15 @@ func TestFreezeTimesOutWhileBlockedAndStaysFrozen(t *testing.T) {
 // generation, exactly as production does.
 func enableManagedForTest(t *testing.T, manager *Manager, dir, socket string) {
 	t.Helper()
+	// Keep the fixture independent of /etc/kikimora/leshy/bypass.conf on the
+	// machine running the test. The production default may name a role that the
+	// fixture intentionally does not load.
+	manager.bypassConfigPath = filepath.Join(dir, "bypass.conf")
+	manager.bypassMode = ""
+	manager.bypassModeLoaded = false
+	if err := os.WriteFile(manager.bypassConfigPath, []byte("direct\n"), 0o600); err != nil {
+		t.Fatalf("write test bypass mode: %v", err)
+	}
 	manager.SetStateDir(dir)
 	if err := manager.EnableManagedSelectedRoutes(socket, true); err != nil {
 		t.Fatal(err)

@@ -237,9 +237,8 @@ func (m *SelectedRouteManager) selectedDrainViolation(role string) error {
 	return nil
 }
 
-// RetirePublication explicitly retires the role's managed selected surface on
-// a profile departure or disconnect (AUD3, 2026-11-16 post-e7ec9c2 audit
-// §4.3). The order is mandatory:
+// RetirePublication explicitly retires the role's managed selected routes for
+// one publication zone. The order is mandatory:
 //
 //  1. Freeze: set frozen=true before waiting and drain inFlight to zero, so
 //     no new Ensure can capture the old generation from here on.
@@ -247,7 +246,7 @@ func (m *SelectedRouteManager) selectedDrainViolation(role string) error {
 //     role/zone pair through the internal explicit-role helper (never the
 //     public FlushZone resolver path), clear the verification tokens, bump
 //     the route generation exactly once and write the new-generation
-//     checkpoint.
+//     checkpoint. Routes owned by the same role in other zones are preserved.
 //  3. Leave the role frozen: the selected admission stays closed until
 //     OpenPublication after a successful republish.
 //
@@ -258,29 +257,50 @@ func (m *SelectedRouteManager) RetirePublication(ctx context.Context, role, zone
 	if zone == "" {
 		return 0, fmt.Errorf("role %q has no zone to retire", role)
 	}
+	generation, _, err := m.retireRoleRoutes(ctx, role, zone, false)
+	return generation, err
+}
+
+// RetireRoleOwnership retires every selected route owned by one role across
+// all of its zones, including synthetic zones such as the global bypass list.
+// It uses the role's single admission fence and leaves the role frozen after
+// success or failure. A later successful publication is responsible for
+// reopening admission.
+func (m *SelectedRouteManager) RetireRoleOwnership(ctx context.Context, role string) (uint64, bool, error) {
+	if role == "" {
+		return 0, false, fmt.Errorf("role is required for selected-route retirement")
+	}
+	return m.retireRoleRoutes(ctx, role, "", true)
+}
+
+func (m *SelectedRouteManager) retireRoleRoutes(ctx context.Context, role, zone string, allZones bool) (uint64, bool, error) {
+	operation := "the publication retirement"
+	if allZones {
+		operation = "the role ownership retirement"
+	}
 	// (1) Freeze and drain.
 	if _, _, err := m.Freeze(ctx, role); err != nil {
-		return 0, fmt.Errorf("freeze %q for the publication retirement: %w", role, err)
+		return 0, false, fmt.Errorf("freeze %q for %s: %w", role, operation, err)
 	}
 	// The mode-transition gate still applies: retiring a publication during a
 	// leshy-mode transition would fight the journal target.
 	if m.owner != nil && m.owner.modeTransitionGateActive() {
-		return 0, &SelectedRouteDeniedError{Role: role, Zone: zone,
+		return 0, false, &SelectedRouteDeniedError{Role: role, Zone: zone,
 			Reason: "a leshy-mode transition is in flight"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, selectedRouteMutationDeadline)
 	defer cancel()
 
 	// (2) One apply transaction for records, tokens, generation and
-	// checkpoint. The explicit role/zone pair bypasses the live owner resolver
-	// on purpose: bypass/profile resolver state must not redirect the
-	// retirement.
+	// checkpoint. The explicit role and optional zone filter bypass live owner
+	// resolution on purpose: bypass/profile resolver state must not redirect
+	// the retirement.
 	state := m.roleState(role)
 	state.applyMu.Lock()
 	defer state.applyMu.Unlock()
 	var firstErr error
 	for _, entry := range m.registry.Snapshot(role) {
-		if entry.Zone != zone {
+		if !allZones && entry.Zone != zone {
 			continue
 		}
 		if err := m.retireRecordLocked(ctx, role, entry.Prefix); err != nil && firstErr == nil {
@@ -294,14 +314,25 @@ func (m *SelectedRouteManager) RetirePublication(ctx context.Context, role, zone
 	state.routeGeneration++
 	generation := state.routeGeneration
 	m.mu.Unlock()
-	if err := m.writeCheckpoint(role, generation); err != nil && firstErr == nil {
-		firstErr = err
+	checkpointWriteDeferred := false
+	if firstErr == nil && allZones {
+		deferred, err := m.deferReceiptCheckpointWrite(ctx, role)
+		if err != nil {
+			firstErr = err
+		} else if deferred {
+			checkpointWriteDeferred = true
+		}
+	}
+	if firstErr == nil && !checkpointWriteDeferred {
+		if err := m.writeCheckpoint(role, generation); err != nil {
+			firstErr = err
+		}
 	}
 	if firstErr != nil {
-		return generation, firstErr
+		return generation, false, firstErr
 	}
 	// (3) The role remains frozen until OpenPublication.
-	return generation, nil
+	return generation, checkpointWriteDeferred, nil
 }
 
 // OpenPublication re-opens the role's selected admission after a successful
@@ -314,11 +345,23 @@ func (m *SelectedRouteManager) OpenPublication(role string) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state := m.roleState(role)
-	if !state.restorePending && !state.integrityQuarantined {
+	if !state.restorePending && !state.integrityQuarantined &&
+		!state.recoveryProofRequired && state.recoveryOwner == nil {
 		state.frozen = false
 		m.cond.Broadcast()
 	}
 	return state.routeGeneration
+}
+
+// publicationFence returns the current admission fence and route generation.
+// It is used by the scoped ConnectAll promotion permit to bind publication to
+// the exact frozen selected-route generation that remains closed through the
+// reload and proof.
+func (m *SelectedRouteManager) publicationFence(role string) (bool, uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.roleState(role)
+	return state.frozen, state.routeGeneration
 }
 
 // Forget retires one explicit intent through the canonical helper while
@@ -328,7 +371,7 @@ func (m *SelectedRouteManager) Forget(ctx context.Context, intent LeshyRouteInte
 	if err != nil {
 		return &SelectedRouteDeniedError{Zone: intent.Zone, Prefix: intent.Prefix, Reason: err.Error()}
 	}
-	role, resolveErr := m.resolveZoneRole(intent.Zone)
+	role, bypassEpoch, resolveErr := m.resolveZoneRoleWithEpoch(intent.Zone)
 	if resolveErr != nil {
 		return &SelectedRouteDeniedError{Zone: intent.Zone, Prefix: prefix.String(), Reason: resolveErr.Error()}
 	}
@@ -366,6 +409,9 @@ func (m *SelectedRouteManager) Forget(ctx context.Context, intent LeshyRouteInte
 	// platform → registry → checkpoint.
 	state.applyMu.Lock()
 	defer state.applyMu.Unlock()
+	if err := m.revalidateBypassAdmission(intent.Zone, role, bypassEpoch); err != nil {
+		return err
+	}
 	return m.retireRecordLocked(ctx, role, prefix)
 }
 
@@ -375,11 +421,11 @@ func (m *SelectedRouteManager) Forget(ctx context.Context, intent LeshyRouteInte
 // owner, so an external flush is fenced while a bypass owner switch is in
 // flight (AUD2 §3.3); the internal switch path uses FlushBypassOwner instead.
 func (m *SelectedRouteManager) FlushZone(ctx context.Context, zone string) error {
-	role, resolveErr := m.resolveZoneRole(zone)
+	role, bypassEpoch, resolveErr := m.resolveZoneRoleWithEpoch(zone)
 	if resolveErr != nil {
 		return &SelectedRouteDeniedError{Zone: zone, Reason: resolveErr.Error()}
 	}
-	return m.flushZoneForRole(ctx, role, zone)
+	return m.flushZoneForRole(ctx, role, zone, bypassEpoch, true)
 }
 
 // FlushBypassOwner retires every registered intent of the synthetic catch-all
@@ -392,14 +438,14 @@ func (m *SelectedRouteManager) FlushBypassOwner(ctx context.Context, owner strin
 	if owner == "" {
 		return fmt.Errorf("the bypass drain needs an explicit owner")
 	}
-	return m.flushZoneForRole(ctx, owner, config.BypassList)
+	return m.flushZoneForRole(ctx, owner, config.BypassList, 0, false)
 }
 
 // flushZoneForRole retires every registered intent of one zone for one
 // explicit role, holding one applyMu for the deterministic prefix-sorted
 // batch (§37.7/§31.8). Callers own the zone/role resolution and the
 // transition gates.
-func (m *SelectedRouteManager) flushZoneForRole(ctx context.Context, role, zone string) error {
+func (m *SelectedRouteManager) flushZoneForRole(ctx context.Context, role, zone string, bypassEpoch uint64, verifyBypassAdmission bool) error {
 	// D8 §8.5: local mode is never a Kikimora selected writer.
 	if err := m.requireManagedRole(role, zone, ""); err != nil {
 		m.countRoleStat(role, func(s *selectedRoleState) { s.denials.Add(1) })
@@ -430,6 +476,11 @@ func (m *SelectedRouteManager) flushZoneForRole(ctx context.Context, role, zone 
 
 	state.applyMu.Lock()
 	defer state.applyMu.Unlock()
+	if verifyBypassAdmission {
+		if err := m.revalidateBypassAdmission(zone, role, bypassEpoch); err != nil {
+			return err
+		}
+	}
 
 	var firstErr error
 	for _, entry := range m.registry.Snapshot(role) {

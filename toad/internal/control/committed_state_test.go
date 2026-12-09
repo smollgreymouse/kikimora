@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -79,6 +80,15 @@ func stageAuthKey(t *testing.T, stateDir string) {
 	}
 }
 
+func stageDesiredState(t *testing.T, manager *Manager, stateDir string, desired PersistedDesiredState) {
+	t.Helper()
+	store := FileDesiredStateStore{Path: filepath.Join(stateDir, "desired.json")}
+	if err := store.Save(context.Background(), desired); err != nil {
+		t.Fatalf("stage durable desired state: %v", err)
+	}
+	manager.SetDesiredStateStore(store)
+}
+
 // stageLocalToManagedJournal stages the crash state of an Enable that died
 // after the journal write: committed generation 0, no marker, journal with
 // the digest of the config the roll-forward must re-render.
@@ -145,14 +155,16 @@ func writeMarkerFile(t *testing.T, path string, marker managedModeMarker) {
 }
 
 // TestDeferredProductionRestoreReadsMarkerAfterRecoveryEnable is the §7.5
-// "Enable crash before marker exists" case: the deferred constructor sees no
-// marker, the journal roll-forward creates one, and the fresh load/restore
-// arms the managed state with the new activation.
+// "Enable crash before marker exists" case. Startup first restores the exact
+// committed local side and retains the journal; desired-state preparation then
+// proves the target digest before finalization publishes marker/generation.
 func TestDeferredProductionRestoreReadsMarkerAfterRecoveryEnable(t *testing.T) {
 	manager, _, stateDir := deferredManager(t)
 	stageAuthKey(t, stateDir)
 	activationID := "0123456789abcdef0123456789abcdef"
 	socket := "/run/kikimora/core.sock"
+	desired := PersistedDesiredState{ActiveProfile: "default", Roles: map[string]bool{"primary": true}}
+	stageDesiredState(t, manager, stateDir, desired)
 	stageLocalToManagedJournal(t, manager, stateDir, socket, activationID, 0)
 
 	if manager.ManagedModeActive() {
@@ -163,14 +175,36 @@ func TestDeferredProductionRestoreReadsMarkerAfterRecoveryEnable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startup managed authority: %v", err)
 	}
-	if !state.Managed || state.Marker == nil {
-		t.Fatalf("the roll-forward must produce a managed descriptor: %#v", state)
+	if state.Managed || state.Marker != nil || state.Generation != 0 {
+		t.Fatalf("startup must return the committed local side while the journal is retained: %#v", state)
 	}
-	if state.Generation != 1 || state.Marker.ActivationID != activationID || state.Marker.Socket != socket {
+	if manager.ManagedModeActive() {
+		t.Fatal("the uncommitted mode target must not be published")
+	}
+	if _, found, err := ReadTransitionJournal(stateDir); err != nil || !found {
+		t.Fatalf("the mode journal must remain until desired/config proof: found=%v err=%v", found, err)
+	}
+	if _, err := manager.LoadCommittedManagedState(); err == nil {
+		t.Fatal("the public committed-state loader must refuse a retained mode journal")
+	}
+	if err := manager.PrepareStartupRoutingIntent(desired); err != nil {
+		t.Fatalf("prepare durable desired intent: %v", err)
+	}
+	if err := manager.PrepareStartupModeTransition(desired); err != nil {
+		t.Fatalf("prepare the mode target digest: %v", err)
+	}
+	if err := manager.CompleteStartupModeTransition(); err != nil {
+		t.Fatalf("finalize the mode transition: %v", err)
+	}
+	state, err = manager.LoadCommittedManagedState()
+	if err != nil {
+		t.Fatalf("load finalized mode: %v", err)
+	}
+	if !state.Managed || state.Marker == nil || state.Generation != 1 || state.Marker.ActivationID != activationID || state.Marker.Socket != socket {
 		t.Fatalf("descriptor after roll-forward: %#v", state)
 	}
 	if !manager.ManagedModeActive() {
-		t.Fatal("the restored state must arm managed mode")
+		t.Fatal("the finalized state must arm managed mode")
 	}
 	snapshot := manager.Snapshot()
 	if snapshot.ModeGeneration != 1 {
@@ -201,13 +235,14 @@ func TestDeferredProductionRestoreReadsMarkerAfterRecoveryEnable(t *testing.T) {
 	}
 }
 
-// TestDeferredProductionRestoreReadsAbsenceAfterRecoveryDisable is the §7.5
-// "Disable crash while old marker still exists" case: the deferred
-// constructor must not cache the old marker, the recovery removes it, and the
-// fresh load stays local — the stale managed state is never reapplied.
+// TestDeferredProductionRestoreReadsAbsenceAfterRecoveryDisable proves the
+// old managed side remains authoritative until desired/config proof, after
+// which finalization removes the marker and commits the local generation.
 func TestDeferredProductionRestoreReadsAbsenceAfterRecoveryDisable(t *testing.T) {
 	manager, dir, stateDir := deferredManager(t)
 	stageAuthKey(t, stateDir)
+	desired := PersistedDesiredState{ActiveProfile: "default", Roles: map[string]bool{"primary": false}}
+	stageDesiredState(t, manager, stateDir, desired)
 	oldActivation := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
 	socket := "/run/kikimora/core.sock"
 	if err := WriteCommittedModeGeneration(stateDir, 5); err != nil {
@@ -231,14 +266,30 @@ func TestDeferredProductionRestoreReadsAbsenceAfterRecoveryDisable(t *testing.T)
 	if err != nil {
 		t.Fatalf("startup managed authority: %v", err)
 	}
-	if state.Managed {
-		t.Fatalf("the rollback must produce a local descriptor: %#v", state)
+	if !state.Managed || state.Marker == nil || state.Generation != 5 {
+		t.Fatalf("startup must retain the committed managed source side: %#v", state)
 	}
-	if state.Generation != 6 {
-		t.Fatalf("generation after the rollback: %d", state.Generation)
+	if !manager.ManagedModeActive() {
+		t.Fatal("the current managed side must stay active behind the transition fence")
+	}
+	if err := manager.PrepareStartupRoutingIntent(desired); err != nil {
+		t.Fatalf("prepare all-off desired intent: %v", err)
+	}
+	if err := manager.PrepareStartupModeTransition(desired); err != nil {
+		t.Fatalf("prepare the local target digest: %v", err)
+	}
+	if err := manager.CompleteStartupModeTransition(); err != nil {
+		t.Fatalf("finalize the local target: %v", err)
+	}
+	state, err = manager.LoadCommittedManagedState()
+	if err != nil {
+		t.Fatalf("load finalized local mode: %v", err)
+	}
+	if state.Managed || state.Generation != 6 {
+		t.Fatalf("generation after the rollback: %#v", state)
 	}
 	if manager.ManagedModeActive() {
-		t.Fatal("the stale managed marker must never be reapplied")
+		t.Fatal("the old managed marker must not survive finalization")
 	}
 	snapshot := manager.Snapshot()
 	if snapshot.ManagedMode || snapshot.ModeGeneration != 6 || snapshot.ActivationIDFingerprint != "" {
@@ -360,6 +411,9 @@ func TestStartupConfigGateRewritesStaleConfigs(t *testing.T) {
 		if !state.Managed {
 			t.Fatalf("descriptor: %#v", state)
 		}
+		if err := manager.VerifyStartupLeshyConfig(); err != nil {
+			t.Fatalf("post-intent startup config gate: %v", err)
+		}
 		data, err := os.ReadFile(manager.leshyConfigPath)
 		if err != nil {
 			t.Fatal(err)
@@ -399,6 +453,9 @@ kikimora_mode_generation = 2
 		if state.Managed {
 			t.Fatalf("descriptor: %#v", state)
 		}
+		if err := manager.VerifyStartupLeshyConfig(); err != nil {
+			t.Fatalf("post-intent startup config gate: %v", err)
+		}
 		server, err := config.ReadLeshyServerStrict(manager.leshyConfigPath)
 		if err != nil {
 			t.Fatal(err)
@@ -433,8 +490,11 @@ func TestStartupConfigGateFailsClosedOnWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager.leshyConfigPath = blocked
-	if _, err := manager.StartupManagedAuthority(stateDir); err == nil {
-		t.Fatal("a managed config write failure must fail startup before readiness")
+	if _, err := manager.StartupManagedAuthority(stateDir); err != nil {
+		t.Fatalf("startup managed authority before desired intent: %v", err)
+	}
+	if err := manager.VerifyStartupLeshyConfig(); err == nil {
+		t.Fatal("a managed config write failure must fail the post-intent startup gate")
 	}
 }
 
@@ -532,5 +592,57 @@ func TestValidateStartupDesiredPolicyRejectsOutsideProfile(t *testing.T) {
 	}
 	if err := manager.ValidateStartupDesiredPolicy(desired); err == nil {
 		t.Fatal("a desired=true role outside the active profile must be rejected")
+	}
+}
+
+func TestValidateStartupDesiredPolicyRejectsZonelessManagedBypassOwner(t *testing.T) {
+	for _, managed := range []bool{false, true} {
+		name := "local"
+		if managed {
+			name = "managed"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			rolePath := writeConfigWithZone(t, dir, "one", "openconnect", "")
+			manager, err := NewManager([]string{rolePath}, &fakeLauncher{}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager.monitorCancel()
+			t.Cleanup(func() { _ = manager.Close() })
+
+			bypassPath := filepath.Join(dir, "leshy", "bypass.conf")
+			if err := manager.SetRuntimePaths(RuntimePaths{
+				BypassConfig: bypassPath,
+				RoutingDir:   filepath.Join(dir, "leshy", "domains"),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if managed {
+				manager.SetStateDir(filepath.Join(dir, "state"))
+				activateManagedRoleForTest(manager, "one")
+			}
+			if err := os.MkdirAll(filepath.Dir(bypassPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(bypassPath, []byte("one\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.loadRuntimePolicySources(); err != nil {
+				t.Fatal(err)
+			}
+
+			err = manager.ValidateStartupDesiredPolicy(PersistedDesiredState{
+				ActiveProfile: "default",
+				Roles:         map[string]bool{"one": true},
+			})
+			if managed {
+				if err == nil || !strings.Contains(err.Error(), "no leshy_zone") {
+					t.Fatalf("managed startup validation error = %v, want missing-zone rejection", err)
+				}
+			} else if err != nil {
+				t.Fatalf("local mode should preserve zone-less bypass compatibility: %v", err)
+			}
+		})
 	}
 }

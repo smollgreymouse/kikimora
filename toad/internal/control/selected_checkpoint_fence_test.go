@@ -251,11 +251,13 @@ func TestDisableDrainsTheEmptyCheckpoint(t *testing.T) {
 	})
 }
 
-// TestLocalTargetRecoveryDrainsCheckpoints covers §6.5: the local-target
-// recovery performs the same drain — missing is fine, matching empty is
-// removed, anything else fails closed.
-func TestLocalTargetRecoveryDrainsCheckpoints(t *testing.T) {
+// TestLocalTargetRecoveryDrainsCheckpointsAfterPolicyProof covers §6.5: startup
+// retains the committed managed source until desired-policy proof, then the
+// local-target finalizer accepts a missing checkpoint, removes a matching
+// empty one, and preserves ownership evidence that cannot be drained.
+func TestLocalTargetRecoveryDrainsCheckpointsAfterPolicyProof(t *testing.T) {
 	activation := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+	desired := PersistedDesiredState{ActiveProfile: "default", Roles: map[string]bool{"primary": false}}
 	stage := func(t *testing.T, checkpoint routing.SelectedRoutesCheckpoint, malformed bool) (*Manager, string, string) {
 		manager, dir, stateDir := deferredManager(t)
 		stageAuthKey(t, stateDir)
@@ -271,6 +273,7 @@ func TestLocalTargetRecoveryDrainsCheckpoints(t *testing.T) {
 			ModeGeneration: 5,
 		})
 		stageManagedToLocalJournal(t, manager, stateDir, "/run/kk-test.sock", activation, 5)
+		stageDesiredState(t, manager, stateDir, desired)
 		if malformed {
 			stateDirPath := filepath.Join(dir, "primary")
 			if err := os.MkdirAll(stateDirPath, 0o750); err != nil {
@@ -284,12 +287,35 @@ func TestLocalTargetRecoveryDrainsCheckpoints(t *testing.T) {
 		}
 		return manager, dir, stateDir
 	}
-
-	t.Run("missing checkpoint recovers local", func(t *testing.T) {
-		manager, dir, stateDir := stage(t, routing.SelectedRoutesCheckpoint{}, false)
+	prepareTarget := func(t *testing.T, manager *Manager, stateDir string) {
+		t.Helper()
 		state, err := manager.StartupManagedAuthority(stateDir)
 		if err != nil {
 			t.Fatalf("startup managed authority: %v", err)
+		}
+		if !state.Managed || state.Marker == nil || state.Generation != 5 {
+			t.Fatalf("startup must retain the committed managed source side: %#v", state)
+		}
+		if _, found, err := ReadTransitionJournal(stateDir); err != nil || !found {
+			t.Fatalf("the mode journal must remain until desired/config proof: found=%v err=%v", found, err)
+		}
+		if err := manager.PrepareStartupRoutingIntent(desired); err != nil {
+			t.Fatalf("prepare all-off desired intent: %v", err)
+		}
+		if err := manager.PrepareStartupModeTransition(desired); err != nil {
+			t.Fatalf("prepare the local target digest: %v", err)
+		}
+	}
+
+	t.Run("missing checkpoint recovers local", func(t *testing.T) {
+		manager, dir, stateDir := stage(t, routing.SelectedRoutesCheckpoint{}, false)
+		prepareTarget(t, manager, stateDir)
+		if err := manager.CompleteStartupBypassDrain(context.Background()); err != nil {
+			t.Fatalf("complete all-off startup: %v", err)
+		}
+		state, err := manager.LoadCommittedManagedState()
+		if err != nil {
+			t.Fatalf("load finalized local mode: %v", err)
 		}
 		if state.Managed || state.Generation != 6 {
 			t.Fatalf("descriptor: %#v", state)
@@ -300,9 +326,13 @@ func TestLocalTargetRecoveryDrainsCheckpoints(t *testing.T) {
 	})
 	t.Run("matching empty checkpoint is drained", func(t *testing.T) {
 		manager, dir, stateDir := stage(t, fencedCheckpoint(activation, 5, nil), false)
-		state, err := manager.StartupManagedAuthority(stateDir)
+		prepareTarget(t, manager, stateDir)
+		if err := manager.CompleteStartupBypassDrain(context.Background()); err != nil {
+			t.Fatalf("complete all-off startup: %v", err)
+		}
+		state, err := manager.LoadCommittedManagedState()
 		if err != nil {
-			t.Fatalf("startup managed authority: %v", err)
+			t.Fatalf("load finalized local mode: %v", err)
 		}
 		if state.Managed || state.Generation != 6 {
 			t.Fatalf("descriptor: %#v", state)
@@ -313,8 +343,9 @@ func TestLocalTargetRecoveryDrainsCheckpoints(t *testing.T) {
 	})
 	t.Run("non-empty checkpoint fails closed", func(t *testing.T) {
 		manager, dir, stateDir := stage(t, fencedCheckpoint(activation, 5, []routing.SelectedRoute{ownedActiveEntry()}), false)
-		if _, err := manager.StartupManagedAuthority(stateDir); err == nil {
-			t.Fatal("non-empty ownership evidence must fail the rollback")
+		prepareTarget(t, manager, stateDir)
+		if err := manager.CompleteStartupBypassDrain(context.Background()); err == nil {
+			t.Fatal("non-empty ownership evidence must block local-target finalization")
 		}
 		if _, err := os.Stat(filepath.Join(dir, "primary", "selected-routes.json")); err != nil {
 			t.Fatalf("the ownership evidence must survive: %v", err)

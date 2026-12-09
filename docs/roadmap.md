@@ -578,6 +578,85 @@ Asa review and stop point (2026-12-08 21:14 UTC; Ubuntu VM `.51`):
   then continue R8A residuals and R8B → R8C → P1R2 → X1R2 → native C8R.
   Ubuntu production readiness remains open.
 
+### Latest managed-retirement startup-proof continuation and Asa review — 2026-12-09 01:34 UTC (Ubuntu `.51`)
+
+- Early startup replay now performs retirement cleanup without restarting Leshy
+  and retains each `resources_clean` tombstone and original `OperationID`. After
+  desired-state restore and the other startup recovery work, the finalizer runs
+  immediately before `MarkStartupReady`; it proves the final source and
+  desired/default policy, then clears the tombstone only after the applied Leshy
+  policy is verified.
+- The permit is bound to the exact already queued `leshy.service` `start` job by
+  ID and type, whether systemd reports that job as `waiting` or `running`. The
+  Core startup barrier rechecks that identity around permit validation without
+  consuming it. The authenticated `ExecStartPre` peer consumes the permit for
+  that job; Core then verifies the active invocation, process and config identity
+  before clearing the durable retirement record.
+- The Ubuntu test observer begins with the exact queued job in `waiting`
+  (`active=false`), exercises the Core barrier on that same job, then transitions
+  it to `running` and consumes the permit once. The crash/replay matrix covers all
+  nine retirement cutpoints through `before_tombstone_clear`. Job, invocation,
+  operation-ID and config-digest substitutions fail closed and retain the same
+  `resources_clean` tombstone and ID.
+- On Ubuntu VM `.51`, both the focused retirement matrix and full packages passed:
+
+  ~~~bash
+  go test -p=1 -count=1 \
+    -run '^(TestManagedRoleRetirementCrashRestartMatrix|TestProveManagedRoleResourcesCleanRejectsLiveResources|TestProveManagedRoleResourcesCleanRemovesEmptyCheckpoint|TestFinishManagedRoleRetirementRetainsTombstoneUntilFinalProof)$' \
+    ./internal/control
+  go test -p=1 -count=1 ./internal/control ./cmd/kikimora-core
+  ~~~
+
+  The full packages passed (`internal/control` 53.396s,
+  `cmd/kikimora-core` 2.949s). The complete `toad` Go module archive matched on
+  host and VM at SHA-256
+  `4e4883fb185cf01b37a3bc82a3b16ca4719d0199e72a82977f954a459015190a`. This is a
+  complete module snapshot from the dirty worktree, not a clean release commit or
+  whole-repository source identity.
+- Asa's first review found that the earlier observer incorrectly reported the
+  queued job as already active; real systemd reports it as waiting behind Core.
+  The finalizer now accepts the exact job ID/type while waiting, and active
+  receipt reuse requires that no job ID exists. Asa's follow-up confirms this
+  closes the reviewed blocker and found no other blocker in the scoped code.
+  Review scope was the retirement startup proof and tests, not the dirty tree.
+- This remains source-test evidence with an injected observer. Installed-systemd
+  acceptance is open: on the candidate package, prove that the same queued job
+  passes its first `ExecStartPre`, Leshy applies the final generated policy, and
+  the tombstone clears only after both source-policy and desired/default proofs.
+  The VM still has package `1.4.0+diag.20261207.12`; Core and Leshy are active, and
+  no package, VPN profile, service or system config was changed by these tests.
+  R8A remains current; remaining audit gates, exact-candidate acceptance and
+  Ubuntu production readiness remain open.
+
+### Qt UI build and SSH interruption; Asa stop-point review — 2026-12-09 02:10 UTC (Ubuntu `.51`)
+
+- A deterministic source archive from the dirty worktree matched on host and VM
+  at SHA-256
+  `ce863c8faf96accd60f80a8e3f968467f5c366e19d0b9e7c6b2e5fff0e0e4eec`. On the
+  VM, CMake configured and `cmake --build /tmp/kikimora-ui-build --target
+  kikimora-ui --parallel 1` passed with Qt 6.10.2. This was an application build
+  only; no Qt CTest suite ran. The earlier `ui-visual-state`/aggregate-state
+  failures are therefore not closed by this result. The production Qt pin stays
+  6.8.3; the available 6.10.2 SDK is accepted for this test run.
+- An integrated diagnostic package build was launched on the VM from that
+  archive, with base Git SHA `bfcee05e5b751a6af5ffcf7b768cabaf05cee551`, the
+  archive SHA above, and pinned Leshy SHA
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. `vm.py` timed out while reading SSH
+  output. Whether the process completed and whether a usable package exists are
+  unknown; do not rerun before inspecting the VM and its output directory.
+- The canonical helper still discovers `.51`; ping and TCP/22 connect, but SSH
+  does not send a protocol banner and `vm.py run ubuntu "hostname"` fails. The
+  last successful remote read showed installed package
+  `1.4.0+diag.20261207.12`, Core and Leshy active, `graphical.target` active,
+  `/etc/kikimora` 52 KiB and `/var/lib/kikimora` 12 KiB. No package install,
+  purge, VPN-profile edit, or service/system configuration change was made.
+- Asa's review recommends pausing VM mutations until SSH returns. First inspect
+  service state, free space, build process/logs and any artifact; validate an
+  existing artifact before considering a rebuild. The next installed-systemd
+  gate is a first-attempt retirement replay with no timeout/retry, followed by
+  exact release-candidate acceptance. R8A remains current; installed-systemd,
+  Qt CTest, exact-candidate and Ubuntu production-readiness gates remain open.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 
@@ -747,6 +826,7 @@ Latest exact-source and Ubuntu review status (2026-12-09):
 - Final Asa review accepted the journal-path directory sentinel: the inactive API move succeeds, the exact sentinel remains a directory, marker/cleanup hooks are not called, and desired/process/epoch remain unchanged. All three assertion findings are closed in this reviewed scope; eight focused profile-composition tests pass on `.51` against test SHA `01783ceb…`. R8A remains current and Ubuntu production readiness remains open.
 - Managed-add replay follow-up on 2026-12-09: three focused prepare/enroll/replay tests pass on Ubuntu `.51` after forcing stage cleanup to fail after marker commit, then constructing a fresh Manager from the persisted marker, lifecycle record, active TOML and restored stage bytes. The retry plus a second successful replay invocation leave the final marker and generated Leshy zone present once and clear the stage/add record. The test fixture reinitializes auth-key and generation metadata and uses fresh runtime paths, so it does not prove full production runtime restoration or a hard power-loss cutpoint. Asa's bounded review confirmed this evidence and its limits; host/VM test SHA-256 is `a7b8f88625ef91dfd86d89926d1eb688a1cc224fa0df230e5574a4c1d98720ec`. This closes only the staged-add marker/cleanup retry slice; retirement replay and the other R8A residuals remain open.
 - Staged-add admission follow-up on 2026-12-09: six rejection cases assert duplicate-zone, unreferenced stage TOML, valid-TOML digest mismatch, zone mismatch with matching digest, activation mismatch and mode-generation mismatch. Startup preparation returns no usable path list, preserves the add witness/stage path and marker zones; the unrelated TOML is not copied to the active config set. Four focused lifecycle tests pass on Ubuntu `.51`; latest host/VM test SHA-256 is `9339b0ce52156558fcabac06fa5473bdc98c31eff8484d0856e8f60f3baa640b`. Asa confirmed these assertions and the recorded limits. This closes the listed staged-add rejection cases only; retirement and other R8A residuals remain open.
+- Managed-retirement live retry follow-up on 2026-12-09: after the fixture's resource driver completes cleanup but reports an injected error, a second `RemoveTunnelCtx` in the same Manager reuses the tombstone's exact `OperationID`, completes cleanup, removes the tombstone, unloads `retiring` and keeps sibling `keep` loaded. Ubuntu `.51` passed the focused retry, crash/restart matrix, reload-failure retry and resource-proof tests. Host/VM test SHA-256 is `f974d1e5955adfad0f345085805676c328a44e6a939d22b8f57e4a1ad4c17cfd`. Asa found and the test fixed a generic call-count assertion; the final review confirmed both release attempts target `retiring` and found no remaining gap in this slice. This proves same-Manager retry after an error returned after successful fixture release; it does not prove a partial kernel cleanup failure or production-state restoration. R8A and Ubuntu production readiness remain open.
 
 Historical execution evidence snapshot (2026-12-08 02:53 UTC; superseded for
 the then-latest source tests and live state by the 04:01 continuation below):

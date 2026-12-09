@@ -78,6 +78,10 @@ func main() {
 		err = status(os.Args[2:])
 	case "wait-startup":
 		err = waitStartup(os.Args[2:])
+	case "wait-leshy-startup":
+		err = waitLeshyStartup(os.Args[2:])
+	case "wait-startup-barrier":
+		err = waitStartupBarrier(os.Args[2:])
 	case "watch":
 		err = watch(os.Args[2:])
 	case "start", "connect-all":
@@ -342,6 +346,25 @@ type serveOptions struct {
 	// child is then restarted through the product reload seam. The packaged
 	// service never sets it.
 	leshyReloadCommand string
+	// startupLeshyObserver is a unit-test-only source of systemd/process
+	// facts. Packaged startup leaves it nil and uses the Linux readers.
+	startupLeshyObserver control.StartupLeshyObserver
+	// launcher is a unit-test-only role process seam. Packaged startup always
+	// uses ExecLauncher so production role processes remain real child processes.
+	launcher control.Launcher
+	// startupFailureSnapshot lets startup recovery tests verify the closed
+	// admission state before the test manager is shut down.
+	startupFailureSnapshot func(control.Snapshot)
+	// managedInterfaceVerifier is a unit-test-only platform seam. Packaged
+	// startup uses the real NetworkManager ownership verifier.
+	managedInterfaceVerifier platform.ManagedInterfaceVerifier
+	// beforeDesiredStateRestore is a unit-test-only ordering hook used to wait
+	// for the host's asynchronous underlay observer before a synthetic Toad is
+	// launched. Packaged startup leaves it nil.
+	beforeDesiredStateRestore func(context.Context, *control.Manager) error
+	// leshyStartupGateSocket is a test-only override; the packaged service uses
+	// the product default under /run/kikimora.
+	leshyStartupGateSocket string
 	// onReady, when set, fires exactly once when the control socket is bound
 	// and protected (08D1 §31.22). The Windows service host turns it into the
 	// SCM Running report; console serve leaves it nil.
@@ -353,7 +376,9 @@ type serveOptions struct {
 // handout without touching the production path.
 var defaultRouteManager = platform.DefaultRouteManager
 
-func runServe(ctx context.Context, opts serveOptions) error {
+func runServe(ctx context.Context, opts serveOptions) (runErr error) {
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	// One packaged StateDir must have one core (08D1 §31.15): the OS lifetime
 	// lock is taken before any transition/marker/checkpoint state is read. A
 	// development core without a state dir starts unlocked; managed selected
@@ -375,6 +400,9 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		if err := config.RecoverProfileCompositionUndo(opts.stateDir, opts.configDir); err != nil {
 			return fmt.Errorf("recover the profile composition undo journal: %w", err)
 		}
+		if err := control.RecoverRoleConfigUpdateJournal(opts.stateDir, opts.configDir, opts.secretsDir); err != nil {
+			return fmt.Errorf("recover the connected role configuration update: %w", err)
+		}
 		desiredStore = control.FileDesiredStateStore{Path: filepath.Join(opts.stateDir, "desired.json")}
 		// 09G-W4.4: a surviving profile-switch journal means an A->B switch
 		// was interrupted. Finish or roll it back BEFORE any role/profile
@@ -394,7 +422,17 @@ func runServe(ctx context.Context, opts serveOptions) error {
 			return fmt.Errorf("recover profile switch: %w", err)
 		}
 	}
-	launcher := control.ExecLauncher{Binary: opts.toadBinary, LegacyVPNConfig: opts.legacyVPNConfig, ProviderDir: opts.endpointProviderDir}
+	preparedConfigs, err := control.PrepareManagedRoleLifecycleStartup(
+		opts.configDir, opts.stateDir, opts.routingDir, opts.configs,
+	)
+	if err != nil {
+		return fmt.Errorf("prepare managed role lifecycle: %w", err)
+	}
+	opts.configs = preparedConfigs
+	var launcher control.Launcher = control.ExecLauncher{Binary: opts.toadBinary, LegacyVPNConfig: opts.legacyVPNConfig, ProviderDir: opts.endpointProviderDir}
+	if opts.launcher != nil {
+		launcher = opts.launcher
+	}
 	// Production Plan B2 order (packet §5.3): construct with deferred managed
 	// restore, then run the whole managed-authority startup sequence —
 	// transition recovery, fresh committed-state load, the auth rule, the
@@ -404,12 +442,39 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	if err != nil {
 		return err
 	}
+	if opts.managedInterfaceVerifier != nil {
+		manager.SetManagedInterfaceVerifier(opts.managedInterfaceVerifier)
+	}
+	if opts.startupLeshyObserver != nil {
+		manager.SetStartupLeshyObserver(opts.startupLeshyObserver)
+	}
+	if desiredStore != nil {
+		manager.SetDesiredStateStore(desiredStore)
+	}
 	// A failed shutdown teardown must never vanish into a discarded defer
 	// return: the operator (and the acceptance harness) needs the failing
 	// step named (T1R §7.4 failure evidence).
 	defer func() {
 		if closeErr := manager.Close(); closeErr != nil {
 			fmt.Fprintf(os.Stderr, "kikimora-core: shutdown teardown: %v\n", closeErr)
+		}
+	}()
+	defer func() {
+		if runErr != nil && opts.startupFailureSnapshot != nil {
+			opts.startupFailureSnapshot(manager.Snapshot())
+		}
+	}()
+	var controlServeDone chan error
+	controlServeDoneReceived := false
+	defer func() {
+		if controlServeDone == nil || controlServeDoneReceived {
+			return
+		}
+		cancelRun()
+		serveErr := <-controlServeDone
+		controlServeDoneReceived = true
+		if serveErr != nil && ctx.Err() == nil {
+			runErr = errors.Join(runErr, fmt.Errorf("serve the bootstrap control socket: %w", serveErr))
 		}
 	}()
 
@@ -426,6 +491,61 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		SecretsDir:       opts.secretsDir,
 	}); err != nil {
 		return err
+	}
+	// Durable handover fences are restored as part of StartupManagedAuthority.
+	// Wire the single platform writer first so that recovery can install those
+	// fences before any route mutation or reconciler starts.
+	routeManager, executor := defaultRouteManager()
+	manager.SetSelectedRouteWriter(routeManager)
+	// Bind the private Leshy gate before managed startup recovery. A Leshy
+	// ExecStartPre already waiting from an interrupted boot can then remain
+	// fail-closed until startup proves route authority or an exact handover
+	// attempt authorizes one new invocation.
+	gateSocket := opts.leshyStartupGateSocket
+	if gateSocket == "" {
+		gateSocket = control.DefaultLeshyStartupGateAddress
+	}
+	gateDone, err := manager.StartLeshyStartupGate(ctx, gateSocket)
+	if err != nil {
+		return fmt.Errorf("start the private Leshy startup gate: %w", err)
+	}
+	gateResult := make(chan error, 1)
+	go func() {
+		gateErr := <-gateDone
+		if ctx.Err() == nil {
+			if gateErr == nil {
+				gateErr = fmt.Errorf("the private Leshy startup gate stopped unexpectedly")
+			}
+			cancelRun()
+		}
+		gateResult <- gateErr
+	}()
+	defer func() {
+		cancelRun()
+		gateErr := <-gateResult
+		if gateErr != nil && !errors.Is(gateErr, context.Canceled) {
+			runErr = errors.Join(runErr, fmt.Errorf("private Leshy startup gate: %w", gateErr))
+		}
+	}()
+
+	// ExecStartPost waits for this socket before systemd may start Leshy. Bind
+	// it now, while recovery is still in progress, and expose only read-only
+	// bootstrap calls until all startup proofs have completed.
+	manager.SetStartupBootstrapReadOnly(true)
+	controlServeDone = make(chan error, 1)
+	controlSocketBound := make(chan struct{})
+	go func() {
+		controlServeDone <- control.ServeWithReady(ctx, opts.socket, manager, func() {
+			close(controlSocketBound)
+		})
+	}()
+	select {
+	case <-controlSocketBound:
+	case serveErr := <-controlServeDone:
+		controlServeDoneReceived = true
+		return fmt.Errorf("bind the bootstrap control socket: %w", serveErr)
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 
 	// A hermetic test core must never restart the host's real Leshy unit:
@@ -450,6 +570,9 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	if _, err := manager.StartupManagedAuthority(opts.stateDir); err != nil {
 		return err
 	}
+	if err := manager.LoadPendingStopRequest(); err != nil {
+		return fmt.Errorf("restore pending DisconnectAll request: %w", err)
+	}
 	if opts.stateDir == "" {
 		// Development core: no committed authority to gate on; keep the
 		// historical best-effort config render.
@@ -459,7 +582,6 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	}
 
 	if opts.stateDir != "" {
-		manager.SetDesiredStateStore(desiredStore)
 		if diagErr := manager.SetDiagnosticsDir(filepath.Join(opts.stateDir, "diagnostics")); diagErr != nil {
 			fmt.Fprintln(os.Stderr, "kikimora-core: diagnostics:", diagErr)
 		} else {
@@ -510,6 +632,22 @@ func runServe(ctx context.Context, opts serveOptions) error {
 	}
 	manager.SetAutomaticRecovery(opts.autoRecovery)
 
+	// Lifecycle replay must run before desired/default/profile validation. The
+	// setters below only install dependencies; the background reconciler starts
+	// later, after the replay and desired-state preparation both succeed.
+	manager.SetRecoveryDriver(control.NewRecoveryDriver(manager, control.RecoveryServices{
+		Routes:   routeManager,
+		Executor: executor,
+		Resolver: endpoint.NetResolver{},
+		Leshy:    leshy.FileBridge{Dir: opts.leshyPublicationDir},
+	}))
+	if err := manager.ResumeManagedRoleRetirements(ctx); err != nil {
+		return fmt.Errorf("resume managed role retirements: %w", err)
+	}
+	if err := manager.ValidateProfileDefaults(); err != nil {
+		return fmt.Errorf("validate profile defaults after managed lifecycle replay: %w", err)
+	}
+
 	var pendingDesired *control.PersistedDesiredState
 	desiredExisted := false
 	if desiredStore != nil && goOwnsLifecycle {
@@ -517,6 +655,7 @@ func runServe(ctx context.Context, opts serveOptions) error {
 		switch {
 		case loadErr == nil:
 			desiredExisted = true
+			desired = manager.DesiredForStartup(desired)
 			pendingDesired = &desired
 			// 09G-W4.1: whatever strict bypass.conf recovery proved as the
 			// effective owner becomes the ACTIVE profile's preference before
@@ -538,34 +677,49 @@ func runServe(ctx context.Context, opts serveOptions) error {
 			// Missing desired.json: every role disabled — the safe all-off.
 			// A non-direct bypass owner stays dormant and its synthetic
 			// evidence drains; nothing activates it (R8B 2.8).
-			missing := control.PersistedDesiredState{ActiveProfile: "default"}
+			missing := manager.DesiredForStartup(control.PersistedDesiredState{ActiveProfile: "default"})
 			if err := manager.ReconcileActiveProfileDefault(missing); err != nil {
 				return fmt.Errorf("reconcile active profile default (missing desired.json): %w", err)
 			}
 			if err := manager.ValidateStartupDesiredPolicy(missing); err != nil {
 				return fmt.Errorf("validate the persisted desired/default policy (missing desired.json): %w", err)
 			}
-			if err := manager.PrepareStartupRoutingIntent(control.PersistedDesiredState{ActiveProfile: "default"}); err != nil {
+			if err := manager.PrepareStartupRoutingIntent(missing); err != nil {
 				return fmt.Errorf("prepare the startup routing intent (missing desired.json): %w", err)
 			}
 			manager.SetDesiredStateStatus("missing; all roles disabled")
+			// The initial reconciler proof is independent of desired/default
+			// consistency. Apply the synthesized all-off state after that proof
+			// so it publishes the second proof before route authority can open.
+			pendingDesired = &missing
 		default:
 			return fmt.Errorf("load desired state: %w", loadErr)
 		}
 	} else if desiredStore != nil && !goOwnsLifecycle {
 		manager.SetDesiredStateStatus("not restored: lifecycle ownership is not Go")
 	}
+	if opts.stateDir != "" {
+		if pendingDesired != nil {
+			if err := manager.PrepareStartupModeTransition(*pendingDesired); err != nil {
+				return fmt.Errorf("prepare the startup mode transition: %w", err)
+			}
+		}
+		allOff := pendingDesired != nil
+		if pendingDesired != nil {
+			for _, enabled := range pendingDesired.Roles {
+				if enabled {
+					allOff = false
+					break
+				}
+			}
+		}
+		if !allOff {
+			if err := manager.CompleteStartupModeTransition(); err != nil {
+				return fmt.Errorf("complete the startup mode/config gate after policy preparation: %w", err)
+			}
+		}
+	}
 
-	routeManager, executor := defaultRouteManager()
-	// The same platform writer owns the managed selected routes (08D): one
-	// FIB writer for endpoint policy, parking and Leshy-selected routes.
-	manager.SetSelectedRouteWriter(routeManager)
-	manager.SetRecoveryDriver(control.NewRecoveryDriver(manager, control.RecoveryServices{
-		Routes:   routeManager,
-		Executor: executor,
-		Resolver: endpoint.NetResolver{},
-		Leshy:    leshy.FileBridge{Dir: opts.leshyPublicationDir},
-	}))
 	// R8B 2.8: an all-off startup drains the dormant owner's restored
 	// synthetic bypass evidence BEFORE the reconciler — "restored bypass
 	// row/park in all-off → drained before route-authority Ready". The drain
@@ -591,28 +745,53 @@ func runServe(ctx context.Context, opts serveOptions) error {
 			return ctx.Err()
 		}
 	}
+	// Start the single bypass retry executor only after writer/checkpoint restore
+	// and the initial kernel proof. Desired/default consistency still holds the
+	// external authority gate closed until the validated intent is published.
+	manager.StartBypassRecoveryExecutor(ctx)
 
 	// R8B 2.8: the desired-state PROCESS application runs after the
 	// reconciler is installed and its initial proof succeeded. The read-only
 	// ownership/desired load+validation and the all-off intent preparation
 	// already ran BEFORE the reconciler (below, before the writer install).
+	if opts.beforeDesiredStateRestore != nil {
+		if err := opts.beforeDesiredStateRestore(ctx, manager); err != nil {
+			return fmt.Errorf("before desired-state restore: %w", err)
+		}
+	}
 	if pendingDesired != nil {
 		if err := manager.RestoreDesiredState(context.Background(), *pendingDesired); err != nil {
 			return fmt.Errorf("restore desired state: %w", err)
 		}
-	} else if desiredStore != nil && goOwnsLifecycle && !desiredExisted {
-		// desired.json missing: all roles stay disabled (validated above;
-		// the dormant owner's synthetic evidence was drained before the
-		// reconciler proof).
-	}
-	serveErr := control.ServeWithReady(ctx, opts.socket, manager, func() {
-		manager.MarkStartupReady()
-		if opts.onReady != nil {
-			opts.onReady()
+		if !desiredExisted {
+			manager.SetDesiredStateStatus("missing; all roles disabled")
 		}
-	})
-	finalizeShutdown(manager)
-	return serveErr
+	}
+	deferredStartupRoles, err := manager.CompleteStartupDirectOwnerConnectRole(ctx)
+	if err != nil {
+		return fmt.Errorf("complete direct-to-owner ConnectRole/ConnectAll recovery: %w", err)
+	}
+	if err := manager.CompleteStartupProfileDefault(ctx); err != nil {
+		return fmt.Errorf("complete set-profile-default recovery: %w", err)
+	}
+	if err := manager.StartDeferredStartupRoles(ctx, deferredStartupRoles); err != nil {
+		return fmt.Errorf("start remaining roles from the recovered ConnectAll target: %w", err)
+	}
+	if request, _ := manager.PendingStopRequestSnapshot(); request != nil {
+		if err := manager.DisconnectAll(); err != nil {
+			return fmt.Errorf("complete pending DisconnectAll request %s: %w", request.ID, err)
+		}
+	}
+	if err := manager.FinalizeManagedRoleRetirements(ctx); err != nil {
+		return fmt.Errorf("finalize managed role retirement proofs: %w", err)
+	}
+	manager.MarkStartupReady()
+	if opts.onReady != nil {
+		opts.onReady()
+	}
+	serveErr := <-controlServeDone
+	controlServeDoneReceived = true
+	return errors.Join(serveErr, finalizeShutdown(manager))
 }
 
 // finalizeShutdown picks the shutdown semantics once the control loop has
@@ -620,9 +799,9 @@ func runServe(ctx context.Context, opts serveOptions) error {
 // "systemctl restart") means the stop is transient: manager.Close() keeps the
 // fail-closed parks so the replacement process reconstructs them. An ordinary
 // stop must release the network exactly like DisconnectAll.
-func finalizeShutdown(manager *control.Manager) {
+func finalizeShutdown(manager *control.Manager) error {
 	if _, err := os.Stat(control.RestartMarkerPath()); err == nil {
-		return
+		return nil
 	}
 	// Production Plan B6: the graceful release is bounded. A timeout is a
 	// non-clean shutdown, not a silent success.
@@ -630,7 +809,9 @@ func finalizeShutdown(manager *control.Manager) {
 	defer cancel()
 	if err := manager.ReleaseProduct(releaseCtx); err != nil {
 		fmt.Fprintf(os.Stderr, "kikimora-core: graceful network release: %v\n", err)
+		return fmt.Errorf("graceful network release: %w", err)
 	}
+	return nil
 }
 
 // clearStaleRestartMarker runs at daemon startup: a marker left behind by a
@@ -660,6 +841,7 @@ func serve(args []string) error {
 	leshyConfig := fs.String("leshy-config", "", "generated Leshy router configuration path (development/test)")
 	routingDir := fs.String("routing-dir", "", "Leshy routing-list directory (development/test)")
 	bypassConfig := fs.String("bypass-config", "", "bypass decision file path (development/test)")
+	leshyStartupGateSocket := fs.String("leshy-startup-gate-socket", "", "private Leshy startup gate socket path (development/test)")
 	// 09G-W3.1: the live role lifecycle roots. Production sets them through
 	// the packaged service arguments; an empty value keeps the platform
 	// default.
@@ -697,6 +879,7 @@ func serve(args []string) error {
 		leshyConfig:            *leshyConfig,
 		routingDir:             *routingDir,
 		bypassConfig:           *bypassConfig,
+		leshyStartupGateSocket: *leshyStartupGateSocket,
 		roleStateDir:           *roleStateDir,
 		secretsDir:             *secretsDir,
 		diagnosticsHostSources: diagnosticsHostSources,
@@ -734,6 +917,32 @@ func waitStartup(args []string) error {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+}
+
+// waitLeshyStartup is the private systemd ExecStartPre gate. The core keeps
+// wait-startup strict for every other caller; this endpoint can authorize one
+// journal-bound handover invocation without publishing route readiness.
+func waitLeshyStartup(args []string) error {
+	fs := flag.NewFlagSet("wait-leshy-startup", flag.ContinueOnError)
+	socket := fs.String("socket", control.DefaultLeshyStartupGateAddress, "private Leshy startup gate")
+	timeout := fs.Duration("timeout", 30*time.Second, "give up after this duration")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return control.WaitForLeshyStartup(*socket, *timeout)
+}
+
+// waitStartupBarrier is the authenticated, read-only Core ExecStartPost gate.
+// It delays the systemd Before=leshy.service ordering until route proof is
+// complete or a scoped startup-recovery permit has been prepared.
+func waitStartupBarrier(args []string) error {
+	fs := flag.NewFlagSet("wait-startup-barrier", flag.ContinueOnError)
+	socket := fs.String("socket", control.DefaultLeshyStartupGateAddress, "private Core startup barrier socket")
+	timeout := fs.Duration("timeout", 75*time.Second, "give up after this duration")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return control.WaitForCoreStartupBarrier(*socket, *timeout)
 }
 
 func status(args []string) error {
@@ -1041,7 +1250,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage: kikimora-core <command> [options]")
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "Commands:")
-	fmt.Fprintln(os.Stderr, "  serve [--socket PATH] [--toad-binary PATH] [--ownership-config PATH] [--legacy-vpn-config PATH] [--endpoint-provider-dir PATH] [--leshy-publication-dir PATH] [--state-dir PATH] [--auto-recovery] --config FILE [--config FILE ...]")
+	fmt.Fprintln(os.Stderr, "  serve [--socket PATH] [--toad-binary PATH] [--ownership-config PATH] [--legacy-vpn-config PATH] [--endpoint-provider-dir PATH] [--leshy-publication-dir PATH] [--state-dir PATH] [--leshy-startup-gate-socket PATH] [--auto-recovery] --config FILE [--config FILE ...]")
 	fmt.Fprintln(os.Stderr, "    Start the core daemon.")
 	fmt.Fprintln(os.Stderr, "  service install|uninstall|start|stop")
 	fmt.Fprintln(os.Stderr, "    Manage the Windows service hosting the core (windows only).")

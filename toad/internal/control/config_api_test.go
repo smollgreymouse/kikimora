@@ -26,6 +26,7 @@ func TestHandleCreateTunnelAndProfile(t *testing.T) {
 	if err := manager.SetRuntimePaths(RuntimePaths{
 		LeshyConfig:   filepath.Join(dir, "leshy", "config.toml"),
 		RoutingDir:    filepath.Join(dir, "routing"),
+		BypassConfig:  filepath.Join(dir, "leshy", "bypass.conf"),
 		RoleStateRoot: filepath.Join(dir, "state", "toads"),
 		SecretsDir:    filepath.Join(dir, "secrets"),
 	}); err != nil {
@@ -51,6 +52,22 @@ func TestHandleCreateTunnelAndProfile(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "lab-oc.toml")); err != nil {
 		t.Fatalf("tunnel file was not written: %v", err)
+	}
+	if !strings.Contains(response.Message, "the role is live and stopped") {
+		t.Fatalf("CreateTunnel did not report a live stopped role: %q", response.Message)
+	}
+	createdRole := false
+	for _, role := range manager.Snapshot().Roles {
+		if role.ID != "lab-oc" {
+			continue
+		}
+		createdRole = true
+		if role.State != "Stopped" || role.DesiredEnabled {
+			t.Fatalf("CreateTunnel role state = (%s, desired=%v), want (Stopped, false)", role.State, role.DesiredEnabled)
+		}
+	}
+	if !createdRole {
+		t.Fatal("CreateTunnel wrote the role but did not add it to the running core snapshot")
 	}
 
 	response = manager.Handle(context.Background(), Request{
@@ -113,6 +130,98 @@ func TestHandleCreateTunnelAndProfile(t *testing.T) {
 	}
 }
 
+func TestHandleCreateTunnelStagesManagedRoleAddition(t *testing.T) {
+	configDir := t.TempDir()
+	stateDir := t.TempDir()
+	existingPath := writeConfigWithZone(t, configDir, "existing", "amneziawg2", "existing-zone")
+	manager, err := NewManagerWithConfigDir(configDir, []string{existingPath}, &fakeLauncher{}, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	manager.SetStateDir(stateDir)
+	manager.mu.Lock()
+	manager.startupCommitted = committedManagedState{
+		Managed: true,
+		Marker: &managedModeMarker{
+			Schema: managedModeMarkerSchema, Socket: "/run/kikimora/core.sock",
+			ManagedZones: []string{"existing-zone"}, ActivationID: lifecycleTestActivation,
+			ModeGeneration: 1,
+		},
+	}
+	manager.mu.Unlock()
+
+	response := manager.Handle(context.Background(), Request{
+		Version: 2,
+		Method:  "CreateTunnel",
+		Tunnel: &config.TunnelSpec{
+			Name: "new-role", Protocol: "openconnect", Gateway: "https://vpn.example",
+			Username: "lab", PasswordFile: filepath.Join(stateDir, "new-role.password"),
+		},
+	})
+	if !response.OK {
+		t.Fatalf("CreateTunnel failed: %s", response.Error)
+	}
+	if !strings.Contains(response.Message, "staged for the next core restart") {
+		t.Fatalf("CreateTunnel did not report staged managed creation: %q", response.Message)
+	}
+	manager.mu.Lock()
+	_, loaded := manager.roles["new-role"]
+	manager.mu.Unlock()
+	if loaded {
+		t.Fatal("managed role addition was enrolled in the running manager")
+	}
+	if _, err := os.Stat(filepath.Join(configDir, "new-role.toml")); !os.IsNotExist(err) {
+		t.Fatalf("managed role appeared in the active config set: %v", err)
+	}
+	stagedPath := managedRoleStagePath(stateDir, "new-role")
+	data, err := os.ReadFile(stagedPath)
+	if err != nil {
+		t.Fatalf("read staged role TOML: %v", err)
+	}
+	record, err := readManagedRoleLifecycle(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(record.Adds) != 1 {
+		t.Fatalf("managed lifecycle adds = %+v, want one staged addition", record.Adds)
+	}
+	add := record.Adds[0]
+	if add.Role != "new-role" || add.Zone != "new-role" ||
+		add.ActivationID != lifecycleTestActivation || add.Generation != 1 ||
+		add.ConfigSHA256 != managedRoleConfigHash(data) {
+		t.Fatalf("staged add identity/hash = %+v", add)
+	}
+	pending, err := manager.managedRoleAddPending("new-role")
+	if err != nil {
+		t.Fatalf("read staged-add authority: %v", err)
+	}
+	if !pending {
+		t.Fatal("managed API creation did not publish the staged-add authority")
+	}
+
+	legacyName, err := manager.CreateTunnel(&config.TunnelSpec{
+		Name: "legacy-role", Protocol: "openconnect", Gateway: "https://vpn.example",
+		Username: "lab", PasswordFile: filepath.Join(stateDir, "legacy-role.password"),
+	})
+	if err != nil {
+		t.Fatalf("legacy CreateTunnel entry point: %v", err)
+	}
+	if legacyName != "legacy-role" {
+		t.Fatalf("legacy CreateTunnel returned %q, want legacy-role", legacyName)
+	}
+	if _, err := os.Stat(filepath.Join(configDir, "legacy-role.toml")); !os.IsNotExist(err) {
+		t.Fatalf("legacy CreateTunnel bypassed managed staging: %v", err)
+	}
+	legacyPending, err := manager.managedRoleAddPending(legacyName)
+	if err != nil {
+		t.Fatalf("read legacy staged-add authority: %v", err)
+	}
+	if !legacyPending {
+		t.Fatal("legacy CreateTunnel entry point bypassed the staged-add authority")
+	}
+}
+
 // TestCreateProfileAppearsInTheRunningCore is the regression for the operator's path:
 // create a profile in the UI, see it in the list, fill it with roles. A profile is only a
 // membership label, so the running core must apply it without a restart; only a new tunnel
@@ -129,6 +238,17 @@ func TestCreateProfileAppearsInTheRunningCore(t *testing.T) {
 	}
 	manager.monitorCancel()
 	defer manager.Close()
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:      filepath.Join(dir, "leshy", "config.toml"),
+		RoutingDir:       filepath.Join(dir, "routing"),
+		BypassConfig:     filepath.Join(dir, "leshy", "bypass.conf"),
+		LeshyPublication: filepath.Join(dir, "leshy", "publication"),
+		RoleStateRoot:    filepath.Join(dir, "state", "toads"),
+		SecretsDir:       filepath.Join(dir, "secrets"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetLeshyReloadHook(func(context.Context) error { return nil })
 
 	if slices.Contains(manager.Snapshot().Profiles, "new") {
 		t.Fatalf("profile already present before creation: %v", manager.Snapshot().Profiles)
@@ -257,6 +377,17 @@ func TestSetTunnelProfilesAppliesWithoutRestart(t *testing.T) {
 	}
 	manager.monitorCancel()
 	defer manager.Close()
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:      filepath.Join(dir, "leshy", "config.toml"),
+		RoutingDir:       filepath.Join(dir, "routing"),
+		BypassConfig:     filepath.Join(dir, "leshy", "bypass.conf"),
+		LeshyPublication: filepath.Join(dir, "leshy", "publication"),
+		RoleStateRoot:    filepath.Join(dir, "state", "toads"),
+		SecretsDir:       filepath.Join(dir, "secrets"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetLeshyReloadHook(func(context.Context) error { return nil })
 
 	created := manager.Handle(context.Background(), Request{Version: 2, Method: "CreateProfile", Profile: "work"})
 	if !created.OK {
@@ -346,6 +477,7 @@ func TestFreshInstallCanCreateProfiles(t *testing.T) {
 	if err := manager.SetRuntimePaths(RuntimePaths{
 		LeshyConfig:   filepath.Join(dir, "leshy", "config.toml"),
 		RoutingDir:    filepath.Join(dir, "routing"),
+		BypassConfig:  filepath.Join(dir, "leshy", "bypass.conf"),
 		RoleStateRoot: filepath.Join(dir, "state", "toads"),
 		SecretsDir:    filepath.Join(dir, "secrets"),
 	}); err != nil {

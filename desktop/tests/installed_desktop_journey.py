@@ -184,6 +184,14 @@ def invoke_action(node, action_name="click"):
     raise RuntimeError("%r has no %r action (has %r)" % (node, action_name, available))
 
 
+def is_selected(node):
+    """Return whether an AT-SPI selectable control is selected."""
+    try:
+        return node.getState().contains(pyatspi.STATE_SELECTED)
+    except Exception:
+        return False
+
+
 def set_text(node, text):
     """Set text content on an editable text node."""
     editable = node.queryEditableText()
@@ -333,24 +341,96 @@ def run_journey():
                                   "violated: %s" % [r["step"] for r in _failures]))
 
 
+def run_autostart_journey(target):
+    """Set autostart through the installed UI and verify its accessible state."""
+    app = wait_application(APP_NAME, APP_TIMEOUT)
+    if app is None:
+        log_step("autostart-app", False, "the installed UI is not present in AT-SPI")
+        return
+    window = wait_until(lambda: find_window(app), WINDOW_TIMEOUT)
+    if window is None:
+        log_step("autostart-window", False, "the installed UI exposes no frame window")
+        return
+
+    tab = find_by_name(window, "Настройки", "page tab")
+    if tab is None:
+        log_step("autostart-settings-tab", False,
+                 "the Settings page tab is missing from the accessibility tree")
+        return
+    try:
+        invoke_action(tab, "click")
+    except RuntimeError as error:
+        log_step("autostart-settings-tab", False, str(error))
+        return
+    if wait_until(lambda: tab if is_selected(tab) else None, 10.0) is None:
+        log_step("autostart-settings-tab", False,
+                 "the Settings page tab did not become selected")
+        return
+    log_step("autostart-settings-tab", True,
+             "the Settings page tab is selected through its accessible action")
+
+    enabled_name = "Автозапуск: включён"
+    disabled_name = "Автозапуск: выключен"
+    current_name = enabled_name if find_by_name(window, enabled_name) else None
+    if current_name is None and find_by_name(window, disabled_name):
+        current_name = disabled_name
+    if current_name is None:
+        log_step("autostart-current-state", False,
+                 "the autostart toggle exposes neither enabled nor disabled state")
+        return
+
+    target_name = enabled_name if target == "on" else disabled_name
+    if current_name != target_name:
+        button = find_by_name(window, current_name, "push button")
+        if button is None:
+            log_step("autostart-toggle", False,
+                     "the current autostart state has no accessible push button")
+            return
+        try:
+            invoke_action(button, "click")
+        except RuntimeError as error:
+            log_step("autostart-toggle", False, str(error))
+            return
+        changed = wait_until(lambda: find_by_name(window, target_name, "push button"), 10.0)
+        if changed is None:
+            log_step("autostart-toggle", False,
+                     "the accessible toggle did not reach %s" % target_name)
+            return
+    log_step("autostart-state", True,
+             "the installed UI reports autostart %s after the accessible toggle" % target)
+
+
 def _hard_timeout(_signum, _frame):
     raise TimeoutError("journey exceeded the %ss hard deadline" % HARD_DEADLINE)
 
 
 def main():
+    target = None
+    if len(sys.argv) > 2:
+        if len(sys.argv) != 3 or sys.argv[2] not in ("--autostart=on", "--autostart=off"):
+            print("usage: installed_desktop_journey.py [step-log.jsonl] [--autostart=on|off]",
+                  file=sys.stderr)
+            return 2
+        target = sys.argv[2].split("=", 1)[1]
     signal.signal(signal.SIGALRM, _hard_timeout)
     signal.alarm(int(HARD_DEADLINE))
     try:
-        run_journey()
+        if target != "off":
+            run_journey()
+        if target is not None and not _failures:
+            run_autostart_journey(target)
     except Exception as error:  # any driver failure is a pinned failure
+        failure_reason = "first_run_unusable" if target != "off" else "autostart_failed"
         log_step("driver-exception", False,
-                 "first_run_unusable: journey driver failed: %r" % (error,))
+                 "%s: journey driver failed: %r" % (failure_reason, error))
     finally:
         signal.alarm(0)
     if _failures:
-        log_step("exit", False, "first_run_unusable")
+        failure_reason = "first_run_unusable" if target != "off" else "autostart_failed"
+        log_step("exit", False, failure_reason)
         return EXIT_PINNED_FAILURE
-    log_step("exit", True, "first_run_authorized")
+    success_reason = "first_run_authorized" if target != "off" else "autostart_updated"
+    log_step("exit", True, success_reason)
     return EXIT_AUTHORIZED
 
 

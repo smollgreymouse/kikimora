@@ -25,13 +25,21 @@ import (
 // untouched. After the TOML deletion, ancillary cleanup failure returns
 // success with a warning: the role must never resurrect.
 
-// RemoveTunnel deletes one role live and returns the operator-facing
-// message. It replaces the disk-only R8A implementation: after W3 every
-// persisted role is part of the running composition, so the disk-only
-// special case is gone.
+// RemoveTunnel deletes one role and returns the operator-facing message.
+// Managed removals use the durable R8A lifecycle; local removals keep the
+// live transaction below.
 func (m *Manager) RemoveTunnelCtx(ctx context.Context, name string) (string, error) {
+	m.mu.Lock()
+	managed := m.stateDir != "" && m.startupCommitted.Managed && m.startupCommitted.Marker != nil
+	m.mu.Unlock()
+	if managed {
+		return m.removeManagedTunnel(ctx, name)
+	}
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
+	if err := m.rejectPolicyMutationLocked("remove a tunnel", ""); err != nil {
+		return "", err
+	}
 
 	// ---- preconditions: policyMu held, m.mu briefly ----
 	if m.configDir == "" {
@@ -72,7 +80,7 @@ func (m *Manager) RemoveTunnelCtx(ctx context.Context, name string) (string, err
 	// The removal fence: the role must not be re-enabled, started or made
 	// the default route while the transaction runs.
 	r.removalPending = true
-	managed := m.managedSelectedRoles[name]
+	managedSelected := m.managedSelectedRoles[name]
 	m.mu.Unlock()
 
 	clearFence := func() {
@@ -88,7 +96,7 @@ func (m *Manager) RemoveTunnelCtx(ctx context.Context, name string) (string, err
 	// selected-route request in flight; a one-time zero observation is not
 	// a fence, Freeze is.
 	frozen := false
-	if managed {
+	if managedSelected {
 		if _, _, err := m.selectedRoutes.Freeze(ctx, name); err != nil {
 			clearFence()
 			return "", fmt.Errorf("freeze the selected-route admission: %w", err)
@@ -98,7 +106,7 @@ func (m *Manager) RemoveTunnelCtx(ctx context.Context, name string) (string, err
 		// deliberately frozen and the Manager owns the exact identity, so
 		// the public FlushZone resolver path must not be consulted.
 		if zone != "" {
-			if err := m.selectedRoutes.flushZoneForRole(ctx, name, zone); err != nil {
+			if err := m.selectedRoutes.flushZoneForRole(ctx, name, zone, 0, false); err != nil {
 				m.rollbackRemovePreDelete(name, zone, frozen)
 				clearFence()
 				return "", fmt.Errorf("drain the selected-route zone: %w", err)
@@ -136,7 +144,7 @@ func (m *Manager) RemoveTunnelCtx(ctx context.Context, name string) (string, err
 		// stays absent from disk, policy authority is quarantined and the
 		// cleanup continues — the TOML is never recreated.
 		m.mu.Lock()
-		m.quarantinePolicyAuthorityLocked(fmt.Sprintf(
+		m.quarantinePolicyAuthorityLocked(policyAuthorityRoleRemoval, name, fmt.Sprintf(
 			"the controller refused the removal of the deleted role %q: %v", name, err))
 		m.mu.Unlock()
 	}
@@ -202,7 +210,7 @@ func (m *Manager) rollbackRemovePreDelete(name, zone string, frozen bool) {
 			// The re-registration is the restore of the live index; if it
 			// cannot be proven the policy authority is quarantined.
 			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked(fmt.Sprintf(
+			m.quarantinePolicyAuthorityLocked(policyAuthorityRoleRemoval, name, fmt.Sprintf(
 				"the live role remove rollback is unproved: register %q: %v", name, err))
 			m.mu.Unlock()
 		}

@@ -33,6 +33,30 @@ func TestRecoveryDecisionWaitsWithoutUnderlay(t *testing.T) {
 	}
 }
 
+func TestUnderlayReturnReopensFailedDesiredRoleForRecovery(t *testing.T) {
+	c := NewController([]RoleSpec{{ID: "one"}})
+	if err := c.SetRoleDesired(context.Background(), "one", true); err != nil {
+		t.Fatal(err)
+	}
+	c.SetUnderlay(netstate.Snapshot{
+		Epoch: 1,
+		IPv4:  &netstate.Path{Family: 4, IfIndex: 2, Interface: "eth0"},
+	}, netstate.ChangeInitial)
+	r, _ := c.Role("one")
+	if !c.SetRecovery("one", RecoveryState{Step: RecoveryApplyEndpoint, Operation: r.Operation, Epoch: 1}, RoleFailed, "endpoint route unavailable") {
+		t.Fatal("could not mark desired role failed")
+	}
+	c.SetUnderlay(netstate.Snapshot{
+		Epoch: 2,
+		IPv4:  &netstate.Path{Family: 4, IfIndex: 3, Interface: "eth1"},
+	}, netstate.ChangeInterface)
+
+	got, _ := c.Role("one")
+	if got.State != RoleRecovering || got.ValidatedEpoch != 0 {
+		t.Fatalf("failed desired role did not re-enter recovery for the new underlay: %#v", got)
+	}
+}
+
 func TestRecoveryDecisionDoesNotRevalidateHealthyRole(t *testing.T) {
 	r := RoleRuntime{Desired: true, State: RoleReady, ValidatedEpoch: 4}
 	u := netstate.Snapshot{Epoch: 4, IPv4: &netstate.Path{Family: 4, IfIndex: 2, Interface: "eth0"}}

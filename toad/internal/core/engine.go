@@ -50,6 +50,15 @@ type RecoveryDriver interface {
 	ReleaseResources(context.Context, string) error
 }
 
+// DisconnectAllResourceReleaser retains the activation-fenced empty selected-
+// route checkpoint after the role has been drained. DisconnectAll uses this
+// capability so a following ConnectAll can prove the durable all-off baseline;
+// ordinary disconnect and graceful process shutdown continue to retire the
+// checkpoint.
+type DisconnectAllResourceReleaser interface {
+	ReleaseResourcesForDisconnectAll(context.Context, string) error
+}
+
 type Engine struct {
 	Controller *Controller
 	Driver     RecoveryDriver
@@ -79,7 +88,8 @@ func (e Engine) Recover(ctx context.Context, role string, operation, epoch uint6
 	}
 	underlay := e.Controller.Snapshot().Underlay
 	action := SelectTransportAction(current, underlay, current.Toad.Capabilities)
-	return e.runRecovery(ctx, role, operation, epoch, action)
+	ctx = WithRecoveryAttemptUnderlay(ctx, underlay)
+	return e.runRecovery(ctx, role, operation, epoch, action, false)
 }
 
 // runRecovery is the one recovery implementation: it selects the sequence for
@@ -89,12 +99,12 @@ func (e Engine) runRecovery(
 	role string,
 	operation, epoch uint64,
 	action RecoveryAction,
+	deferReadyCommit bool,
 ) error {
 	if e.Controller == nil || e.Driver == nil {
 		return fmt.Errorf("recovery engine is not configured")
 	}
-	current, ok := e.Controller.Role(role)
-	if !ok {
+	if _, ok := e.Controller.Role(role); !ok {
 		return fmt.Errorf("unknown role %q", role)
 	}
 	steps := RecoverySequenceForAction(action)
@@ -104,14 +114,89 @@ func (e Engine) runRecovery(
 	if len(steps) == 0 {
 		return nil
 	}
+	return e.runRecoverySteps(ctx, role, operation, epoch, steps, deferReadyCommit, nil)
+}
+
+// RecoverManagedReplacementDeferredReady resumes a replacement after its new
+// Toad has published RouteReady. The supplied finalizer owns the explicit last
+// UnfreezeSelected step, so the step barrier cannot fire before the selected
+// route and product Ready commit succeeds.
+func (e Engine) RecoverManagedReplacementDeferredReady(
+	ctx context.Context,
+	role string,
+	operation, epoch uint64,
+	finalize func(context.Context, string) error,
+) error {
+	if e.ManagedSelectedRoutes == nil || !e.ManagedSelectedRoutes(role) {
+		return fmt.Errorf("managed replacement continuation requires managed selected routes for %q", role)
+	}
+	if finalize == nil {
+		return fmt.Errorf("managed replacement continuation requires its atomic finalizer")
+	}
+	steps := []RecoveryStep{
+		RecoveryValidate,
+		RecoveryRestoreSelected,
+		RecoveryObserveRestore,
+		RecoveryPublish,
+		RecoveryResyncLeshy,
+		RecoveryUnfreezeSelected,
+	}
+	return e.runRecoverySteps(ctx, role, operation, epoch, steps, true, finalize)
+}
+
+func (e Engine) runRecoverySteps(
+	ctx context.Context,
+	role string,
+	operation, epoch uint64,
+	steps []RecoveryStep,
+	deferReadyCommit bool,
+	finalizeUnfreeze func(context.Context, string) error,
+) error {
+	if e.Controller == nil || e.Driver == nil {
+		return fmt.Errorf("recovery engine is not configured")
+	}
+	current, ok := e.Controller.Role(role)
+	if !ok {
+		return fmt.Errorf("unknown role %q", role)
+	}
+	if len(steps) == 0 {
+		return nil
+	}
+	attemptUnderlay, ok := RecoveryAttemptUnderlay(ctx)
+	if !ok {
+		attemptUnderlay = e.Controller.Snapshot().Underlay
+		ctx = WithRecoveryAttemptUnderlay(ctx, attemptUnderlay)
+	}
+	underlayStillCurrent := func() bool {
+		return e.Controller.Snapshot().Underlay.Epoch == attemptUnderlay.Epoch
+	}
 	state := &current
 	cancelled := e.Cancelled
+	finalized := false
 	work := func(ctx context.Context, step RecoveryStep) error {
 		if cancelled != nil && cancelled() {
 			return ErrRecoveryCancelled
 		}
-		if err := e.dispatchRecoveryStep(ctx, role, step); err != nil {
+		if recoveryStepRequiresCurrentUnderlay(step) && !underlayStillCurrent() {
+			return ErrUnderlayChanged
+		}
+		finalizeStep := finalizeUnfreeze != nil && step == RecoveryUnfreezeSelected
+		var err error
+		if finalizeStep {
+			err = finalizeUnfreeze(ctx, role)
+		} else {
+			err = e.dispatchRecoveryStep(ctx, role, step)
+		}
+		if err != nil {
 			return err
+		}
+		if finalizeStep {
+			// The callback atomically verified the same reservation/underlay and
+			// committed Ready plus admission reopening. Do not treat consumption of
+			// that reservation as cancellation after the terminal commit.
+			finalized = true
+		} else if recoveryStepRequiresCurrentUnderlay(step) && !underlayStillCurrent() {
+			return ErrUnderlayChanged
 		}
 		// R2 (08D1 post-739e1ab audit): the tagged test barrier lives at the
 		// step boundary — only after the driver method completed successfully
@@ -141,6 +226,11 @@ func (e Engine) runRecovery(
 			// DNS may lag behind link/address convergence. Keep the role in the
 			// recovery state so the next material underlay epoch can retry it.
 			failedState = RoleRecovering
+		case errors.Is(err, ErrUnderlayChanged):
+			// A newer material underlay arrived while this attempt was in flight.
+			// Keep the role recoverable; its owner will replay endpoint and transport
+			// steps against the latest snapshot before publication or admission.
+			failedState = RoleRecovering
 		case errors.Is(err, ErrToadRestartPending):
 			// A full process replacement has begun successfully. The old
 			// generation is invalidated; the replacement will continue through the
@@ -150,11 +240,33 @@ func (e Engine) runRecovery(
 		_ = e.Controller.SetRecovery(role, state.Recovery, failedState, state.Recovery.LastError)
 		return err
 	}
+	if finalized {
+		return nil
+	}
+	if !underlayStillCurrent() {
+		state.Recovery.Step = RecoveryApplyEndpoint
+		state.Recovery.LastError = ErrUnderlayChanged.Error()
+		_ = e.Controller.SetRecovery(role, state.Recovery, RoleRecovering, state.Recovery.LastError)
+		return ErrUnderlayChanged
+	}
 	if cancelled != nil && cancelled() {
 		return ErrRecoveryCancelled
 	}
-	_ = e.Controller.SetRecovery(role, state.Recovery, RoleReady, "recovery complete")
+	if !deferReadyCommit {
+		_ = e.Controller.SetRecovery(role, state.Recovery, RoleReady, "recovery complete")
+	}
 	return nil
+}
+
+func recoveryStepRequiresCurrentUnderlay(step RecoveryStep) bool {
+	switch step {
+	case RecoveryApplyEndpoint, RecoveryRebind, RecoveryStartTransport, RecoveryReloadConfig,
+		RecoveryValidate, RecoveryRestoreSelected, RecoveryObserveRestore,
+		RecoveryPublish, RecoveryResyncLeshy, RecoveryUnfreezeSelected:
+		return true
+	default:
+		return false
+	}
 }
 
 // RecoverAction runs one explicit recovery action for a role (09G-W5.6). It
@@ -167,7 +279,27 @@ func (e Engine) RecoverAction(
 	operation, epoch uint64,
 	action RecoveryAction,
 ) error {
-	return e.runRecovery(ctx, role, operation, epoch, action)
+	return e.runRecovery(ctx, role, operation, epoch, action, false)
+}
+
+// RecoverActionDeferredReady runs one managed recovery action but leaves the
+// product role Recovering when its steps succeed. The manager that owns the
+// selected-route reservation commits Ready only after its final route and
+// publication proof; ordinary Recover and RecoverAction keep their existing
+// commit behavior.
+func (e Engine) RecoverActionDeferredReady(
+	ctx context.Context,
+	role string,
+	operation, epoch uint64,
+	action RecoveryAction,
+) error {
+	if action != ActionValidate && action != ActionRestartToad {
+		return fmt.Errorf("deferred-ready recovery does not support action %q", action)
+	}
+	if e.ManagedSelectedRoutes == nil || !e.ManagedSelectedRoutes(role) {
+		return fmt.Errorf("deferred-ready recovery requires managed selected routes for %q", role)
+	}
+	return e.runRecovery(ctx, role, operation, epoch, action, true)
 }
 
 // dispatchRecoveryStep runs the one RecoveryDriver method the step names.

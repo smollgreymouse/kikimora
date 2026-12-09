@@ -234,6 +234,27 @@ func TestEngineKeepsTransientValidationRecovering(t *testing.T) {
 	}
 }
 
+func TestCompleteValidationDeferredReadyRetainsHealthyProof(t *testing.T) {
+	c := NewController([]RoleSpec{{ID: "one"}})
+	if err := c.SetRoleDesired(context.Background(), "one", true); err != nil {
+		t.Fatal(err)
+	}
+	c.SetUnderlay(netstate.Snapshot{Epoch: 3, IPv4: &netstate.Path{Family: 4, IfIndex: 2, Interface: "eth0"}}, netstate.ChangeInitial)
+	c.ObserveToad("one", toadctl.Snapshot{Generation: 7, Revision: 1, State: "online", RouteReady: true})
+	token, ok := c.BeginValidation("one")
+	if !ok {
+		t.Fatal("validation did not begin")
+	}
+	result := toadctl.ValidationResult{Healthy: true, State: "ready"}
+	if !c.CompleteValidationDeferredReady(token, result) {
+		t.Fatal("deferred-ready validation did not commit")
+	}
+	role, ok := c.Role("one")
+	if !ok || role.State != RoleRecovering || !role.Validation.Healthy || role.ValidatedEpoch != 3 || role.LastError != "" {
+		t.Fatalf("healthy validation escaped the recovery reservation: %#v", role)
+	}
+}
+
 func TestEngineUsesStableTunnelRestartCapability(t *testing.T) {
 	c := NewController([]RoleSpec{{ID: "one"}})
 	if err := c.SetRoleDesired(context.Background(), "one", true); err != nil {
@@ -306,6 +327,110 @@ func TestManagedRecoveryRunsFreezeRestoreUnfreezeInOrder(t *testing.T) {
 		if driver.steps[i] != want[i] {
 			t.Fatalf("step %d: got %s, want %s", i, driver.steps[i], want[i])
 		}
+	}
+}
+
+func TestManagedReplacementContinuationFinalizesAtUnfreezeStep(t *testing.T) {
+	c := NewController([]RoleSpec{{ID: "one"}})
+	if err := c.SetRoleDesired(context.Background(), "one", true); err != nil {
+		t.Fatal(err)
+	}
+	c.SetUnderlay(netstate.Snapshot{Epoch: 4, IPv4: &netstate.Path{Family: 4, IfIndex: 2, Interface: "eth0"}}, netstate.ChangeInitial)
+	c.SetRecovery("one", RecoveryState{Operation: 9, Epoch: 4}, RoleRecovering, "replacement pending")
+	driver := &recordingDriver{}
+	engine := Engine{
+		Controller:            c,
+		Driver:                driver,
+		ManagedSelectedRoutes: func(string) bool { return true },
+	}
+	finalizeCalls := 0
+	err := engine.RecoverManagedReplacementDeferredReady(context.Background(), "one", 9, 4,
+		func(_ context.Context, role string) error {
+			finalizeCalls++
+			if role != "one" {
+				t.Fatalf("finalizer role = %q, want one", role)
+			}
+			wantBeforeFinalize := []RecoveryStep{
+				RecoveryValidate,
+				RecoveryRestoreSelected,
+				RecoveryObserveRestore,
+				RecoveryPublish,
+				RecoveryResyncLeshy,
+			}
+			if !reflect.DeepEqual(driver.steps, wantBeforeFinalize) {
+				t.Fatalf("finalizer ran before ordered tail: got=%v want=%v", driver.steps, wantBeforeFinalize)
+			}
+			current, ok := c.Role(role)
+			if !ok || current.State != RoleRecovering {
+				t.Fatalf("role state before atomic finalizer = %#v, want Recovering", current)
+			}
+			if !c.SetRecovery(role, current.Recovery, RoleReady, "managed replacement finalized") {
+				t.Fatal("finalizer could not commit Ready")
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("replacement continuation: %v", err)
+	}
+	if finalizeCalls != 1 {
+		t.Fatalf("atomic finalizer calls = %d, want 1", finalizeCalls)
+	}
+	want := []RecoveryStep{
+		RecoveryValidate,
+		RecoveryRestoreSelected,
+		RecoveryObserveRestore,
+		RecoveryPublish,
+		RecoveryResyncLeshy,
+	}
+	if !reflect.DeepEqual(driver.steps, want) {
+		t.Fatalf("replacement continuation driver steps = %v, want %v", driver.steps, want)
+	}
+	role, ok := c.Role("one")
+	if !ok || role.State != RoleReady {
+		t.Fatalf("atomic finalizer result was overwritten: %#v", role)
+	}
+}
+
+func TestManagedReplacementFinalizationFailureKeepsRecoveryState(t *testing.T) {
+	c := NewController([]RoleSpec{{ID: "one"}})
+	if err := c.SetRoleDesired(context.Background(), "one", true); err != nil {
+		t.Fatal(err)
+	}
+	c.SetUnderlay(netstate.Snapshot{Epoch: 5, IPv4: &netstate.Path{Family: 4, IfIndex: 2, Interface: "eth0"}}, netstate.ChangeInitial)
+	c.SetRecovery("one", RecoveryState{Operation: 10, Epoch: 5}, RoleRecovering, "replacement pending")
+	driver := &recordingDriver{}
+	finalizerFailed := false
+	engine := Engine{
+		Controller:            c,
+		Driver:                driver,
+		ManagedSelectedRoutes: func(string) bool { return true },
+		Cancelled:             func() bool { return finalizerFailed },
+	}
+	err := engine.RecoverManagedReplacementDeferredReady(context.Background(), "one", 10, 5,
+		func(_ context.Context, role string) error {
+			current, ok := c.Role(role)
+			if !ok || current.State != RoleRecovering {
+				t.Fatalf("role state before failed finalizer = %#v, want Recovering", current)
+			}
+			finalizerFailed = true
+			return errors.New("selected-route proof rejected")
+		})
+	if err == nil {
+		t.Fatal("finalizer failure was swallowed")
+	}
+	role, ok := c.Role("one")
+	if !ok || role.State != RoleRecovering {
+		t.Fatalf("failed finalization must remain Recovering: %#v", role)
+	}
+	want := []RecoveryStep{
+		RecoveryValidate,
+		RecoveryRestoreSelected,
+		RecoveryObserveRestore,
+		RecoveryPublish,
+		RecoveryResyncLeshy,
+	}
+	if !reflect.DeepEqual(driver.steps, want) {
+		t.Fatalf("finalization failure ran unexpected driver steps: got=%v want=%v", driver.steps, want)
 	}
 }
 

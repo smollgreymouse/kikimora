@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/smollgreymouse/kikimora/toad/internal/endpoint"
@@ -34,14 +36,15 @@ func main() {
 	// --- Test 1: Reconcile dual-stack endpoint policy ---
 	v4Endpoint := netip.MustParsePrefix("203.0.113.10/32")
 	v6Endpoint := netip.MustParsePrefix("2001:db8:100::10/128")
+	lookup := endpoint.SocketLookup{UID: uint32(os.Getuid()), Network: "tcp", Port: 443}
 	policy := endpoint.Policy{
 		Role:     "dualstack-test",
 		Zone:     "test",
 		Priority: 100,
 		Source:   endpoint.SourceNative,
 		Routes: []endpoint.Route{
-			{Prefix: v4Endpoint, IfIndex: *uplinkIfIndex, Metric: 1},
-			{Prefix: v6Endpoint, IfIndex: *uplinkIfIndex, Metric: 1},
+			{Prefix: v4Endpoint, IfIndex: *uplinkIfIndex, Metric: 1, Lookup: &lookup},
+			{Prefix: v6Endpoint, IfIndex: *uplinkIfIndex, Metric: 1, Lookup: &lookup},
 		},
 	}
 	if err := executor.ReconcileEndpointPolicy(ctx, policy); err != nil {
@@ -224,7 +227,7 @@ func main() {
 			Priority: 200,
 			Source:   endpoint.SourceNative,
 			Routes: []endpoint.Route{
-				{Prefix: v4Endpoint, IfIndex: *uplinkIfIndex, Metric: 1},
+				{Prefix: v4Endpoint, IfIndex: *uplinkIfIndex, Metric: 1, Lookup: &lookup},
 			},
 		}
 		if err := executor.ReconcileEndpointPolicy(ctx, v4OnlyPolicy); err != nil {
@@ -245,7 +248,70 @@ func main() {
 		fmt.Println("PASS: external VPN does not capture endpoint traffic")
 	}
 
-	// --- Test 11: Fail-closed IPv6 unreachable timing ---
+	// --- Test 11: Route lookup proves mark-selected endpoint traffic ---
+	socketLookup := endpoint.SocketLookup{UID: uint32(os.Getuid()), Network: "udp", Port: 51820}
+	mask := uint32(0xff)
+	failureEndpoint := netip.MustParsePrefix("203.0.113.11/32")
+	matchingMarkRule := netlink.NewRule()
+	matchingMarkRule.Family = netlink.FAMILY_V4
+	matchingMarkRule.Priority = 10
+	matchingMarkRule.Table = 254
+	matchingMarkRule.Mark = 0
+	matchingMarkRule.Mask = &mask
+	if err := netlink.RuleAdd(matchingMarkRule); err != nil {
+		fatalf("add external unmarked-socket route rule: %v", err)
+	}
+	failurePolicy := endpoint.Policy{
+		Role: "route-lookup-fail", Zone: "route-lookup-fail", Priority: 201,
+		Source: endpoint.SourceNative,
+		Routes: []endpoint.Route{{Prefix: failureEndpoint, IfIndex: *uplinkIfIndex, Metric: 1, Lookup: &socketLookup}},
+	}
+	failureErr := executor.ReconcileEndpointPolicy(ctx, failurePolicy)
+	if failureErr == nil || !strings.Contains(failureErr.Error(), "selected table 254") {
+		fatalf("matching external mark rule did not block endpoint policy: %v", failureErr)
+	}
+	if !hasExactRule(ctx, executor, matchingMarkRule) {
+		fatalf("external route rule was changed by failed endpoint reconciliation")
+	}
+	assertEndpointRowsAbsent(failureEndpoint, 201)
+	if err := netlink.RuleDel(matchingMarkRule); err != nil {
+		fatalf("remove external unmarked-socket route rule: %v", err)
+	}
+	fmt.Println("PASS: matching external mark rule blocks and rolls back only new endpoint rows")
+
+	controlEndpoint := netip.MustParsePrefix("203.0.113.12/32")
+	nonmatchingMarkRule := netlink.NewRule()
+	nonmatchingMarkRule.Family = netlink.FAMILY_V4
+	nonmatchingMarkRule.Priority = 10
+	nonmatchingMarkRule.Table = 254
+	nonmatchingMarkRule.Mark = 1
+	nonmatchingMarkRule.Mask = &mask
+	if err := netlink.RuleAdd(nonmatchingMarkRule); err != nil {
+		fatalf("add nonmatching external mark rule: %v", err)
+	}
+	controlPolicy := endpoint.Policy{
+		Role: "route-lookup-control", Zone: "route-lookup-control", Priority: 202,
+		Source: endpoint.SourceNative,
+		Routes: []endpoint.Route{{Prefix: controlEndpoint, IfIndex: *uplinkIfIndex, Metric: 1, Lookup: &socketLookup}},
+	}
+	if err := executor.ReconcileEndpointPolicy(ctx, controlPolicy); err != nil {
+		fatalf("nonmatching external mark rule blocked endpoint route: %v", err)
+	}
+	if !endpointRulePresent(controlEndpoint, 202) {
+		fatalf("verified endpoint rule missing in route-lookup control")
+	}
+	if err := executor.RemoveEndpointPolicy(ctx, controlPolicy); err != nil {
+		fatalf("remove route-lookup control endpoint policy: %v", err)
+	}
+	if !hasExactRule(ctx, executor, nonmatchingMarkRule) {
+		fatalf("external nonmatching route rule changed during control")
+	}
+	if err := netlink.RuleDel(nonmatchingMarkRule); err != nil {
+		fatalf("remove nonmatching external mark rule: %v", err)
+	}
+	fmt.Println("PASS: nonmatching external mark rule preserves underlay endpoint lookup")
+
+	// --- Test 12: Fail-closed IPv6 unreachable timing ---
 	// Verify that an unreachable route for IPv6 causes prompt failure
 	// (not a multi-second TCP timeout). We measure wall time of a
 	// connection attempt to a destination behind the unreachable route.
@@ -271,4 +337,47 @@ func main() {
 func fatalf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "ERROR: "+format+"\n", args...)
 	os.Exit(1)
+}
+
+func hasExactRule(ctx context.Context, executor kknetlink.Executor, want *netlink.Rule) bool {
+	_ = executor
+	_ = ctx
+	rules, err := netlink.RuleList(want.Family)
+	if err != nil {
+		fatalf("list route rules: %v", err)
+	}
+	for _, rule := range rules {
+		if reflect.DeepEqual(rule, *want) {
+			return true
+		}
+	}
+	return false
+}
+
+func endpointRulePresent(prefix netip.Prefix, priority int) bool {
+	rules, err := netlink.RuleList(netlink.FAMILY_V4)
+	if err != nil {
+		fatalf("list endpoint rules: %v", err)
+	}
+	for _, rule := range rules {
+		if rule.Table == 51890 && rule.Priority == priority && rule.Dst != nil && rule.Dst.String() == prefix.String() {
+			return true
+		}
+	}
+	return false
+}
+
+func assertEndpointRowsAbsent(prefix netip.Prefix, priority int) {
+	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: 51890}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		fatalf("list endpoint routes after failed lookup: %v", err)
+	}
+	for _, route := range routes {
+		if route.Dst != nil && route.Dst.String() == prefix.String() {
+			fatalf("new endpoint route remained after failed lookup: %s", prefix)
+		}
+	}
+	if endpointRulePresent(prefix, priority) {
+		fatalf("new endpoint rule remained after failed lookup: %s", prefix)
+	}
 }

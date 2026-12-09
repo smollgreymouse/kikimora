@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"fmt"
+	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +36,13 @@ type Controller struct {
 	events        chan Event
 	lastReason    netstate.ChangeReason
 	lastChangeAt  time.Time
+}
+
+func recoveryTraceState(format string, args ...any) {
+	if os.Getenv("KIKIMORA_TEST_RECOVERY_TRACE") != "1" {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "%s [core-recovery-trace] %s\n", time.Now().UTC().Format(time.RFC3339Nano), fmt.Sprintf(format, args...))
 }
 
 func NewController(specs []RoleSpec) *Controller {
@@ -104,12 +113,18 @@ func (c *Controller) SetRoleDesired(_ context.Context, role string, enabled bool
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r, ok := c.roles[role]
+	_, callerFile, callerLine, _ := runtime.Caller(1)
 	if !ok {
+		recoveryTraceState("set-role-desired-call role=%q desired=%t caller=%q:%d role_exists=false", role, enabled, callerFile, callerLine)
 		return fmt.Errorf("unknown role %q", role)
 	}
+	recoveryTraceState("set-role-desired-call role=%q desired=%t caller=%q:%d operation=%d generation=%d underlay_epoch=%d current_desired=%t state=%q", role, enabled, callerFile, callerLine, r.Operation, r.ToadGeneration, c.underlay.Epoch, r.Desired, r.State)
 	if r.Desired == enabled {
+		recoveryTraceState("set-role-desired-noop role=%q desired=%t operation=%d generation=%d underlay_epoch=%d state=%q", role, enabled, r.Operation, r.ToadGeneration, c.underlay.Epoch, r.State)
 		return nil
 	}
+	previousDesired := r.Desired
+	previousState := r.State
 	r.Desired = enabled
 	r.Operation++
 	if enabled {
@@ -120,6 +135,7 @@ func (c *Controller) SetRoleDesired(_ context.Context, role string, enabled bool
 		r.Reason = "desired state disabled"
 	}
 	c.roles[role] = r
+	recoveryTraceState("set-role-desired role=%q previous_desired=%t desired=%t operation=%d generation=%d underlay_epoch=%d previous_state=%q state=%q", role, previousDesired, enabled, r.Operation, r.ToadGeneration, c.underlay.Epoch, previousState, r.State)
 	c.bump()
 	return nil
 }
@@ -127,6 +143,7 @@ func (c *Controller) SetUnderlay(next netstate.Snapshot, reason netstate.ChangeR
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	previousEpoch := c.underlay.Epoch
 	initial := c.underlay.Epoch == 0
 	if next.Epoch == 0 {
 		merged, computedReason, changed := netstate.Compare(c.underlay, next)
@@ -153,7 +170,10 @@ func (c *Controller) SetUnderlay(next netstate.Snapshot, reason netstate.ChangeR
 	c.underlay = next
 	available := next.IPv4 != nil || next.IPv6 != nil
 	for id, role := range c.roles {
+		beforeState := role.State
+		beforeValidatedEpoch := role.ValidatedEpoch
 		if !role.Desired {
+			recoveryTraceState("set-underlay role=%q previous_epoch=%d epoch=%d reason=%q available=%t desired=false operation=%d toad_generation=%d state=%q validated_epoch=%d recovery_epoch=%d", id, previousEpoch, next.Epoch, reason, available, role.Operation, role.ToadGeneration, role.State, role.ValidatedEpoch, role.Recovery.Epoch)
 			continue
 		}
 		if !available {
@@ -161,7 +181,7 @@ func (c *Controller) SetUnderlay(next netstate.Snapshot, reason netstate.ChangeR
 			role.State = RoleWaitingForUnderlay
 			role.Reason = "physical underlay unavailable"
 		} else if !initial &&
-			(role.State == RoleReady || role.State == RoleWaitingForUnderlay) &&
+			(role.State == RoleReady || role.State == RoleWaitingForUnderlay || role.State == RoleFailed) &&
 			role.ValidatedEpoch != next.Epoch {
 			// Returning from a real underlay outage must re-enter recovery.
 			// Leaving WaitingForUnderlay untouched here strands desired roles
@@ -172,6 +192,7 @@ func (c *Controller) SetUnderlay(next netstate.Snapshot, reason netstate.ChangeR
 			role.Reason = string(reason)
 		}
 		c.roles[id] = role
+		recoveryTraceState("set-underlay role=%q previous_epoch=%d epoch=%d reason=%q available=%t desired=%t operation=%d toad_generation=%d previous_state=%q state=%q previous_validated_epoch=%d validated_epoch=%d recovery_epoch=%d", id, previousEpoch, next.Epoch, reason, available, role.Desired, role.Operation, role.ToadGeneration, beforeState, role.State, beforeValidatedEpoch, role.ValidatedEpoch, role.Recovery.Epoch)
 	}
 	c.bumpReason(reason)
 }
@@ -188,11 +209,14 @@ func (c *Controller) ObserveToad(role string, snapshot toadctl.Snapshot) bool {
 func (c *Controller) observeToadLocked(role string, snapshot toadctl.Snapshot) bool {
 	r, ok := c.roles[role]
 	if !ok || (r.ToadGeneration != 0 && r.ToadGeneration != snapshot.Generation) {
+		recoveryTraceState("observe-toad-rejected role=%q snapshot_generation=%d snapshot_state=%q route_ready=%t role_exists=%t current_generation=%d operation=%d underlay_epoch=%d state=%q", role, snapshot.Generation, snapshot.State, snapshot.RouteReady, ok, r.ToadGeneration, r.Operation, c.underlay.Epoch, r.State)
 		return false
 	}
 	if r.ToadGeneration == snapshot.Generation && reflect.DeepEqual(r.Toad, snapshot) {
 		return true
 	}
+	previousState := r.State
+	previousGeneration := r.ToadGeneration
 	prevFamilies := r.Toad.Families
 	r.ToadGeneration = snapshot.Generation
 	r.Toad = snapshot
@@ -261,6 +285,7 @@ func (c *Controller) observeToadLocked(role string, snapshot toadctl.Snapshot) b
 		r.Reason = snapshot.Reason
 	}
 	c.roles[role] = r
+	recoveryTraceState("observe-toad role=%q snapshot_generation=%d previous_generation=%d snapshot_state=%q route_ready=%t operation=%d underlay_epoch=%d previous_state=%q state=%q validated_epoch=%d recovery_epoch=%d reason=%q", role, snapshot.Generation, previousGeneration, snapshot.State, snapshot.RouteReady, r.Operation, c.underlay.Epoch, previousState, r.State, r.ValidatedEpoch, r.Recovery.Epoch, snapshot.Reason)
 	c.bump()
 	return true
 }
@@ -287,8 +312,10 @@ func (c *Controller) Complete(role string, op, epoch uint64, result OperationRes
 	defer c.mu.Unlock()
 	r, ok := c.roles[role]
 	if !ok || r.Operation != op || c.underlay.Epoch != epoch {
+		recoveryTraceState("complete-rejected role=%q result_operation=%d result_epoch=%d role_exists=%t current_operation=%d current_epoch=%d current_generation=%d state=%q result_error=%v", role, op, epoch, ok, r.Operation, c.underlay.Epoch, r.ToadGeneration, r.State, result.Err)
 		return false
 	}
+	previousState := r.State
 	if result.Err != nil {
 		r.State = RoleFailed
 		r.LastError = result.Err.Error()
@@ -300,6 +327,7 @@ func (c *Controller) Complete(role string, op, epoch uint64, result OperationRes
 		r.Reason = result.Reason
 	}
 	c.roles[role] = r
+	recoveryTraceState("complete role=%q operation=%d epoch=%d generation=%d previous_state=%q state=%q error=%v", role, op, epoch, r.ToadGeneration, previousState, r.State, result.Err)
 	c.bump()
 	return true
 }
@@ -320,6 +348,7 @@ func (c *Controller) apply(e Event) {
 		c.bump()
 		c.mu.Unlock()
 	case DesiredRoleChanged:
+		recoveryTraceState("desired-intent-source=core-event role=%q desired=%t", v.Role, v.Enabled)
 		_ = c.SetRoleDesired(context.Background(), v.Role, v.Enabled)
 	case ToadStateChanged:
 		c.mu.Lock()

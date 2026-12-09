@@ -13,9 +13,9 @@ import (
 
 // 09G-W4.1: the durable per-profile default-route preference. This is
 // profile metadata — the operator's staged "when this profile is active, its
-// default traffic goes here" choice. The EFFECTIVE active owner stays in
-// bypass.conf with the existing protected handover; the two concepts are
-// stored apart on purpose.
+// default traffic goes here" choice. bypass.conf retains the configured owner;
+// all-off is a runtime-only direct policy rendered without the synthetic
+// catch-all, so a stopped role can remain the dormant configured owner.
 
 const ProfileDefaultsSchema = 1
 

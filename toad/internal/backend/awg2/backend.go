@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -97,10 +98,14 @@ func (b *Backend) Health(context.Context) backend.Health {
 		b.health = backend.Health{State: "degraded", Reason: "cannot read AWG2 health"}
 		return b.health
 	}
-	health, err := parseHealthUAPI(raw.String(), time.Now())
+	sampledAt := time.Now()
+	health, err := parseHealthUAPI(raw.String(), sampledAt)
 	if err != nil {
 		b.health = backend.Health{State: "degraded", Reason: "cannot parse AWG2 health"}
 		return b.health
+	}
+	if err := writeHealthTrace(b.cfg, raw.String(), health, sampledAt); err != nil {
+		fmt.Fprintf(os.Stderr, "AWG health trace write failed: %v\n", err)
 	}
 	b.health = health
 	return b.health

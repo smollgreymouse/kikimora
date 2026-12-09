@@ -71,11 +71,9 @@ func (d *recoveryDriver) role(name string) (*role, core.RoleRuntime, error) {
 
 func (d *recoveryDriver) ObserveRoutes(ctx context.Context, role string) error {
 	if d.managedSelected(role) {
-		// PC8B §2.4: a pending default-route handover resumes before any
-		// ordinary recovery step may mutate this role's resources.
-		if err := d.manager.resumeBypassHandover(ctx, role); err != nil {
-			return err
-		}
+		// Route observation is only a wakeup. The Manager-owned executor
+		// serializes and retries pending handovers independently of Toad events.
+		d.manager.signalBypassRecovery()
 		// Managed ownership is explicit (registry + checkpoint): there is no
 		// baseline/delta discovery to observe or restore.
 		return nil
@@ -161,6 +159,22 @@ func (d *recoveryDriver) Withdraw(ctx context.Context, role string) error {
 }
 
 func (d *recoveryDriver) Quiesce(ctx context.Context, role string) error {
+	if value := ctx.Value(processExitQuiesceProofContextKey{}); value != nil {
+		proof, ok := value.(managedProcessExitQuiesceProof)
+		if !ok || d.manager == nil {
+			return fmt.Errorf("managed Toad process-exit proof is unavailable before quiescence")
+		}
+		if err := d.manager.managedProcessExitQuiesceProofError(role, proof); err != nil {
+			return fmt.Errorf("managed Toad process-exit proof is stale before quiescence: %w", err)
+		}
+		if err := d.manager.recordManagedRecoveryReplacementMilestone(role, proof, managedRecoveryQuiesced); err != nil {
+			return err
+		}
+		// Process.Wait is the exact proof that the old Toad is stopped. Its
+		// control socket is expected to be closed; parks remain installed while
+		// recovery starts and validates the replacement.
+		return nil
+	}
 	return d.callToad(ctx, role, toadctl.Request{Version: toadctl.ProtocolVersion, Method: "Quiesce"})
 }
 
@@ -171,6 +185,14 @@ func (d *recoveryDriver) Quiesce(ctx context.Context, role string) error {
 // release returns an error naming the leftovers observed before the attempt;
 // the caller must never report a clean disconnect from it.
 func (d *recoveryDriver) ReleaseResources(ctx context.Context, role string) error {
+	return d.releaseResources(ctx, role, false)
+}
+
+func (d *recoveryDriver) ReleaseResourcesForDisconnectAll(ctx context.Context, role string) error {
+	return d.releaseResources(ctx, role, true)
+}
+
+func (d *recoveryDriver) releaseResources(ctx context.Context, role string, preserveEmptyCheckpoint bool) error {
 	r, product, err := d.role(role)
 	if err != nil {
 		return err
@@ -179,9 +201,10 @@ func (d *recoveryDriver) ReleaseResources(ctx context.Context, role string) erro
 		// Managed disconnect: retire the explicitly registered routes
 		// through the same single writer and clear the parks. The legacy
 		// baseline/delta machinery is never consulted (08D §9).
-		if errs := d.releaseManagedSelected(ctx, role); len(errs) > 0 {
+		if errs := d.releaseManagedSelected(ctx, role, preserveEmptyCheckpoint); len(errs) > 0 {
 			return fmt.Errorf("managed release for %q: %w", role, errors.Join(errs...))
 		}
+		d.clearReleasedEndpointState(role)
 		return nil
 	}
 	// Crash-inherited parks live in the kernel and in the on-disk checkpoint,
@@ -209,11 +232,16 @@ func (d *recoveryDriver) ReleaseResources(ctx context.Context, role string) erro
 		// A policy without a zone was never applied (ApplyEndpoint requires
 		// one), so there is nothing in the kernel to remove; calling
 		// RemoveEndpointPolicy with an invalid policy would just fail.
-		if policy.Valid() && d.services.Routes != nil {
-			if err := d.services.Routes.RemoveEndpointPolicy(ctx, policy); err != nil {
+		if policy.Valid() {
+			if d.services.Routes == nil {
+				errs = append(errs, fmt.Errorf("route manager is unavailable while removing endpoint policy for %q", role))
+			} else if err := d.services.Routes.RemoveEndpointPolicy(ctx, policy); err != nil {
 				errs = append(errs, fmt.Errorf("remove endpoint policy for %q: %w", role, err))
 			}
 		}
+	}
+	if product.Publication.Published && d.services.Leshy == nil {
+		errs = append(errs, fmt.Errorf("Leshy bridge is unavailable while withdrawing publication for %q", role))
 	}
 	if err := d.parkingManager().Clear(ctx, role); err != nil {
 		errs = append(errs, fmt.Errorf("release parks for %q: %w", role, err))
@@ -231,11 +259,69 @@ func (d *recoveryDriver) ReleaseResources(ctx context.Context, role string) erro
 		return fmt.Errorf("%w (before release: parks-active=%v parked-prefixes=%d owned-routes=%d publication=%v)",
 			err, parksBefore.Active, len(parksBefore.Prefixes), ownedBefore, product.Publication.Published)
 	}
+	d.clearReleasedEndpointState(role)
+	return nil
+}
+
+func (d *recoveryDriver) clearReleasedEndpointState(role string) {
+	endpointManager := d.endpointManager(role)
+	endpointManager.Clear()
+	product, _ := d.manager.product.Role(role)
+	parkingState := product.Parking
+	if d.managedSelected(role) && d.manager.selectedRoutes != nil {
+		parkingState = d.manager.selectedRoutes.ParkingState(role)
+	} else {
+		parkingState = d.parkingManager().Snapshot(role)
+	}
+	_ = d.manager.product.UpdateRoleResources(role, endpoint.State{}, product.Publication, parkingState, product.Validation)
+}
+
+// VerifyRoleResourcesReleased takes fresh owner snapshots after explicit
+// teardown. Release success alone does not clear a DisconnectAll journal.
+func (d *recoveryDriver) VerifyRoleResourcesReleased(ctx context.Context, role string) error {
+	_, product, err := d.role(role)
+	if err != nil {
+		return err
+	}
+	if d.manager.selectedRoutes != nil {
+		if rows := d.manager.selectedRoutes.RegistrySnapshot(role); len(rows) != 0 {
+			return fmt.Errorf("selected-route registry still owns %d rows for %q", len(rows), role)
+		}
+		if parks := d.manager.selectedRoutes.ParkingState(role); parks.Active || parks.Count != 0 {
+			return fmt.Errorf("managed parking still owns resources for %q", role)
+		}
+	}
+	if owners := d.ownership.Snapshot(role); len(owners) != 0 {
+		return fmt.Errorf("legacy route ownership still contains %d rows for %q", len(owners), role)
+	}
+	if parks := d.parkingManager().Snapshot(role); parks.Active || parks.Count != 0 || len(parks.Prefixes) != 0 {
+		return fmt.Errorf("parking manager still owns resources for %q", role)
+	}
+	if endpoints := d.endpointManager(role).Snapshot(); endpoints.State != "" || len(endpoints.Configured) != 0 ||
+		len(endpoints.Resolved) != 0 || len(endpoints.Live) != 0 {
+		return fmt.Errorf("endpoint manager still owns resources for %q", role)
+	}
+	if product.Publication.Published || product.Endpoint.State != "" || len(product.Endpoint.Configured) != 0 ||
+		len(product.Endpoint.Resolved) != 0 || len(product.Endpoint.Live) != 0 ||
+		product.Parking.Active || product.Parking.Count != 0 || len(product.Parking.Prefixes) != 0 {
+		return fmt.Errorf("product snapshot still reports owned resources for %q", role)
+	}
+	if d.services.Routes != nil {
+		if _, err := d.services.Routes.Snapshot(ctx); err != nil {
+			return fmt.Errorf("fresh route snapshot after releasing %q: %w", role, err)
+		}
+	}
 	return nil
 }
 
 func (d *recoveryDriver) Rebind(ctx context.Context, role string) error {
-	underlay := d.manager.currentUnderlay()
+	underlay, ok := core.RecoveryAttemptUnderlay(ctx)
+	if !ok {
+		underlay = d.manager.currentUnderlay()
+	}
+	if !d.manager.recoveryUnderlayEpochCurrent(underlay.Epoch) {
+		return core.ErrUnderlayChanged
+	}
 	binding := bindingFromUnderlay(underlay)
 	return d.callToad(ctx, role, toadctl.Request{Version: toadctl.ProtocolVersion, Method: "Rebind", Binding: &binding})
 }
@@ -255,6 +341,15 @@ func (d *recoveryDriver) Rebind(ctx context.Context, role string) error {
 // policy quarantine; the existing recovery backoff retries after the target
 // role converges.
 func (m *Manager) resumeBypassHandover(ctx context.Context, sourceRole string) error {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	return m.resumeBypassHandoverPolicyLocked(ctx, sourceRole)
+}
+
+// resumeBypassHandoverPolicyLocked is the serialized recovery body. Callers
+// already holding policyMu use it directly to avoid waiting on the executor
+// while owning the same policy lock.
+func (m *Manager) resumeBypassHandoverPolicyLocked(ctx context.Context, sourceRole string) error {
 	m.mu.Lock()
 	target := m.bypassMode
 	_, pending := m.bypassRecoveryOwners[sourceRole]
@@ -262,17 +357,173 @@ func (m *Manager) resumeBypassHandover(ctx context.Context, sourceRole string) e
 	if !pending {
 		return nil
 	}
-	if target == "" || target == config.BypassDirect {
-		// direct: the catch-all ownership is explicitly retired.
-		if err := m.selectedRoutes.FlushBypassOwner(ctx, sourceRole); err != nil {
-			return fmt.Errorf("retire the source bypass evidence for %q: %w", sourceRole, err)
+	if m.selectedRoutes == nil {
+		return fmt.Errorf("bypass handover recovery has no selected-route manager")
+	}
+	journalDir, err := m.selectedRoutes.handoverJournalDir()
+	if err != nil {
+		return err
+	}
+	journal, journalExists, err := ReadProfileSwitchJournal(journalDir)
+	if err != nil {
+		return fmt.Errorf("read the outer bypass handover operation for %q: %w", sourceRole, err)
+	}
+	outerProfileOperation := journalExists && journal.BypassHandover != nil && journal.Operation == ProfileSwitchOperation
+	if journalExists && journal.BypassHandover != nil && journal.BypassHandover.SourceRole != sourceRole {
+		return fmt.Errorf("the durable bypass recovery source does not match %q", sourceRole)
+	}
+	strictMode, strictErr := config.ReadBypassModeStrict(m.bypassPath())
+	if strictErr != nil {
+		return fmt.Errorf("read the strict owner before bypass handover recovery: %w", strictErr)
+	}
+	if strictMode == "" {
+		strictMode = config.BypassDirect
+	}
+	if outerProfileOperation && journal.Schema >= ProfileSwitchJournalSchema && journal.Intent != "" {
+		if strictMode != journal.ConfiguredDefault {
+			return fmt.Errorf("runtime-only bypass recovery: configured owner %q differs from journaled owner %q",
+				strictMode, journal.ConfiguredDefault)
 		}
-		m.finishBypassHandover(sourceRole)
+		desired, hasDesired, desiredErr := m.loadBypassRecoveryDesiredState(ctx)
+		if desiredErr != nil {
+			return fmt.Errorf("load desired intent for runtime-only bypass recovery: %w", desiredErr)
+		}
+		if !hasDesired {
+			return fmt.Errorf("runtime-only bypass recovery has no durable desired intent")
+		}
+		m.mu.Lock()
+		effectiveMode := m.bypassMode
+		m.mu.Unlock()
+		switch {
+		case persistedDesiredStatesEqual(desired, journal.TargetDesired):
+			target = journal.ToDefault
+		case persistedDesiredStatesEqual(desired, journal.PreviousDesired):
+			target = journal.FromDefault
+		default:
+			return fmt.Errorf("runtime-only bypass recovery: durable desired state matches neither journal side")
+		}
+		if effectiveMode != target {
+			return fmt.Errorf("runtime-only bypass recovery: effective owner %q differs from desired-side owner %q", effectiveMode, target)
+		}
+		// For route recovery below, strictMode is the separately journaled
+		// effective side. The on-disk value was already checked against the
+		// unchanged configured owner above.
+		strictMode = target
+	}
+	rollbackPending, err := m.selectedRoutes.BypassHandoverRollbackPending()
+	if err != nil {
+		return fmt.Errorf("read the durable bypass rollback phase for %q: %w", sourceRole, err)
+	}
+	if (target == "" || target == config.BypassDirect) && strictMode == config.BypassDirect && !rollbackPending {
+		// Direct drains are journaled source-only handovers. Restore any park
+		// that a partial prior flush removed before retrying the exact drain.
+		var intents []BypassHandoverIntent
+		journaled := journalExists && journal.BypassHandover != nil &&
+			journal.BypassHandover.TargetKind == routing.HandoverTargetDirect
+		if journaled {
+			var journalSource, journalTarget string
+			intents, journalSource, journalTarget, err = m.selectedRoutes.BypassHandoverIntentsFromJournal()
+			if err != nil {
+				return fmt.Errorf("load the direct bypass drain for %q: %w", sourceRole, err)
+			}
+			if journalSource != sourceRole || journalTarget != config.BypassDirect {
+				return fmt.Errorf("the durable direct bypass drain for %q does not match the committed owner", sourceRole)
+			}
+			// DirectDrained is committed only after every source, target, park,
+			// and registry row has been freshly proven absent. A retry of that
+			// completed drain must keep the durable outcome intact; restoring a
+			// park here would reopen a route phase that the journal correctly
+			// rejects after completion.
+			if journal.BypassHandover.Outcome != BypassHandoverOutcomeDirectDrained {
+				for _, intent := range intents {
+					if _, err := m.selectedRoutes.restoreBypassHandoverPark(ctx, sourceRole, intent); err != nil {
+						return fmt.Errorf("restore the exact source park for direct drain %s: %w", intent.Prefix, err)
+					}
+				}
+			}
+		}
+		if err := m.selectedRoutes.FlushBypassOwner(ctx, sourceRole); err != nil {
+			var restoreErr error
+			if journaled {
+				for _, intent := range intents {
+					if _, err := m.selectedRoutes.restoreBypassHandoverPark(ctx, sourceRole, intent); err != nil {
+						restoreErr = errors.Join(restoreErr, fmt.Errorf("restore park for %s: %w", intent.Prefix, err))
+					}
+				}
+			}
+			return errors.Join(fmt.Errorf("retire the source bypass evidence for %q: %w", sourceRole, err), restoreErr)
+		}
+		if journaled {
+			if err := m.selectedRoutes.MarkBypassHandoverDirectDrained(ctx, intents); err != nil {
+				var restoreErr error
+				for _, intent := range intents {
+					if _, parkErr := m.selectedRoutes.restoreBypassHandoverPark(ctx, sourceRole, intent); parkErr != nil {
+						restoreErr = errors.Join(restoreErr, fmt.Errorf("restore park for %s: %w", intent.Prefix, parkErr))
+					}
+				}
+				return errors.Join(fmt.Errorf("prove the completed direct bypass drain: %w", err), restoreErr)
+			}
+			if err := m.selectedRoutes.VerifyBypassHandoverFinalProof(ctx); err != nil {
+				return fmt.Errorf("recheck exact direct-drain rows before journal cleanup: %w", err)
+			}
+			if !outerProfileOperation {
+				if err := m.selectedRoutes.RemoveCompletedBypassHandoverJournal(); err != nil {
+					return fmt.Errorf("retire the completed direct bypass drain journal: %w", err)
+				}
+			}
+		}
+		if !outerProfileOperation {
+			m.finishBypassHandover(sourceRole)
+		}
 		return nil
 	}
-	if target == sourceRole {
+	if journalExists && journal.BypassHandover != nil &&
+		journal.BypassHandover.TargetKind.IsSourceOnly() && strictMode == sourceRole {
+		recoveryJournal, err := m.selectedRoutes.PrepareCommittedOwnerRouteRestore(ctx, sourceRole)
+		if err != nil {
+			return fmt.Errorf("prepare exact committed-owner route restoration for %q: %w", sourceRole, err)
+		}
+		intents, journalSource, journalTarget, err := m.selectedRoutes.BypassHandoverIntentsFromJournal()
+		if err != nil {
+			return fmt.Errorf("load exact committed-owner route identities for %q: %w", sourceRole, err)
+		}
+		expectedTarget := config.BypassDirect
+		if journal.BypassHandover.TargetKind == routing.HandoverTargetRestoreCommittedOwner {
+			expectedTarget = sourceRole
+		}
+		if journalSource != sourceRole || journalTarget != expectedTarget {
+			return fmt.Errorf("committed-owner route recovery does not match source %q and its journaled owner intent", sourceRole)
+		}
+		if err := m.selectedRoutes.RestoreCommittedOwnerBypass(ctx, intents); err != nil {
+			return fmt.Errorf("restore the exact committed-owner routes for %q: %w", sourceRole, err)
+		}
+		if err := m.selectedRoutes.VerifyBypassHandoverFinalProof(ctx); err != nil {
+			return fmt.Errorf("recheck committed-owner routes before journal cleanup: %w", err)
+		}
+		generation := m.selectedRoutes.Unfreeze(sourceRole)
+		m.publishSnapshotGeneration(sourceRole, generation)
+		if !outerProfileOperation {
+			if err := m.selectedRoutes.RemoveCompletedBypassHandoverJournal(); err != nil {
+				return fmt.Errorf("retire the committed-owner route restore journal: %w", err)
+			}
+			m.finishBypassHandover(sourceRole)
+		}
+		_ = recoveryJournal
+		return nil
+	}
+	if target == sourceRole || rollbackPending {
 		// Same owner survived the crash: restore the exact rows under the
 		// existing parks, prove them, retire the parks.
+		intents, journalSource, journalTarget, journalErr := m.selectedRoutes.BypassHandoverIntentsFromJournal()
+		if journalErr != nil {
+			return fmt.Errorf("load the source-side bypass handover proof for %q: %w", sourceRole, journalErr)
+		}
+		if journalSource != sourceRole || journalTarget == sourceRole {
+			return fmt.Errorf("the source-side bypass handover proof %q to %q does not match %q", journalSource, journalTarget, sourceRole)
+		}
+		if err := m.selectedRoutes.RollbackBypassHandoverRoutes(ctx, intents); err != nil {
+			return fmt.Errorf("resume the fenced route rollback for %q: %w", sourceRole, err)
+		}
 		product, _ := m.product.Role(sourceRole)
 		if err := m.selectedRoutes.Restore(ctx, sourceRole,
 			product.Validation.Families.IPv4.Ready,
@@ -282,9 +533,22 @@ func (m *Manager) resumeBypassHandover(ctx context.Context, sourceRole string) e
 		if err := m.selectedRoutes.ObserveRestoration(ctx, sourceRole); err != nil {
 			return fmt.Errorf("prove the restored bypass rows for %q: %w", sourceRole, err)
 		}
+		if err := m.selectedRoutes.MarkBypassHandoverRolledBack(ctx, intents); err != nil {
+			return fmt.Errorf("record the restored source routes for %q: %w", sourceRole, err)
+		}
+		if err := m.selectedRoutes.VerifyBypassHandoverFinalProof(ctx); err != nil {
+			return fmt.Errorf("recheck rolled-back source routes before journal cleanup: %w", err)
+		}
+		if !outerProfileOperation {
+			if err := m.selectedRoutes.RemoveCompletedBypassHandoverJournal(); err != nil {
+				return fmt.Errorf("retire the completed bypass rollback journal for %q: %w", sourceRole, err)
+			}
+		}
 		generation := m.selectedRoutes.Unfreeze(sourceRole)
 		m.publishSnapshotGeneration(sourceRole, generation)
-		m.finishBypassHandover(sourceRole)
+		if !outerProfileOperation {
+			m.finishBypassHandover(sourceRole)
+		}
 		return nil
 	}
 	// Another role owns the default route now: transfer while the source
@@ -302,9 +566,15 @@ func (m *Manager) resumeBypassHandover(ctx context.Context, sourceRole string) e
 	if !product.Validation.Healthy {
 		return fmt.Errorf("the committed bypass owner %q is not healthy yet: %s", target, product.Validation.Reason)
 	}
-	intents, err := m.selectedRoutes.SnapshotBypassIntents(sourceRole)
+	intents, journalSource, journalTarget, err := m.selectedRoutes.BypassHandoverIntentsFromJournal()
 	if err != nil {
-		return fmt.Errorf("snapshot the source bypass intents for %q: %w", sourceRole, err)
+		return fmt.Errorf("load the durable source bypass intents for %q: %w", sourceRole, err)
+	}
+	if journalSource != sourceRole || journalTarget != target {
+		return fmt.Errorf("the durable bypass handover %q to %q does not match strict owner %q", journalSource, journalTarget, target)
+	}
+	if err := m.selectedRoutes.ParkAndWithdrawBypass(ctx, sourceRole); err != nil {
+		return fmt.Errorf("finish source park/withdraw for %q: %w", sourceRole, err)
 	}
 	if err := m.selectedRoutes.ApplyBypassToOwner(ctx, target, intents); err != nil {
 		return fmt.Errorf("apply the bypass intents to %q: %w", target, err)
@@ -312,7 +582,16 @@ func (m *Manager) resumeBypassHandover(ctx context.Context, sourceRole string) e
 	if err := m.selectedRoutes.CommitBypassHandover(ctx, sourceRole, intents); err != nil {
 		return fmt.Errorf("retire the source parks and records for %q: %w", sourceRole, err)
 	}
-	m.finishBypassHandover(sourceRole)
+	if err := m.selectedRoutes.VerifyBypassHandoverFinalProof(ctx); err != nil {
+		return fmt.Errorf("recheck transferred routes before journal cleanup: %w", err)
+	}
+	if !outerProfileOperation {
+		if err := m.selectedRoutes.RemoveCompletedBypassHandoverJournal(); err != nil {
+			return fmt.Errorf("retire the completed bypass handover journal for %q: %w", sourceRole, err)
+		}
+		m.finishBypassHandover(sourceRole)
+	}
+	m.selectedRoutes.OpenPublication(target)
 	return nil
 }
 
@@ -320,10 +599,23 @@ func (m *Manager) resumeBypassHandover(ctx context.Context, sourceRole string) e
 // clears the fence, the quarantine and bumps the snapshot (PC8B §2.4).
 func (m *Manager) finishBypassHandover(sourceRole string) {
 	m.mu.Lock()
-	delete(m.bypassRecoveryOwners, sourceRole)
-	if len(m.bypassRecoveryOwners) == 0 {
-		m.bypassTransition = bypassTransition{}
-		m.clearPolicyAuthorityAfterProofLocked()
+	transition := m.bypassTransition
+	key := bypassHandoverBlockerKey{
+		SourceRole: sourceRole, OperationID: transition.OperationID, ActivationID: transition.ActivationID,
+	}
+	delete(m.bypassHandoverBlockers, key)
+	stillPending := false
+	for pending := range m.bypassHandoverBlockers {
+		if pending.SourceRole == sourceRole {
+			stillPending = true
+			break
+		}
+	}
+	if !stillPending {
+		delete(m.bypassRecoveryOwners, sourceRole)
+	}
+	if len(m.bypassRecoveryOwners) == 0 && len(m.bypassHandoverBlockers) == 0 {
+		m.clearBypassTransitionLocked()
 	}
 	m.bumpLocked()
 	m.mu.Unlock()
@@ -342,7 +634,11 @@ func (m *Manager) publishSnapshotGeneration(role string, generation uint64) {
 	}, product.Parking, product.Validation)
 }
 
-func (d *recoveryDriver) ApplyEndpoint(ctx context.Context, role string) error {
+func (d *recoveryDriver) ApplyEndpoint(ctx context.Context, role string) (retErr error) {
+	var attemptEpoch uint64
+	defer func() {
+		recoveryTrace("endpoint-apply-result role=%q epoch=%d error=%v", role, attemptEpoch, retErr)
+	}()
 	if d.services.Routes == nil {
 		return nil
 	}
@@ -353,10 +649,21 @@ func (d *recoveryDriver) ApplyEndpoint(ctx context.Context, role string) error {
 	if r.cfg == nil {
 		return fmt.Errorf("role %q has no config", role)
 	}
-	underlay := d.manager.currentUnderlay()
+	underlay, ok := core.RecoveryAttemptUnderlay(ctx)
+	if !ok {
+		underlay = d.manager.currentUnderlay()
+	}
+	attemptEpoch = underlay.Epoch
+	recoveryTrace("endpoint-apply-start role=%q epoch=%d underlay=%+v", role, attemptEpoch, underlay)
+	if !d.manager.recoveryUnderlayEpochCurrent(underlay.Epoch) {
+		return core.ErrUnderlayChanged
+	}
 	policy := r.cfg.EffectiveEndpointPolicy()
 	if policy.Zone == "" || policy.Priority == 0 {
 		return fmt.Errorf("role %q has no endpoint policy zone/priority", role)
+	}
+	if policy.Priority >= 32766 {
+		return fmt.Errorf("endpoint rule priority must precede main rule 32766")
 	}
 	endpointManager := d.endpointManager(role)
 	configured, err := r.cfg.ResolveTransportEndpoints(ctx)
@@ -382,12 +689,22 @@ func (d *recoveryDriver) ApplyEndpoint(ctx context.Context, role string) error {
 		if path == nil || path.IfIndex <= 0 {
 			return fmt.Errorf("%w: no physical path for endpoint %s", core.ErrUnderlayPathUnavailable, address)
 		}
-		policy.Routes = append(policy.Routes, endpoint.Route{Prefix: prefix, Gateway: path.Gateway, IfIndex: path.IfIndex, Metric: 1})
+		lookup, err := socketLookupForEndpoint(address, configured, endpointProcessUID())
+		if err != nil {
+			return fmt.Errorf("prepare endpoint route lookup for %q: %w", role, err)
+		}
+		policy.Routes = append(policy.Routes, endpoint.Route{Prefix: prefix, Gateway: path.Gateway, IfIndex: path.IfIndex, Metric: 1, Lookup: &lookup})
 	}
 	if err := d.services.Routes.ReconcileEndpointPolicy(ctx, policy); err != nil {
 		return err
 	}
+	recoveryTrace("endpoint-apply-reconciled role=%q epoch=%d endpoint_state=%+v policy_routes=%+v", role, attemptEpoch, state, policy.Routes)
 	_ = d.manager.product.UpdateRoleResources(role, state, product.Publication, product.Parking, product.Validation)
+	if proof, ok := managedProcessExitQuiesceProofFromContext(ctx); ok {
+		if err := d.manager.recordManagedRecoveryReplacementMilestone(role, proof, managedRecoveryEndpointApplied); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -398,13 +715,29 @@ func (d *recoveryDriver) ReloadConfig(ctx context.Context, role string) error {
 	return d.manager.replaceRoleProcessForConfigReload(ctx, role)
 }
 
-func (d *recoveryDriver) StartTransport(ctx context.Context, role string) error {
+func (d *recoveryDriver) StartTransport(ctx context.Context, role string) (retErr error) {
+	var attemptEpoch uint64
+	defer func() {
+		recoveryTrace("transport-start-result role=%q epoch=%d error=%v", role, attemptEpoch, retErr)
+	}()
 	r, _, err := d.role(role)
 	if err != nil {
 		return err
 	}
-	underlay := d.manager.currentUnderlay()
+	underlay, ok := core.RecoveryAttemptUnderlay(ctx)
+	if !ok {
+		underlay = d.manager.currentUnderlay()
+	}
+	attemptEpoch = underlay.Epoch
+	if !d.manager.recoveryUnderlayEpochCurrent(underlay.Epoch) {
+		return core.ErrUnderlayChanged
+	}
+	if d.services.Routes != nil {
+		kernel, snapshotErr := d.services.Routes.Snapshot(ctx)
+		recoveryTrace("transport-preflight-routes role=%q epoch=%d routes=%+v rules=%+v snapshot_error=%v", role, attemptEpoch, kernel.Routes, kernel.Rules, snapshotErr)
+	}
 	binding := bindingFromUnderlay(underlay)
+	recoveryTrace("transport-start-call role=%q epoch=%d binding=%+v", role, attemptEpoch, binding)
 	response, callErr := d.callToadResponse(ctx, role, toadctl.Request{Version: toadctl.ProtocolVersion, Method: "RestartTransport", Binding: &binding})
 	if callErr == nil && response.OK {
 		return nil
@@ -438,6 +771,16 @@ func (d *recoveryDriver) Publish(ctx context.Context, role string) error {
 	if r.observed.Interface.Name == "" || r.observed.Interface.IfIndex <= 0 {
 		return fmt.Errorf("role %q has no validated interface", role)
 	}
+	managedSelected := d.managedSelected(role)
+	deferAdmission := false
+	publicationGeneration := uint64(0)
+	if managedSelected {
+		var err error
+		deferAdmission, publicationGeneration, err = d.freezeConnectAllPromotionAdmission(ctx, role)
+		if err != nil {
+			return err
+		}
+	}
 	if !d.managedSelected(role) {
 		if err := d.captureOwnershipBaseline(ctx, role, r); err != nil {
 			return err
@@ -449,17 +792,56 @@ func (d *recoveryDriver) Publish(ctx context.Context, role string) error {
 	}
 	product, _ := d.manager.product.Role(role)
 	publicationState := leshy.PublicationState{Published: true, Zone: publication.Zone, Interface: publication.Interface, Families: product.Validation.Families}
-	if d.managedSelected(role) {
+	if managedSelected {
 		// AUD3 (2026-11-16 post-e7ec9c2 audit §4.3): open the selected
 		// admission only after the publication file succeeded — a small
 		// fail-closed window (Ensure denied while frozen) is preferred over
 		// accepting routes for a publication that failed to appear. The
 		// opening keeps the invalidation generation, so a republish after a
 		// departure never re-uses a generation Leshy has not seen change.
-		publicationState.Generation = d.manager.selectedRoutes.OpenPublication(role)
+		if deferAdmission {
+			publicationState.Generation = publicationGeneration
+		} else {
+			publicationState.Generation = d.manager.selectedRoutes.OpenPublication(role)
+		}
 	}
 	_ = d.manager.product.UpdateRoleResources(role, product.Endpoint, publicationState, product.Parking, product.Validation)
 	return nil
+}
+
+func (d *recoveryDriver) freezeConnectAllPromotionAdmission(ctx context.Context, role string) (bool, uint64, error) {
+	d.manager.mu.Lock()
+	stateDir := d.manager.stateDir
+	composition := d.manager.compositionTransition
+	transition := d.manager.bypassTransition
+	transitionEpoch := d.manager.bypassTransitionEpoch
+	activationID := d.manager.managedActivationID
+	modeGeneration := d.manager.modeGeneration
+	selectedRoutes := d.manager.selectedRoutes
+	d.manager.mu.Unlock()
+	if stateDir == "" {
+		return false, 0, nil
+	}
+	journal, exists, err := ReadProfileSwitchJournal(stateDir)
+	if err != nil {
+		return false, 0, fmt.Errorf("read ConnectAll journal before publishing the target zone: %w", err)
+	}
+	if !exists || journal.Intent != ProfileSwitchIntentConnectAll ||
+		journal.Phase != ProfileSwitchBypassCommitted || journal.ToDefault != role {
+		return false, 0, nil
+	}
+	if !isDirectOwnerConnectRoleJournal(journal) || !d.manager.directOwnerConnectAllTargetMatches(journal) ||
+		!directOwnerConnectRoleFenceMatches(journal, composition, transition, transitionEpoch, activationID, true, bypassTransitionIdentity{}) ||
+		composition.Intent != ProfileSwitchIntentConnectAll ||
+		composition.StagedRole != "" && composition.StagedRole != role ||
+		activationID == "" || modeGeneration == 0 || selectedRoutes == nil {
+		return false, 0, fmt.Errorf("the ConnectAll promotion journal or admission fence does not own zone publication for %q", role)
+	}
+	_, generation, err := selectedRoutes.Freeze(ctx, role)
+	if err != nil {
+		return false, 0, fmt.Errorf("freeze selected-route admission before ConnectAll zone publication: %w", err)
+	}
+	return true, generation, nil
 }
 
 func (d *recoveryDriver) ResyncLeshy(ctx context.Context, role string) error {
@@ -776,7 +1158,15 @@ func (d *recoveryDriver) WithdrawSelected(ctx context.Context, role string) erro
 	if !d.managedSelected(role) {
 		return nil
 	}
-	return d.withdrawRegistered(ctx, role)
+	if err := d.withdrawRegistered(ctx, role); err != nil {
+		return err
+	}
+	if proof, ok := managedProcessExitQuiesceProofFromContext(ctx); ok {
+		if err := d.manager.recordManagedRecoveryReplacementMilestone(role, proof, managedRecoverySelectedWithdrawn); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // FreezeSelected closes the managed selected-route surface and captures the
@@ -847,10 +1237,18 @@ func (d *recoveryDriver) observeRegisteredRestoration(ctx context.Context, role 
 	state := d.manager.selectedRoutes.ParkingState(role)
 	product, _ := d.manager.product.Role(role)
 	_ = d.manager.product.UpdateRoleResources(role, product.Endpoint, product.Publication, state, product.Validation)
-	if errors.Is(err, parking.ErrRoutesStillParked) {
+	if err != nil {
 		return err
 	}
-	return err
+	d.manager.mu.Lock()
+	reconciler := d.manager.selectedRoutes.reconciler
+	d.manager.mu.Unlock()
+	if reconciler != nil {
+		if err := reconciler.auditAfterStartupRestore(ctx, role); err != nil {
+			return fmt.Errorf("verify selected routes after managed restoration: %w", err)
+		}
+	}
+	return nil
 }
 
 // UnfreezeSelected re-opens the role under a new route generation, always
@@ -858,6 +1256,16 @@ func (d *recoveryDriver) observeRegisteredRestoration(ctx context.Context, role 
 func (d *recoveryDriver) UnfreezeSelected(ctx context.Context, role string) error {
 	if !d.managedSelected(role) {
 		return nil
+	}
+	underlay, hasAttemptUnderlay := core.RecoveryAttemptUnderlay(ctx)
+	d.manager.mu.Lock()
+	if hasAttemptUnderlay {
+		current, exists := d.manager.roles[role]
+		if d.manager.underlay.Epoch != underlay.Epoch ||
+			(exists && current.recoveryPendingEpoch > underlay.Epoch) {
+			d.manager.mu.Unlock()
+			return core.ErrUnderlayChanged
+		}
 	}
 	generation := d.manager.selectedRoutes.Unfreeze(role)
 	product, _ := d.manager.product.Role(role)
@@ -868,20 +1276,19 @@ func (d *recoveryDriver) UnfreezeSelected(ctx context.Context, role string) erro
 		Generation: generation,
 		Families:   product.Validation.Families,
 	}, product.Parking, product.Validation)
+	d.manager.mu.Unlock()
 	return nil
 }
 
-// releaseManagedSelected retires the role's managed selected-route surface on
-// an explicit disconnect or profile departure (AUD3, 2026-11-16 post-e7ec9c2
-// audit §4.3): RetirePublication drains the in-flight ensures, retires the
-// exact role/zone records, advances the invalidation generation once and
-// leaves the selected admission frozen until a successful republish opens it
-// again. The publication snapshot keeps the zone and the advanced generation
-// while unpublished, which is what pinned Leshy needs to dirty its stale
-// Verified key. On a retirement failure the selected admission stays frozen
-// and the previous publication snapshot is kept — never publish
-// PublicationState{} for a managed withdrawal.
-func (d *recoveryDriver) releaseManagedSelected(ctx context.Context, role string) []error {
+// releaseManagedSelected retires all managed selected-route ownership for one
+// role on an explicit disconnect or profile departure, including synthetic
+// zones such as bypass. The role-wide retirement drains in-flight ensures,
+// advances its invalidation generation once and leaves selected admission
+// frozen. The role's publication snapshot keeps its configured zone and the
+// advanced generation while unpublished, which is what pinned Leshy needs to
+// dirty its stale Verified key. On failure the previous publication snapshot
+// is kept — never publish PublicationState{} for a managed withdrawal.
+func (d *recoveryDriver) releaseManagedSelected(ctx context.Context, role string, preserveEmptyCheckpoint bool) []error {
 	var errs []error
 	r, _, err := d.role(role)
 	if err != nil {
@@ -891,12 +1298,41 @@ func (d *recoveryDriver) releaseManagedSelected(ctx context.Context, role string
 	if zone == "" {
 		return []error{fmt.Errorf("role %q has no Leshy zone to retire", role)}
 	}
-	generation, err := d.manager.selectedRoutes.RetirePublication(ctx, role, zone)
+	generation, checkpointWriteDeferred, err := d.manager.selectedRoutes.RetireRoleOwnership(ctx, role)
 	if err != nil {
 		// Fail-closed: the admission stays frozen and the snapshot keeps the
 		// previous identity, so no consumer can read this as a clean release.
-		errs = append(errs, fmt.Errorf("retire the managed publication for %q: %w", role, err))
+		errs = append(errs, fmt.Errorf("retire managed routes for %q: %w", role, err))
 		return errs
+	}
+	if len(d.manager.selectedRoutes.RegistrySnapshot(role)) != 0 {
+		return []error{fmt.Errorf("selected-route ownership remains for %q after retirement", role)}
+	}
+	if r.cfg != nil {
+		policy := r.cfg.EffectiveEndpointPolicy()
+		if policy.Valid() {
+			if d.services.Routes == nil {
+				return []error{fmt.Errorf("route manager is unavailable while removing endpoint policy for %q", role)}
+			}
+			if err := d.services.Routes.RemoveEndpointPolicy(ctx, policy); err != nil {
+				return []error{fmt.Errorf("remove endpoint policy for %q: %w", role, err)}
+			}
+		}
+	}
+	if d.services.Leshy == nil {
+		return []error{fmt.Errorf("Leshy bridge is unavailable while retiring publication for %q", role)}
+	}
+	if err := d.services.Leshy.Withdraw(ctx, zone); err != nil {
+		return []error{fmt.Errorf("withdraw Leshy publication for %q: %w", role, err)}
+	}
+	// An all-off DisconnectAll keeps the empty activation-fenced checkpoint as
+	// the durable witness for a later ConnectAll. When a drain receipt guards
+	// the file, the journaled cleanup plan advances it to its terminal empty
+	// generation; ordinary disconnect and graceful shutdown retire it.
+	if !checkpointWriteDeferred && !preserveEmptyCheckpoint {
+		if err := d.manager.selectedRoutes.RemoveEmptyCheckpoint(role); err != nil {
+			return []error{err}
+		}
 	}
 	product, _ := d.manager.product.Role(role)
 	_ = d.manager.product.UpdateRoleResources(role, product.Endpoint, leshy.PublicationState{

@@ -159,6 +159,38 @@ openconnect_binary = ""
 	return path
 }
 
+func writeConfigWithZone(t *testing.T, dir, name, proto, zone string) string {
+	t.Helper()
+	path := writeConfig(t, dir, name, proto)
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := strings.Replace(string(content), "protocol =", "leshy_zone = "+tomlString(zone)+"\nprotocol =", 1)
+	if updated == string(content) {
+		t.Fatalf("config %s has no top-level protocol field", path)
+	}
+	if err := os.WriteFile(path, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func isolateManagerRuntime(t *testing.T, manager *Manager, root string) {
+	t.Helper()
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:      filepath.Join(root, "leshy", "config.toml"),
+		RoutingDir:       filepath.Join(root, "leshy", "domains"),
+		BypassConfig:     filepath.Join(root, "leshy", "bypass.conf"),
+		LeshyPublication: filepath.Join(root, "pub"),
+		RoleStateRoot:    filepath.Join(root, "state", "toads"),
+		SecretsDir:       filepath.Join(root, "secrets"),
+	}); err != nil {
+		t.Fatalf("set isolated runtime paths: %v", err)
+	}
+	manager.SetLeshyReloadHook(func(context.Context) error { return nil })
+}
+
 // testWaitBudget is how long the polling helpers in this package give a
 // supervisor transition before a test fails. The budget used to be 1s (500ms
 // for two helpers), which flaked on loaded CI runners; 5s flaked on the
@@ -573,6 +605,169 @@ func (d *stableTransportPendingDriver) Steps() []core.RecoveryStep {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]core.RecoveryStep(nil), d.steps...)
+}
+
+type startupSelectedRestoreDriver struct {
+	*stableTransportPendingDriver
+	manager    *Manager
+	restoreErr error
+	mu         sync.Mutex
+	restored   bool
+}
+
+func (d *startupSelectedRestoreDriver) RestoreSelected(ctx context.Context, role string) error {
+	d.record(core.RecoveryRestoreSelected)
+	if d.restoreErr != nil {
+		return d.restoreErr
+	}
+	d.mu.Lock()
+	d.restored = true
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *startupSelectedRestoreDriver) ObserveRestoration(ctx context.Context, role string) error {
+	d.record(core.RecoveryObserveRestore)
+	d.mu.Lock()
+	restored := d.restored
+	d.mu.Unlock()
+	if !restored {
+		return errors.New("selected routes are still parked")
+	}
+	productRole, ok := d.manager.product.Role(role)
+	if !ok {
+		return fmt.Errorf("unknown product role %q", role)
+	}
+	parkingState := productRole.Parking
+	parkingState.Active = false
+	if !d.manager.product.UpdateRoleResources(role, productRole.Endpoint, productRole.Publication, parkingState, productRole.Validation) {
+		return fmt.Errorf("could not retire selected-route park for %q", role)
+	}
+	return nil
+}
+
+func TestStartupValidationRestoresInheritedSelectedRoutesBeforeObserve(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		restoreErr error
+		wantSteps  []core.RecoveryStep
+		wantReady  bool
+	}{
+		{
+			name: "restore before park proof",
+			wantSteps: []core.RecoveryStep{
+				core.RecoveryObserveRoutes,
+				core.RecoveryApplyEndpoint,
+				core.RecoveryPublish,
+				core.RecoveryResyncLeshy,
+				core.RecoveryRestoreSelected,
+				core.RecoveryObserveRestore,
+			},
+			wantReady: true,
+		},
+		{
+			name:       "restore failure keeps park",
+			restoreErr: core.ErrValidationPending,
+			wantSteps: []core.RecoveryStep{
+				core.RecoveryObserveRoutes,
+				core.RecoveryApplyEndpoint,
+				core.RecoveryPublish,
+				core.RecoveryResyncLeshy,
+				core.RecoveryRestoreSelected,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := shortSocketDir(t)
+			socket := filepath.Join(dir, "toad.sock")
+			manager, err := NewManager([]string{writeConfig(t, dir, "one", "openconnect")}, &fakeLauncher{}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager.monitorCancel()
+			defer manager.Close()
+
+			manager.mu.Lock()
+			manager.suspended = true
+			manager.mu.Unlock()
+			manager.applyUnderlayChange(netstate.Change{
+				Snapshot: netstate.Snapshot{Epoch: 1, IPv4: &netstate.Path{Family: 4, IfIndex: 2, Interface: "eth0"}},
+				Reason:   netstate.ChangeInitial,
+			})
+
+			process := &fakeProcess{done: make(chan error, 1)}
+			manager.mu.Lock()
+			manager.suspended = false
+			manager.roles["one"].enabled = true
+			manager.roles["one"].process = process
+			manager.roles["one"].controlSocket = socket
+			manager.mu.Unlock()
+			if err := manager.product.SetRoleDesired(context.Background(), "one", true); err != nil {
+				t.Fatal(err)
+			}
+
+			snapshot := toadctl.Snapshot{
+				Generation: 10, Revision: 1, State: "online", RouteReady: true,
+				InterfaceName: "kkone", IfIndex: 7, MTU: 1380,
+				Addresses: []string{"10.0.0.1/24"},
+			}
+			handler := &gatedValidationHandler{snapshot: snapshot}
+			handler.SetHealthy()
+			serverCtx, serverCancel := context.WithCancel(context.Background())
+			defer serverCancel()
+			go func() { _ = (toadctl.Server{Socket: socket, Handler: handler}).Serve(serverCtx) }()
+			waitForStubServer(t, socket)
+			if live, accepted := manager.observeToadSnapshotForProcess("one", process, snapshot); !live || !accepted {
+				t.Fatalf("ready snapshot rejected: live=%v accepted=%v", live, accepted)
+			}
+
+			productRole, ok := manager.product.Role("one")
+			if !ok {
+				t.Fatal("product role is missing")
+			}
+			parked := productRole.Parking
+			parked.Active = true
+			if !manager.product.UpdateRoleResources("one", productRole.Endpoint, productRole.Publication, parked, productRole.Validation) {
+				t.Fatal("could not install inherited park in product fixture")
+			}
+
+			driver := &startupSelectedRestoreDriver{
+				stableTransportPendingDriver: &stableTransportPendingDriver{},
+				manager:                      manager,
+				restoreErr:                   tc.restoreErr,
+			}
+			manager.SetRecoveryDriver(driver)
+			manager.SetAutomaticRecovery(true)
+			manager.scheduleValidation("one", process)
+
+			deadline := time.Now().Add(testWaitBudget)
+			for time.Now().Before(deadline) {
+				current, exists := manager.product.Role("one")
+				if exists && tc.wantReady && current.State == core.RoleReady && !current.Parking.Active {
+					break
+				}
+				if exists && !tc.wantReady && current.State == core.RoleRecovering && current.Parking.Active &&
+					reflect.DeepEqual(driver.Steps(), tc.wantSteps) {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			current, exists := manager.product.Role("one")
+			if !exists {
+				t.Fatal("product role disappeared")
+			}
+			if tc.wantReady && (current.State != core.RoleReady || current.Parking.Active) {
+				t.Fatalf("startup restore did not reach Ready with parks retired: state=%s parking=%#v", current.State, current.Parking)
+			}
+			if !tc.wantReady && (current.State != core.RoleRecovering || !current.Parking.Active) {
+				t.Fatalf("restore failure did not preserve fail-closed state: state=%s parking=%#v", current.State, current.Parking)
+			}
+			if got := driver.Steps(); !reflect.DeepEqual(got, tc.wantSteps) {
+				t.Fatalf("startup recovery steps=%v want %v", got, tc.wantSteps)
+			}
+		})
+	}
 }
 
 func TestStableTransportPendingValidationDoesNotRestartTwice(t *testing.T) {
@@ -1196,6 +1391,7 @@ func TestRoleStartAppliesEndpointBeforeLaunchingTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	defer manager.Close()
 	manager.monitorCancel()
 	manager.SetRecoveryDriver(driver)
@@ -1221,6 +1417,7 @@ func TestRoleStartDefersTransportUntilEndpointPrerequisitesRecover(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	defer manager.Close()
 	manager.monitorCancel()
 	manager.SetRecoveryDriver(driver)
@@ -1453,6 +1650,7 @@ func TestManagerControlsRolesIndependently(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	if err := manager.ConnectRole(context.Background(), "first"); err != nil {
 		t.Fatal(err)
 	}
@@ -1491,6 +1689,7 @@ func TestStartFailureIsReportedInSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	if err := manager.ConnectRole(context.Background(), "one"); err == nil {
 		t.Fatal("expected start error")
 	}
@@ -1547,6 +1746,7 @@ func TestDesiredVsObservedState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	// Initially disabled, observed stopped
 	snap := manager.Snapshot()
 	if len(snap.Roles) != 1 {
@@ -1608,6 +1808,7 @@ func TestAvailableActions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	// disabled, stopped -> connect
 	snap := manager.Snapshot()
 	r := &snap.Roles[0]
@@ -1747,6 +1948,7 @@ func TestSetActiveProfileSwitchesRoles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 
 	// All roles are in the implicit "default" profile, so all start disabled.
 	// Switch to "work": work and both should become enabled; home disabled.
@@ -1854,6 +2056,7 @@ func TestRestoreDesiredStateFallsBackFromUnknownProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	err = manager.RestoreDesiredState(context.Background(), PersistedDesiredState{
 		ActiveProfile: "gone",
 		Roles:         map[string]bool{"work": true},
@@ -1950,6 +2153,7 @@ func TestRevisionMonotonicity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	rev1 := manager.Snapshot().Revision
 	if err := manager.ConnectRole(context.Background(), "test"); err != nil {
 		t.Fatal(err)
@@ -2008,6 +2212,7 @@ func TestUnsupervisedToadExitIsRestarted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.SetAutomaticRecovery(true)
 	if err := manager.ConnectRole(context.Background(), "one"); err != nil {
 		t.Fatal(err)
@@ -2052,6 +2257,7 @@ func TestRetryRoleRestartsDesiredRoleWithoutProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	if err := manager.ConnectRole(context.Background(), "one"); err != nil {
 		t.Fatal(err)
 	}
@@ -2087,6 +2293,7 @@ func TestFullRestartLaunchesProcessWhenNoneRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	if err := manager.ConnectRole(context.Background(), "one"); err != nil {
 		t.Fatal(err)
 	}
@@ -2115,6 +2322,7 @@ func TestSnapshotReportsScheduledRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.SetAutomaticRecovery(true)
 	if err := manager.ConnectRole(context.Background(), "one"); err != nil {
 		t.Fatal(err)
@@ -2219,6 +2427,7 @@ func TestSubscribeStreamsOnlyNewerRevisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	server, client := net.Pipe()
@@ -2331,6 +2540,7 @@ func TestCoreIPCControlsThreeToadsEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = Serve(ctx, socket, manager) }()
@@ -2452,6 +2662,7 @@ func TestCoreIPCUsesFakeToadBinaryWithoutNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	defer manager.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -4006,7 +4217,7 @@ func TestRestartHandoffDeadlineReDrivesRecovery(t *testing.T) {
 
 	manager.watchRestartHandoff(
 		&routeTargetRecoveryDriver{},
-		"one", productRole.Operation, epoch)
+		"one", productRole.Operation, epoch, 0)
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -4036,6 +4247,7 @@ func TestConnectAllRespectsActiveProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.monitorCancel()
 	defer manager.Close()
 
@@ -4067,6 +4279,39 @@ func TestConnectAllRespectsActiveProfile(t *testing.T) {
 		if r.DesiredEnabled != want {
 			t.Fatalf("ConnectAll broke profile boundary: role %s desired=%v, want %v", r.ID, r.DesiredEnabled, want)
 		}
+	}
+}
+
+func TestConnectAllStartsDesiredRolesFromAllOffTransition(t *testing.T) {
+	dir := t.TempDir()
+	path := writeConfig(t, dir, "one", "openconnect")
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content = append([]byte("profiles = [\"default\"]\n"), content...)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	launcher := &fakeLauncher{}
+	manager, err := NewManager([]string{path}, launcher, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolateManagerRuntime(t, manager, dir)
+	manager.monitorCancel()
+	defer manager.Close()
+
+	if err := manager.ConnectAll(context.Background()); err != nil {
+		t.Fatalf("ConnectAll: %v", err)
+	}
+
+	launcher.startMu.Lock()
+	started := append([]string(nil), launcher.started...)
+	launcher.startMu.Unlock()
+	if len(started) != 1 || started[0] != path {
+		t.Fatalf("ConnectAll launched %v, want the default-profile role %q", started, path)
 	}
 }
 

@@ -33,6 +33,17 @@ func newProfileTestManager(t *testing.T, launcher Launcher, roleNames ...string)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:      filepath.Join(dir, "leshy", "config.toml"),
+		RoutingDir:       filepath.Join(dir, "leshy", "domains"),
+		BypassConfig:     filepath.Join(dir, "leshy", "bypass.conf"),
+		LeshyPublication: filepath.Join(dir, "leshy", "publication"),
+		RoleStateRoot:    filepath.Join(dir, "state", "toads"),
+		SecretsDir:       filepath.Join(dir, "secrets"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetLeshyReloadHook(func(context.Context) error { return nil })
 	t.Cleanup(func() { _ = manager.Close() })
 	return manager
 }
@@ -236,8 +247,12 @@ func (l *blockingLauncher) liveProcesses(role string) int {
 // profile switch holds the composition transition token, every other policy
 // mutation is refused instead of interleaving with the staged target.
 func isSwitchInProgress(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "profile switch") &&
-		strings.Contains(err.Error(), "in progress")
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return (strings.Contains(message, "profile switch") && strings.Contains(message, "in progress")) ||
+		strings.Contains(message, "a different profile-composition transition is active")
 }
 
 func waitFor(t *testing.T, what string, condition func() bool) {

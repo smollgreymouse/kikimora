@@ -8,7 +8,9 @@
 #include <QImage>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QSettings>
 #include <QTest>
+#include <QTemporaryDir>
 
 // U10 §13.3 (docs/desktop-ui-executor-coverage-plan-2026-11-11.md): deterministic
 // FakeCore screenshots in the pinned Linux lane.
@@ -153,14 +155,21 @@ private slots:
     void init();
     void cleanup();
 
+    void capturesEveryNamedState_data();
     void capturesEveryNamedState();
 
 private:
     void captureOne(const Capture &capture);
+    QTemporaryDir m_settingsDir;
 };
 
 void VisualStateTest::initTestCase()
 {
+    QVERIFY2(m_settingsDir.isValid(), "cannot allocate isolated visual-test settings");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_settingsDir.path());
+    qApp->setOrganizationName(QStringLiteral("KikimoraVisualStateTest"));
+    qApp->setApplicationName(QStringLiteral("visual-state-test"));
     UiTest::ensureProductionBootstrap();
     UiTest::QmlWarningGuard::instance().install();
     QDir().mkpath(goldenDir());
@@ -222,8 +231,8 @@ void VisualStateTest::captureOne(const Capture &capture)
 
     if (!QFileInfo::exists(path)) {
         QFAIL(qPrintable(QStringLiteral(
-            "no reference image at %1 - run once with KIKIMORA_UI_CAPTURE_GOLDEN=1 on the "
-            "pinned lane (Qt 6.8.3) to bless it").arg(path)));
+            "no reference image at %1 - run once with KIKIMORA_UI_CAPTURE_GOLDEN=1 on this Qt lane "
+            "to create its references").arg(path)));
     }
     const QImage expected(path);
     QVERIFY2(!expected.isNull(), qPrintable(QStringLiteral("cannot read %1").arg(path)));
@@ -234,11 +243,22 @@ void VisualStateTest::captureOne(const Capture &capture)
                                    .arg(QString::fromLatin1(capture.name), reason)));
 }
 
+// Keep captures in separate QtTest invocations. A failure in one capture (for
+// example, a missing version-specific golden) resolves that test row, and
+// QtTest then stops QTRY_* waits made by later iterations of a shared slot.
+void VisualStateTest::capturesEveryNamedState_data()
+{
+    QTest::addColumn<int>("captureIndex");
+    constexpr int captureCount = static_cast<int>(sizeof(kCaptures) / sizeof(kCaptures[0]));
+    for (int i = 0; i < captureCount; ++i) {
+        QTest::newRow(kCaptures[i].name) << i;
+    }
+}
+
 void VisualStateTest::capturesEveryNamedState()
 {
-    for (const Capture &capture : kCaptures) {
-        captureOne(capture);
-    }
+    QFETCH(int, captureIndex);
+    captureOne(kCaptures[captureIndex]);
 }
 
 QTEST_MAIN(VisualStateTest)

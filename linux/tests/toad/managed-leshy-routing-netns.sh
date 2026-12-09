@@ -27,6 +27,15 @@
 #       [--suite hosted|full]
 set -Eeuo pipefail
 
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "must run as root: sudo $0" >&2
+    exit 1
+fi
+if [[ "${KK_MANAGED_ROUTING_PRIVATE_MOUNT_NS:-}" != "1" ]]; then
+    exec unshare --mount --propagation private \
+        env KK_MANAGED_ROUTING_PRIVATE_MOUNT_NS=1 bash "$(readlink -f "${BASH_SOURCE[0]}")" "$@"
+fi
+
 CORE=""
 CORE_FAILPOINTS=""
 READY_TOAD=""
@@ -58,9 +67,18 @@ done
 if [[ -n "$CORE_FAILPOINTS" ]]; then
     [[ "$CORE_FAILPOINTS" = /* && -x "$CORE_FAILPOINTS" ]] || { echo "binary must be an absolute executable path: $CORE_FAILPOINTS" >&2; exit 2; }
 fi
+if [[ "$SUITE" == "full" ]]; then
+    # The tagged core must own the live state directory throughout the recovery
+    # barriers. Keep its barrier hook disarmed until rows 12-13 explicitly arm it.
+    CORE="$CORE_FAILPOINTS"
+fi
 
 NS="kk-leshy-routing-$$"
 ROOT="/run/kk-managed-routing"
+DIAGNOSTICS="/dev/shm/kikimora-r8a-current-diagnostics"
+ISOLATED_LESY_DIR="$ROOT/system-leshy"
+ISOLATED_RUNTIME_DIR="$ROOT/system-runtime"
+PRODUCT_RUNTIME_DIR="/run/kikimora"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FIXTURES="$SCRIPT_DIR/fixtures"
 SOCKET="$ROOT/core.sock"
@@ -75,6 +93,14 @@ SELECTED_V6="2001:db8:dead::10"
 CORE_PID=""
 LESHY_PID=""
 STUB_PID=""
+CORE_SERVICE_WAS_ACTIVE=0
+LESHY_SERVICE_WAS_ACTIVE=0
+DNS_SERVICE_WAS_ACTIVE=0
+PRODUCT_KIKIMORA_DIR_CREATED=0
+PRODUCT_LESYH_DIR_CREATED=0
+PRODUCT_LESYH_MOUNTED=0
+PRODUCT_RUNTIME_DIR_CREATED=0
+PRODUCT_RUNTIME_MOUNTED=0
 
 note() { echo "== $*"; }
 pass() { echo "PASS: $*"; }
@@ -97,39 +123,72 @@ print_diagnostics() {
 }
 
 cleanup() {
+    local cleanup_failed=0
     if [[ -n "${CORE_PID:-}" ]]; then kill "$CORE_PID" 2>/dev/null || true; fi
     if [[ -n "${LESHY_PID:-}" ]]; then kill "$LESHY_PID" 2>/dev/null || true; fi
     if [[ -n "${STUB_PID:-}" ]]; then kill "$STUB_PID" 2>/dev/null || true; fi
+    if [[ -n "${CORE_PID:-}" ]]; then wait "$CORE_PID" 2>/dev/null || true; fi
+    if [[ -n "${LESHY_PID:-}" ]]; then wait "$LESHY_PID" 2>/dev/null || true; fi
+    if [[ -n "${STUB_PID:-}" ]]; then wait "$STUB_PID" 2>/dev/null || true; fi
     ip netns del "$NS" >/dev/null 2>&1 || true
-    if [[ -n "$LESHY_SERVICE_WAS_ACTIVE" ]]; then
-        systemctl start leshy >/dev/null 2>&1 || true
+    if [[ "$PRODUCT_RUNTIME_MOUNTED" -eq 1 ]]; then
+        umount "$PRODUCT_RUNTIME_DIR" || cleanup_failed=1
     fi
+    if [[ "$PRODUCT_RUNTIME_DIR_CREATED" -eq 1 ]]; then
+        rmdir "$PRODUCT_RUNTIME_DIR" || cleanup_failed=1
+    fi
+    if [[ "$PRODUCT_LESYH_MOUNTED" -eq 1 ]]; then
+        umount /etc/kikimora/leshy || cleanup_failed=1
+    fi
+    if [[ "$PRODUCT_LESYH_DIR_CREATED" -eq 1 ]]; then
+        rmdir /etc/kikimora/leshy || cleanup_failed=1
+    fi
+    if [[ "$PRODUCT_KIKIMORA_DIR_CREATED" -eq 1 ]]; then
+        rmdir /etc/kikimora || cleanup_failed=1
+    fi
+    if [[ "$CORE_SERVICE_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl is-active --quiet kikimora-core.service || cleanup_failed=1
+    fi
+    if [[ "$LESHY_SERVICE_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl is-active --quiet leshy.service || cleanup_failed=1
+    fi
+    if [[ "$DNS_SERVICE_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl is-active --quiet kikimora-leshy-dns.service || cleanup_failed=1
+    fi
+    if [[ "$cleanup_failed" -ne 0 ]]; then
+        echo "FAIL: fixture cleanup or installed service-state verification failed" >&2
+    fi
+    return "$cleanup_failed"
 }
 on_exit() {
-    rc=$?
+    local rc=$?
     if [[ $rc -ne 0 ]]; then print_diagnostics; fi
-    cleanup
+    cleanup || rc=1
     exit "$rc"
 }
 trap on_exit EXIT
 
-# Preflight (§21 preflight contract): kill only fixture-owned leftovers from
-# a previous crashed run — a Leshy started on the harness's generated config,
-# a core using the harness's state root — and remove stale harness namespaces.
-# Installed product state and unrelated processes are never touched.
-pkill -f "leshy /etc/kikimora/leshy/config.toml" 2>/dev/null || true
+# Capture installed service activity for a post-test invariant. The fixture
+# uses private configuration and runtime mounts and never stops or reloads
+# these services.
+if systemctl is-active --quiet kikimora-core.service; then
+    CORE_SERVICE_WAS_ACTIVE=1
+fi
+if systemctl is-active --quiet leshy.service; then
+    LESHY_SERVICE_WAS_ACTIVE=1
+fi
+if systemctl is-active --quiet kikimora-leshy-dns.service; then
+    DNS_SERVICE_WAS_ACTIVE=1
+fi
+
+# Kill only fixture-owned leftovers under this harness's private runtime root,
+# then remove stale harness namespaces. The private mount namespace below
+# prevents fixture configuration or lock files from replacing/contending with
+# installed product state.
 pkill -f "$ROOT" 2>/dev/null || true
 for stale_ns in $(ip netns list 2>/dev/null | awk '{print $1}' | grep '^kk-leshy-routing-' || true); do
     ip netns del "$stale_ns" >/dev/null 2>&1 || true
 done
-# A system leshy service (an installed product on a reused lab VM) would grab
-# the shared writer lock the moment any reload runs: stop it for the harness
-# duration and restore it on exit. Absent on fresh CI runners.
-LESHY_SERVICE_WAS_ACTIVE=""
-if systemctl is-active leshy >/dev/null 2>&1; then
-    LESHY_SERVICE_WAS_ACTIVE=1
-    systemctl stop leshy >/dev/null 2>&1 || true
-fi
 sleep 1
 
 # status_field extracts one JSON field from the core status snapshot.
@@ -158,6 +217,62 @@ print(value if value is not None else '')
 "
 }
 
+# capture_selected_route_diagnostics freezes a read-only snapshot of the live
+# tagged-core registry plus the checkpoint, product status and exact v6 row at
+# the two row-12/13 boundaries under investigation.
+capture_selected_route_diagnostics() {
+    local label="$1"
+    case "$label" in
+        row12-unfreeze-selected|row13-before-kill) ;;
+        *) die "unsupported selected-route diagnostic label: $label" ;;
+    esac
+    mkdir -p "$DIAGNOSTICS"
+    python3 - "$SOCKET" "$label" "$DIAGNOSTICS" <<'PY'
+import json
+import socket
+import struct
+import sys
+
+socket_path, label, diagnostics_dir = sys.argv[1:]
+request = {
+    "version": 1,
+    "id": "capture-" + label,
+    "method": "TestCaptureSelectedRouteSnapshot",
+    "role": "primary",
+    "profile": label,
+}
+payload = json.dumps(request).encode()
+client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+client.settimeout(10)
+client.connect(socket_path)
+client.sendall(struct.pack("!I", len(payload)) + payload)
+
+def receive_exact(size):
+    data = bytearray()
+    while len(data) < size:
+        part = client.recv(size - len(data))
+        if not part:
+            raise SystemExit("control socket closed during selected-route diagnostic")
+        data.extend(part)
+    return bytes(data)
+
+length = struct.unpack("!I", receive_exact(4))[0]
+if length <= 0 or length > 1024 * 1024:
+    raise SystemExit(f"invalid control response size: {length}")
+response = json.loads(receive_exact(length))
+if not response.get("ok"):
+    raise SystemExit(response.get("error") or "selected-route diagnostic request failed")
+with open(f"{diagnostics_dir}/{label}-control-response.json", "w", encoding="utf-8") as handle:
+    json.dump(response, handle, indent=2)
+client.close()
+PY
+    "$CORE" status --socket "$SOCKET" --json > "$DIAGNOSTICS/$label-product.json"
+    cp "$STATE/primary/selected-routes.json" "$DIAGNOSTICS/$label-checkpoint.json"
+    ip -n "$NS" -details -6 route show table main "$SELECTED_V6/128" \
+        > "$DIAGNOSTICS/$label-kernel-route.txt"
+    note "selected-route diagnostics captured at $label"
+}
+
 # v4_details/v6_details print the exact main-table selected lines.
 v4_details() { ip -n "$NS" -details -4 route show table main; }
 v6_details() { ip -n "$NS" -details -6 route show table main; }
@@ -167,6 +282,50 @@ v6_details() { ip -n "$NS" -details -6 route show table main; }
 # the default "metric 0" from the read-back.
 selected_v4_present() {
     v4_details | grep -E "${SELECTED_V4}(/32)? dev ${MANAGED_IF} proto static scope link( metric 0)?\b" >/dev/null
+}
+selected_v4_checkpoint_owned_ifindex() {
+    python3 - "$STATE/primary/selected-routes.json" "${SELECTED_V4}/32" <<'PY'
+import json, sys
+
+with open(sys.argv[1]) as handle:
+    checkpoint = json.load(handle)
+matches = [entry for entry in checkpoint.get("entries", []) if entry.get("prefix") == sys.argv[2]]
+if len(matches) != 1:
+    raise SystemExit(f"expected one checkpoint entry for {sys.argv[2]}, got {len(matches)}")
+owned = matches[0].get("owned")
+if not isinstance(owned, dict) or not isinstance(owned.get("ifindex"), int):
+    raise SystemExit(f"checkpoint entry for {sys.argv[2]} has no owned ifindex")
+print(owned["ifindex"])
+PY
+}
+park_v4_present() {
+    ip -n "$NS" -details -4 route show table main \
+        | grep -E "unreachable.*${SELECTED_V4}(/32)?.*metric 42760\\b" >/dev/null
+}
+park_v6_present() {
+    ip -n "$NS" -details -6 route show table main \
+        | grep -E "unreachable.*${SELECTED_V6}(/128)?.*metric 42760\\b" >/dev/null
+}
+wait_for_barrier() {
+    local step="$1"
+    local waiting="$ROOT/barrier/primary.${step}.waiting"
+    local deadline=100
+    until [[ -e "$waiting" ]]; do
+        deadline=$((deadline - 1))
+        [[ $deadline -gt 0 ]] || die "row 12/13: recovery did not stop at $step"
+        sleep 0.1
+    done
+}
+release_barrier() {
+    local step="$1"
+    local waiting="$ROOT/barrier/primary.${step}.waiting"
+    touch "$ROOT/barrier/primary.${step}.continue"
+    local deadline=50
+    until [[ ! -e "$waiting" ]]; do
+        deadline=$((deadline - 1))
+        [[ $deadline -gt 0 ]] || die "row 12/13: $step barrier did not release"
+        sleep 0.1
+    done
 }
 selected_v6_present() {
     # The v6 read-back prints the inferred "scope global" and "pref medium".
@@ -203,11 +362,27 @@ ip -n "$NS" link set "$MANAGED_IF" up
 cd "$(dirname "$0")/../../.."
 mkdir -p "$ROOT/config" "$STATE" "$PUB"
 # Deterministic re-runs: reset ONLY the fixture tree this harness owns. The
-# marker/journal/checkpoint/generation live under $ROOT; the generated Leshy
-# config and the pushed routing list are the harness's named files under
-# /etc/kikimora/leshy. Operator-staged files there are never touched.
-rm -rf "$ROOT/state" "$ROOT/config" "$ROOT/leshy-vpn" "$ROOT/barrier"     "$ROOT/core.log" "$ROOT/leshy.log" "$ROOT/ready-toad.log" "$ROOT/enable.log"
-mkdir -p "$ROOT/config" "$STATE" "$PUB"
+# marker/journal/checkpoint/generation live under $ROOT. A private mount
+# redirects the product-path Leshy fixture into this directory, leaving the
+# installed config and routing lists visible to the host unchanged.
+    rm -rf "$ROOT/state" "$ROOT/config" "$ROOT/leshy-vpn" "$ROOT/system-leshy" "$ROOT/system-runtime" "$ROOT/barrier" "$ROOT/diagnostics" "$ROOT/core.log" "$ROOT/leshy.log" "$ROOT/ready-toad.log" "$ROOT/enable.log" "$DIAGNOSTICS"
+mkdir -p "$ROOT/config" "$STATE" "$PUB" "$ISOLATED_LESY_DIR/domains" "$ISOLATED_RUNTIME_DIR"
+if [[ ! -d "$PRODUCT_RUNTIME_DIR" ]]; then
+    mkdir -p "$PRODUCT_RUNTIME_DIR"
+    PRODUCT_RUNTIME_DIR_CREATED=1
+fi
+mount --bind "$ISOLATED_RUNTIME_DIR" "$PRODUCT_RUNTIME_DIR"
+PRODUCT_RUNTIME_MOUNTED=1
+if [[ ! -d /etc/kikimora ]]; then
+    mkdir -p /etc/kikimora
+    PRODUCT_KIKIMORA_DIR_CREATED=1
+fi
+if [[ ! -d /etc/kikimora/leshy ]]; then
+    mkdir -p /etc/kikimora/leshy
+    PRODUCT_LESYH_DIR_CREATED=1
+fi
+mount --bind "$ISOLATED_LESY_DIR" /etc/kikimora/leshy
+PRODUCT_LESYH_MOUNTED=1
 # The zones rebuild from the routing lists on every regeneration: leftover
 # test lists would become phantom zones, so the harness clears the list
 # directory it owns. The server section is pre-seeded so the regenerated
@@ -261,13 +436,24 @@ STUB_PID=$!
 
 start_core() {
     local bin="$1"
-    ip netns exec "$NS" "$bin" serve \
+    local barrier_mode="${2:-off}"
+    local -a launch_env=()
+    if [[ "$barrier_mode" == "multi" ]]; then
+        launch_env=(env \
+            KK_RECOVERY_BARRIER_STEP="park,withdraw-selected,restore-selected,observe-restoration,unfreeze-selected" \
+            KK_RECOVERY_BARRIER_ROLE="primary" \
+            KK_RECOVERY_BARRIER_DIR="$ROOT/barrier" \
+            KK_RECOVERY_BARRIER_ARM_FILE="$ROOT/barrier/armed" \
+            KK_TEST_SELECTED_ROUTE_DIAGNOSTICS_DIR="$DIAGNOSTICS")
+    fi
+    ip netns exec "$NS" "${launch_env[@]}" "$bin" serve \
         --socket "$SOCKET" \
         --state-dir "$STATE" \
         --leshy-publication-dir "$PUB" \
         --config-dir "$ROOT/config" \
         --endpoint-provider-dir "$ROOT/providers" \
         --ownership-config "$ROOT/ownership.conf" \
+        --leshy-reload=false \
         --toad-binary "$READY_TOAD" >> "$ROOT/core.log" 2>&1 &
     CORE_PID=$!
 }
@@ -284,7 +470,11 @@ start_leshy() {
 
 # ---------------------------------------------------------------------------
 note "row 1: the ready-toad role reaches Ready with both families"
-start_core "$CORE"
+if [[ "$SUITE" == "full" ]]; then
+    start_core "$CORE" multi
+else
+    start_core "$CORE"
+fi
 deadline=30
 until ip netns exec "$NS" "$CORE" wait-startup --socket "$SOCKET" --timeout 1s >/dev/null 2>&1; do
     deadline=$((deadline - 1))
@@ -457,7 +647,178 @@ until selected_v4_present; do
     [[ $deadline -gt 0 ]] || die "row 11: the selected /32 never returned after the foreign row was removed"
     sleep 0.1
 done
-pass "row 11: the managed route was restored through a query"
+AAAA_RESTORE_RESULT=""
+deadline=20
+until [[ "$AAAA_RESTORE_RESULT" == "rcode=0 answers=1"* ]]; do
+    AAAA_RESTORE_RESULT=$(dnsq "$ZONE_DOMAIN" 28 || true)
+    deadline=$((deadline - 1))
+    [[ $deadline -gt 0 ]] || die "row 11: the managed /128 did not return after the foreign row was removed: $AAAA_RESTORE_RESULT"
+    sleep 0.5
+done
+deadline=50
+until selected_v6_present; do
+    deadline=$((deadline - 1))
+    [[ $deadline -gt 0 ]] || die "row 11: the selected /128 never returned after the foreign row was removed"
+    sleep 0.1
+done
+pass "row 11: managed queries restored both selected families"
+
+if [[ "$SUITE" == "full" ]]; then
+    # The tagged core started at row 1 with barriers dormant. Arm the hook only
+    # for the controlled row-12/13 Toad restarts below.
+    note "rows 12-13: arm tagged-core barriers for controlled managed recovery"
+    mkdir -p "$ROOT/barrier"
+    rm -f "$ROOT/barrier"/primary.*.waiting "$ROOT/barrier"/primary.*.continue
+    touch "$ROOT/barrier/armed"
+    selected_v4_present && selected_v6_present \
+        || die "row 12/13 setup: tagged core did not restore the selected routes"
+
+    note "row 12: managed recovery proves park/withdraw/restore ordering"
+    TOAD_PID=$(status_field pid)
+    [[ -n "$TOAD_PID" && "$TOAD_PID" != "0" ]] || die "row 12: no live Toad process to restart"
+    TOAD_PID_BEFORE_ROW12="$TOAD_PID"
+    kill -9 "$TOAD_PID"
+    for step in park withdraw-selected restore-selected observe-restoration unfreeze-selected; do
+        wait_for_barrier "$step"
+        case "$step" in
+            park)
+                selected_v4_present && selected_v6_present \
+                    || die "row 12: selected routes must coexist with parks after Park"
+                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
+                    || die "row 12: exact IPv4/IPv6 parks are missing after Park"
+                ;;
+            withdraw-selected)
+                selected_v4_present && die "row 12: /32 survived WithdrawSelected"
+                selected_v6_present && die "row 12: /128 survived WithdrawSelected"
+                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
+                    || die "row 12: exact parks did not protect both prefixes after WithdrawSelected"
+                ;;
+            restore-selected)
+                selected_v4_present && selected_v6_present \
+                    || die "row 12: selected routes were not restored before park retirement"
+                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
+                    || die "row 12: parks retired before selected-route restoration"
+                ;;
+            observe-restoration)
+                selected_v4_present && selected_v6_present \
+                    || die "row 12: selected routes disappeared during restoration proof"
+                [[ "$(status_field parking.count)" == "0" ]] \
+                    && ! park_v4_present && ! park_v6_present \
+                    || die "row 12: parks survived ObserveRestore"
+                ;;
+            unfreeze-selected)
+                selected_v4_present && selected_v6_present \
+                    || die "row 12: selected routes disappeared before unfreeze"
+                [[ "$(status_field parking.count)" == "0" ]] \
+                    && ! park_v4_present && ! park_v6_present \
+                    || die "row 12: parking remained active at unfreeze"
+                [[ "$(status_field state)" == "Ready" && "$(status_field recovery.step)" == "" ]] \
+                    || die "row 12: Ready finalization or recovery-step clear did not precede the unfreeze barrier"
+                capture_selected_route_diagnostics row12-unfreeze-selected
+                ;;
+        esac
+        release_barrier "$step"
+    done
+    deadline=300
+    until [[ "$(status_field state)" == "Ready" && "$(status_field recovery.step)" == "" ]]; do
+        deadline=$((deadline - 1))
+        [[ $deadline -gt 0 ]] || die "row 12: managed recovery did not finish after unfreeze"
+        sleep 0.1
+    done
+    TOAD_PID_AFTER_ROW12=$(status_field pid)
+    [[ "$TOAD_PID_AFTER_ROW12" != "$TOAD_PID_BEFORE_ROW12" ]] \
+        || die "row 12: recovery did not publish a replacement Toad process"
+    pass "row 12: Park/WithdrawSelected/Restore/ObserveRestore/Unfreeze completed in order"
+
+    note "row 13: replace the managed fixture interface during recovery"
+    TOAD_PID=$(status_field pid)
+    TOAD_IFINDEX_BEFORE=$(status_field "interface.ifindex")
+    CHECKPOINT_IFINDEX_BEFORE=$(selected_v4_checkpoint_owned_ifindex) \
+        || die "row 13: could not read the selected checkpoint's owned ifindex before restart"
+    [[ -n "$TOAD_PID" && "$TOAD_PID" != "0" && "$TOAD_IFINDEX_BEFORE" =~ ^[1-9][0-9]*$ ]] \
+        || die "row 13: no live Toad process or fixture-device ifindex before restart"
+    [[ "$CHECKPOINT_IFINDEX_BEFORE" == "$TOAD_IFINDEX_BEFORE" ]] \
+        || die "row 13: checkpoint ifindex $CHECKPOINT_IFINDEX_BEFORE differs from device $TOAD_IFINDEX_BEFORE"
+    capture_selected_route_diagnostics row13-before-kill
+    kill -9 "$TOAD_PID"
+    RECREATED_IFINDEX=""
+    for step in park withdraw-selected restore-selected observe-restoration unfreeze-selected; do
+        wait_for_barrier "$step"
+        case "$step" in
+            park)
+                selected_v4_present && selected_v6_present \
+                    || die "row 13: selected routes must coexist with parks after Park"
+                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
+                    || die "row 13: exact parks are missing after Park"
+                ;;
+            withdraw-selected)
+                selected_v4_present && die "row 13: /32 survived WithdrawSelected"
+                selected_v6_present && die "row 13: /128 survived WithdrawSelected"
+                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
+                    || die "row 13: exact parks are not winning after WithdrawSelected"
+                ip -n "$NS" link del "$MANAGED_IF" \
+                    || die "row 13: could not remove the old managed fixture interface"
+                ip -n "$NS" link add "$MANAGED_IF" type dummy \
+                    || die "row 13: could not recreate the managed fixture interface"
+                ip -n "$NS" address add 10.203.0.1/24 dev "$MANAGED_IF"
+                ip -n "$NS" address add 2001:db8:203::1/64 dev "$MANAGED_IF"
+                ip -n "$NS" link set "$MANAGED_IF" up
+                RECREATED_IFINDEX=$(ip -n "$NS" -o link show "$MANAGED_IF" | cut -d: -f1)
+                [[ "$RECREATED_IFINDEX" =~ ^[1-9][0-9]*$ && "$RECREATED_IFINDEX" != "$TOAD_IFINDEX_BEFORE" ]] \
+                    || die "row 13: recreated interface did not get a new ifindex ($TOAD_IFINDEX_BEFORE -> $RECREATED_IFINDEX)"
+                park_v4_present && park_v6_present \
+                    || die "row 13: parks disappeared while the interface was replaced"
+                ;;
+            restore-selected)
+                [[ "$(status_field interface.ifindex)" == "$RECREATED_IFINDEX" ]] \
+                    || die "row 13: Toad did not observe the recreated interface before selected restore"
+                selected_v4_present && selected_v6_present \
+                    || die "row 13: selected routes were not restored to the recreated interface"
+                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
+                    || die "row 13: parks retired before restored routes were observed"
+                ;;
+            observe-restoration)
+                selected_v4_present && selected_v6_present \
+                    || die "row 13: selected routes disappeared during restoration proof"
+                [[ "$(status_field parking.count)" == "0" ]] \
+                    && ! park_v4_present && ! park_v6_present \
+                    || die "row 13: parks survived ObserveRestore"
+                ;;
+            unfreeze-selected)
+                selected_v4_present && selected_v6_present \
+                    || die "row 13: selected routes disappeared before unfreeze"
+                [[ "$(status_field parking.count)" == "0" ]] \
+                    && ! park_v4_present && ! park_v6_present \
+                    || die "row 13: parking remained active at unfreeze"
+                [[ "$(status_field state)" == "Ready" && "$(status_field recovery.step)" == "" ]] \
+                    || die "row 13: Ready finalization or recovery-step clear did not precede the unfreeze barrier"
+                ;;
+        esac
+        release_barrier "$step"
+    done
+    deadline=300
+    until [[ "$(status_field state)" == "Ready" && "$(status_field recovery.step)" == "" ]]; do
+        deadline=$((deadline - 1))
+        [[ $deadline -gt 0 ]] || die "row 13: ifindex recovery did not finish after unfreeze"
+        sleep 0.1
+    done
+    TOAD_PID_AFTER=$(status_field pid)
+    TOAD_IFINDEX_AFTER=$(status_field "interface.ifindex")
+    CHECKPOINT_IFINDEX_AFTER=$(selected_v4_checkpoint_owned_ifindex) \
+        || die "row 13: could not read the selected checkpoint's owned ifindex after restart"
+    [[ -n "$TOAD_PID_AFTER" && "$TOAD_PID_AFTER" != "0" && "$TOAD_PID_AFTER" != "$TOAD_PID" ]] \
+        || die "row 13: recovery did not publish a replacement Toad process"
+    [[ "$TOAD_IFINDEX_AFTER" == "$RECREATED_IFINDEX" && "$TOAD_IFINDEX_AFTER" != "$TOAD_IFINDEX_BEFORE" ]] \
+        || die "row 13: Toad did not retain the recreated ifindex ($TOAD_IFINDEX_BEFORE -> $TOAD_IFINDEX_AFTER)"
+    [[ "$CHECKPOINT_IFINDEX_AFTER" == "$TOAD_IFINDEX_AFTER" ]] \
+        || die "row 13: checkpoint owns ifindex $CHECKPOINT_IFINDEX_AFTER, device is $TOAD_IFINDEX_AFTER"
+    selected_v4_present && selected_v6_present \
+        || die "row 13: selected routes were not restored on the recreated interface"
+    pass "row 13: recovery replaced ifindex $TOAD_IFINDEX_BEFORE with $TOAD_IFINDEX_AFTER and restored ownership"
+    A_RESTORED=$(dnsq "$ZONE_DOMAIN" 1)
+    [[ "$A_RESTORED" == "rcode=0 answers=1"* ]] || die "row 13: the A query broke after the recovery: $A_RESTORED"
+    rm -f "$ROOT/barrier/armed"
+fi
 
 note "row 14: family suppression follows the interface address truth"
 ip -n "$NS" address del 2001:db8:203::1/64 dev "$MANAGED_IF"
@@ -524,85 +885,9 @@ ROUTES_AFTER_KILL=$( { v4_details; v6_details; } | sort | sha256sum | cut -d' ' 
 pass "row 15: the core died, Leshy stayed up and the route table stayed frozen"
 
 if [[ "$SUITE" == "full" ]]; then
-    # Rows 12/13/16 need the tagged core (§20.3). They run after row 15, so
-    # the core is restarted here with the failpoint build and the same state.
-    note "rows 12-13: the production RestartToad recovery crosses the withdraw-selected barrier"
-    KK_RECOVERY_BARRIER_STEP="withdraw-selected" \
-    KK_RECOVERY_BARRIER_ROLE="primary" \
-    KK_RECOVERY_BARRIER_DIR="$ROOT/barrier" \
-        start_core "$CORE_FAILPOINTS"
-    mkdir -p "$ROOT/barrier"
-    ip netns exec "$NS" "$CORE" wait-startup --socket "$SOCKET" --timeout 30s >/dev/null
-    # The row-15 crash checkpoint carries live selected ownership: the
-    # startup resume recovery engages the process-wide barrier at
-    # withdraw-selected BEFORE any harness trigger (G2 2026-11-19: this was
-    # the row-12 deadlock — .continue never arrived, the 30s barrier timeout
-    # failed the resume and the role stayed Recovering). Release that first
-    # engagement as soon as it appears so the resume converges; the barrier
-    # implementation removes both markers on release, so row 13's trigger
-    # re-arms it on the real trigger path.
-    WAITING="$ROOT/barrier/primary.withdraw-selected.waiting"
-    RESUME_RELEASED=0
-    deadline=90
-    until [[ "$(status_field state)" == "Ready" ]]; do
-        if [[ "$RESUME_RELEASED" -eq 0 && -e "$WAITING" ]]; then
-            touch "$ROOT/barrier/primary.withdraw-selected.continue"
-            RESUME_RELEASED=1
-        fi
-        deadline=$((deadline - 1))
-        [[ $deadline -gt 0 ]] || die "row 12: the restarted role never reached Ready"
-        sleep 1
-    done
-    # The production RestartToad recovery: killing the toad process makes
-    # the supervisor decide RestartToad for the desired role — the managed
-    # sequence Freeze→Park→WithdrawSelected→…→Unfreeze carries every barrier
-    # step over the LIVE selected ownership (§20.3: Park before
-    # WithdrawSelected before Quiesce). The trigger RPC cannot reach these
-    # steps for a healthy role (DecideRole computes ActionValidate for a
-    # connected, validated role — G2 rounds 2-3), and the atomic device
-    # recreation never flips route_ready (the §31.21 debounce coalesces it).
-    TOAD_PID=$(status_field pid)
-    [[ -n "$TOAD_PID" && "$TOAD_PID" != "0" ]] || die "row 13: no live toad pid to restart"
-    kill -9 "$TOAD_PID"
-    WAITING="$ROOT/barrier/primary.withdraw-selected.waiting"
-    deadline=100
-    until [[ -e "$WAITING" ]]; do
-        deadline=$((deadline - 1))
-        [[ $deadline -gt 0 ]] || die "row 13: the withdraw-selected .waiting marker never appeared"
-        sleep 0.1
-    done
-    # The barrier semantics: Freeze+Observe+Park+WithdrawSelected complete,
-    # Withdraw not started. Selected absent, exact park present and winning.
-    selected_v4_present && die "row 13: the selected /32 must be absent at the withdraw-selected barrier"
-    PARKS=$(status_field parking.count)
-    [[ "$PARKS" != "0" ]] || die "row 13: no park is present at the withdraw-selected barrier"
-    touch "$ROOT/barrier/primary.withdraw-selected.continue"
-    deadline=300
-    until [[ ! -e "$WAITING" ]]; do
-        deadline=$((deadline - 1))
-        [[ $deadline -gt 0 ]] || die "row 13: the barrier never released"
-        sleep 0.1
-    done
-    deadline=300
-    until [[ "$(status_field state)" == "Ready" ]]; do
-        deadline=$((deadline - 1))
-        [[ $deadline -gt 0 ]] || die "row 13: recovery never converged after the barrier release"
-        sleep 1
-    done
-    A_RESTORED=$(dnsq "$ZONE_DOMAIN" 1)
-    [[ "$A_RESTORED" == "rcode=0 answers=1"* ]] || die "row 13: the A query broke after the recovery: $A_RESTORED"
-    pass "rows 12-13: the production RestartToad recovery crossed the withdraw-selected barrier over the live selected ownership"
-
     note "row 16: a restart reconstructs checkpoint ownership without DNS"
-    # Crash semantics, not a graceful stop: SIGTERM releases the network and
-    # empties the registry checkpoint BY DESIGN (row 15's own comment), which
-    # would leave nothing to reconstruct and all roles desired=false after
-    # the DisconnectAll persistence (G2 round 5). The kill -9 leaves the
-    # exact selected ownership durable — the checkpoint this row proves the
-    # restart reconstructs.
-    kill -9 "$CORE_PID"
-    wait "$CORE_PID" 2>/dev/null || true
-    CORE_PID=""
+    # Row 15 already killed the Core and left CORE_PID empty. Start a fresh
+    # process over that crash checkpoint; do not kill the old PID a second time.
     unset KK_RECOVERY_BARRIER_STEP KK_RECOVERY_BARRIER_ROLE KK_RECOVERY_BARRIER_DIR
     start_core "$CORE_FAILPOINTS"
     ip netns exec "$NS" "$CORE" wait-startup --socket "$SOCKET" --timeout 30s >/dev/null
@@ -614,12 +899,17 @@ if [[ "$SUITE" == "full" ]]; then
         [[ $deadline -gt 0 ]] || die "row 16: the restarted core did not restore the role"
         sleep 1
     done
-    selected_v4_present || die "row 16: the checkpointed selected ownership was not reconstructed at startup"
-    pass "row 16: the restart reconstructed exact checkpoint ownership"
+    [[ "$(status_field selected_routes.registered)" == "2" ]] \
+        || die "row 16: restarted Core did not reconstruct both checkpointed selected routes"
+    [[ "$(status_field selected_routes.active)" == "2" ]] \
+        || die "row 16: restarted Core did not restore both checkpointed ownership records"
+    selected_v4_present && selected_v6_present \
+        || die "row 16: the restarted Core did not retain both exact selected kernel routes"
+    pass "row 16: the new Core reconstructed both checkpointed ownership records without DNS"
 else
-    # The hosted suite skipped rows 12-16 and row 15 killed the core: restart
-    # the same core over the same state so rows 17-18 run against a live
-    # controller with the committed managed state restored.
+    # The hosted suite skips the tagged recovery barriers (rows 12-13) and the
+    # exact checkpoint-only row 16. Row 15 killed the core, so restart the same
+    # core over the same state for rows 17-18.
     note "rows 16h: a plain restart restores the committed managed state"
     start_core "$CORE"
     ip netns exec "$NS" "$CORE" wait-startup --socket "$SOCKET" --timeout 30s >/dev/null

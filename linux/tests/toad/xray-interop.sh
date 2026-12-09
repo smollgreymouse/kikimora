@@ -282,6 +282,7 @@ start_reference_server
 if [[ -n "$CORE_BIN" ]]; then
     CORE_SOCKET="$TMP_DIR/core.sock"
     ip netns exec "$CLIENT_NS" "$CORE_BIN" serve --socket "$CORE_SOCKET" \
+        --leshy-startup-gate-socket "${CORE_SOCKET}.leshy-startup" \
         --toad-binary "$TOAD_BIN" --config "$CLIENT_CONFIG" >"$CLIENT_LOG" 2>&1 &
     TOAD_PID=$!
     for _ in $(seq 1 100); do

@@ -449,8 +449,8 @@ QString RealCoreClient::createProfile(const QString &name, const QStringList &ro
 
 QString RealCoreClient::setTunnelProfiles(const QString &name, const QStringList &profiles)
 {
-    // A blocked edit must leave the optimistic membership exactly as it was:
-    // complete the request locally before the local cache moves.
+    // A blocked edit completes locally without changing authoritative role
+    // membership; only a core snapshot may update that cache.
     if (!commandAllowed(commandClass(QStringLiteral("SetTunnelProfiles")))) {
         return blockedMutation(
             QStringLiteral("SetTunnelProfiles"),

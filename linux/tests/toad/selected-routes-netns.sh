@@ -37,7 +37,7 @@ ip -n "$NS" link set "$DEV" up
 
 echo "namespace $NS ready (device $DEV)"
 
-cd "$(dirname "$0")/../../.."
+cd "$(dirname "$0")/../../../toad"
 
 BIN="${KK_NETNS_TEST_BIN:-}"
 if [[ -z "$BIN" ]]; then

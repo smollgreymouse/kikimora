@@ -153,6 +153,14 @@ grep -q "usermod" <<<"$POSTINST" \
 SERVICE="$TMP/deb-root/usr/lib/systemd/system/kikimora-core.service"
 grep -Fqx 'ExecStartPost=/usr/libexec/kikimora/kikimora-authorize-user --apply-runtime-acl --wait-ms 10000' "$SERVICE" \
   || { echo "FAIL: kikimora-core.service lacks the exact ExecStartPost ACL hook" >&2; exit 1; }
+grep -Fqx 'ExecStartPost=/usr/local/bin/kikimora-core wait-startup-barrier --timeout=75s' "$SERVICE" \
+  || { echo "FAIL: kikimora-core.service lacks the authenticated startup barrier" >&2; exit 1; }
+grep -Fqx 'StartLimitIntervalSec=20min' "$SERVICE" \
+  || { echo "FAIL: kikimora-core.service lacks the bounded Core restart interval" >&2; exit 1; }
+grep -Fqx 'StartLimitBurst=5' "$SERVICE" \
+  || { echo "FAIL: kikimora-core.service lacks the bounded Core restart burst" >&2; exit 1; }
+grep -Fqx 'TimeoutStartSec=90s' "$SERVICE" \
+  || { echo "FAIL: kikimora-core.service changed the Core startup timeout contract" >&2; exit 1; }
 # 09G-W1.6: Linux autostart is per-user only; the system-wide entry is gone.
 [[ ! -e "$TMP/deb-root/etc/xdg/autostart/kikimora.desktop" ]] || {
   echo "FAIL: the deb must not stage the system-wide /etc/xdg/autostart entry" >&2
@@ -168,10 +176,12 @@ expected_source_sha="$(git -C "$ROOT" rev-parse HEAD)"
 expected_leshy_sha="$(grep -E '^LESHY_SHA=' "$ROOT/.github/managed-routing-companion.env" | cut -d= -f2 | tr -d '[:space:]')"
 bi_schema="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["schema"])' "$BI")"
 bi_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$BI")"
+bi_build_type="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["build_type"])' "$BI")"
 bi_source="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_sha"])' "$BI")"
 bi_leshy="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["leshy_sha"])' "$BI")"
 [[ "$bi_schema" == "1" ]] || { echo "FAIL: build-info schema is $bi_schema, want 1" >&2; exit 1; }
 [[ "$bi_version" == "$VERSION" ]] || { echo "FAIL: build-info version $bi_version != $VERSION" >&2; exit 1; }
+[[ "$bi_build_type" == "release" ]] || { echo "FAIL: installed candidate must be a release build, got $bi_build_type" >&2; exit 1; }
 [[ "$bi_source" == "$expected_source_sha" ]] || { echo "FAIL: build-info source_sha $bi_source != HEAD $expected_source_sha" >&2; exit 1; }
 [[ "$bi_leshy" == "$expected_leshy_sha" ]] || { echo "FAIL: build-info leshy_sha $bi_leshy != the companion pin $expected_leshy_sha" >&2; exit 1; }
 echo "  deb: build-info provenance matches (source $bi_source, leshy $bi_leshy)"

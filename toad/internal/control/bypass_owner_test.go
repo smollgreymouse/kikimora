@@ -83,6 +83,78 @@ func TestBypassZoneDeniedWhenDefaultRouteIsDirect(t *testing.T) {
 	}
 }
 
+func TestBypassEnsureRevalidatesAdmissionAfterApplyLock(t *testing.T) {
+	fake := newSelectedRoutesFake()
+	manager := newTestSelectedManager(t, readyRuntime("primary", true, true), fake)
+	manager.zoneRoles["ordinary.example"] = []string{"primary"}
+	var epoch atomic.Uint64
+	var transitioning atomic.Bool
+	manager.SetBypassOwner(func() BypassOwnerDecision {
+		return BypassOwnerDecision{
+			Role: "primary", Available: true,
+			Transition: transitioning.Load(), Epoch: epoch.Load(),
+		}
+	})
+
+	manager.mu.Lock()
+	state := manager.roleState("primary")
+	manager.mu.Unlock()
+	state.applyMu.Lock()
+	result := make(chan error, 1)
+	go func() {
+		_, err := manager.Ensure(context.Background(), LeshyRouteIntent{
+			Zone: config.BypassList, Prefix: "203.0.113.31/32", Source: LeshyRouteDNS,
+		})
+		result <- err
+	}()
+
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for {
+		manager.mu.Lock()
+		queued := state.inFlight > 0
+		manager.mu.Unlock()
+		if queued {
+			break
+		}
+		select {
+		case <-deadline.C:
+			state.applyMu.Unlock()
+			t.Fatal("Ensure did not queue behind the role apply lock")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// Simulate a handover that arms and then rolls back before the queued
+	// request acquires applyMu. The owner is the same, but the old admission
+	// epoch must remain invalid.
+	transitioning.Store(true)
+	epoch.Add(1)
+	transitioning.Store(false)
+	epoch.Add(1)
+	state.applyMu.Unlock()
+
+	if err := <-result; err == nil {
+		t.Fatal("stale bypass Ensure succeeded after its admission epoch changed")
+	} else {
+		var denied *SelectedRouteDeniedError
+		if !errors.As(err, &denied) {
+			t.Fatalf("stale bypass Ensure error = %v, want a typed denial", err)
+		}
+	}
+	if got := fake.reconcileCount(); got != 0 {
+		t.Fatalf("stale bypass Ensure reached the route writer %d times", got)
+	}
+
+	// The bypass fence is zone-scoped. Ordinary role-zone intents remain live.
+	transitioning.Store(true)
+	if _, err := manager.Ensure(context.Background(), LeshyRouteIntent{
+		Zone: "ordinary.example", Prefix: "198.51.100.31/32", Source: LeshyRouteDNS,
+	}); err != nil {
+		t.Fatalf("ordinary role-zone Ensure during bypass transition: %v", err)
+	}
+}
+
 func TestBypassOwnerSwitchDrainsOldOwnerFirst(t *testing.T) {
 	fake := newSelectedRoutesFake()
 	manager := newTestSelectedManager(t, readyRuntime("primary", true, true), fake)
@@ -131,6 +203,9 @@ func managedBypassManager(t *testing.T) (*Manager, *selectedRoutesFake) {
 	}
 	manager.monitorCancel()
 	t.Cleanup(func() { _ = manager.Close() })
+	stateDir := filepath.Join(dir, "state")
+	manager.SetStateDir(stateDir)
+	manager.SetDesiredStateStore(FileDesiredStateStore{Path: filepath.Join(stateDir, "desired.json")})
 	manager.routingDir = filepath.Join(dir, "leshy", "domains")
 	manager.bypassConfigPath = filepath.Join(dir, "leshy", "bypass.conf")
 	manager.leshyConfigPath = filepath.Join(dir, "leshy", "config.toml")
@@ -142,8 +217,12 @@ func managedBypassManager(t *testing.T) (*Manager, *selectedRoutesFake) {
 	manager.selectedRoutes.SetActivationFence(func(string) (selectedActivationFence, bool) {
 		return selectedActivationFence{ActivationID: "bypass-test", ModeGeneration: 1}, true
 	})
-	manager.selectedRoutes.roleRuntime = func(string) (core.RoleRuntime, bool) {
-		return readyRuntime("one", true, true), true
+	manager.selectedRoutes.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+		runtime := readyRuntime(role, true, true)
+		if role == "two" {
+			runtime.Toad.IfIndex = 8
+		}
+		return runtime, true
 	}
 	return manager, fake
 }
@@ -151,12 +230,7 @@ func managedBypassManager(t *testing.T) (*Manager, *selectedRoutesFake) {
 func TestSetBypassModeDrainsOldOwnerBeforeSwitch(t *testing.T) {
 	manager, fake := managedBypassManager(t)
 	// R8B §2.7: the runtime default route requires a desired role.
-	if err := manager.ConnectRole(context.Background(), "one"); err != nil {
-		t.Fatal(err)
-	}
-	if err := manager.ConnectRole(context.Background(), "two"); err != nil {
-		t.Fatal(err)
-	}
+	connectBypassRoles(t, manager, "one", "two")
 	if err := manager.SetBypassMode("one"); err != nil {
 		t.Fatalf("SetBypassMode(one): %v", err)
 	}
@@ -292,6 +366,7 @@ func TestSetBypassModeReloadFailureRollsBack(t *testing.T) {
 	connectBypassRoles(t, manager, "one", "two")
 	manager.bypassConfigPath = filepath.Join(t.TempDir(), "bypass.conf")
 	manager.leshyConfigPath = filepath.Join(t.TempDir(), "config.toml")
+	manager.routingDir = t.TempDir()
 	reloads := 0
 	manager.reloadHook = func(context.Context) error {
 		reloads++
@@ -812,6 +887,13 @@ password_file = "` + filepath.ToSlash(filepath.Join(dir, "pw")) + `"
 	manager.SetStateDir(filepath.Join(dir, "corestate"))
 	activateManagedRoleForTest(manager, "zoneless")
 	activateManagedRoleForTest(manager, "normal")
+	manager.selectedRoutes.SetRouteAuthorityReady()
+	manager.policyMu.Lock()
+	proofErr := manager.publishDesiredDefaultPolicyProofLocked(context.Background())
+	manager.policyMu.Unlock()
+	if proofErr != nil {
+		t.Fatalf("prove the initial managed desired/default policy: %v", proofErr)
+	}
 	connectBypassRoles(t, manager, "zoneless", "normal")
 
 	if err := manager.SetBypassMode("zoneless"); err == nil {
@@ -823,14 +905,27 @@ password_file = "` + filepath.ToSlash(filepath.Join(dir, "pw")) + `"
 	}
 }
 
-// connectBypassRoles marks the named roles desired (R8B §2.7): the runtime
-// default-route mutation requires a connected target role. The fake launcher
-// keeps this hermetic.
+// connectBypassRoles marks the named roles desired and seeds the authoritative
+// product snapshot with ready validation. The fake launcher has no Toad
+// protocol to report readiness, while handover recovery reads that snapshot.
 func connectBypassRoles(t *testing.T, manager *Manager, roles ...string) {
 	t.Helper()
 	for _, role := range roles {
 		if err := manager.ConnectRole(context.Background(), role); err != nil {
 			t.Fatalf("ConnectRole(%s): %v", role, err)
+		}
+		productRole, ok := manager.product.Role(role)
+		if !ok {
+			t.Fatalf("product role %q disappeared after ConnectRole", role)
+		}
+		if !manager.product.UpdateRoleResources(
+			role,
+			productRole.Endpoint,
+			productRole.Publication,
+			productRole.Parking,
+			readyRuntime(role, true, true).Validation,
+		) {
+			t.Fatalf("could not mark product role %q ready", role)
 		}
 	}
 }

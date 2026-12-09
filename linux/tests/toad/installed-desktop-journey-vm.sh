@@ -9,25 +9,24 @@
 #
 # Phases:
 #   fresh       — remove any existing package, clean product state, install
-#                 the exact candidate, enable the per-user autostart entry,
-#                 restart GDM so GNOME itself launches the UI inside the
-#                 local active session, and run the full first-run
-#                 authorization journey (W1 acceptance rows 1-9);
-#   post-reboot — the rebooted session is observed for the autostart rows
-#                 (--autostart off|on; W1 acceptance row 10).
+#                 the exact candidate, restart GDM so GNOME itself launches
+#                 the UI inside the local active session, run the first-run
+#                 authorization journey, then enable autostart through the UI;
+#   post-reboot — observe the requested autostart state. The on phase toggles
+#                 autostart off through the UI; reboot once more and run the
+#                 off phase to verify that the UI change persists.
 #
-# PLAN CONTRADICTION (resolved 2026-11-27, 09g-w1 acceptance): the W0
-# contract's step 6 (sudo gtk-launch from the harness) cannot satisfy the
-# W1 polkit rule's subject.local && subject.active requirements on an
-# SSH-driven VM — a sudo-spawned process lands in a Remote=yes loginctl
-# session (verified empirically), and polkit denies the enrollment action
-# (pkexec "Not authorized", journal 20:55:52). The harness therefore
-# launches the UI the way a real login does: GNOME's own xdg autostart of
-# the per-user desktop entry (W1.6), which places the process in the local
-# active session. The plan's launch intent (the real installed UI in the
-# real desktop session, no offscreen/synthesized display) is preserved.
+# Session launch contract (W6.7 step 3): `gtk-launch kikimora` must run in the
+# local active GNOME session so the installed package desktop entry is the one
+# actually launched. Running it directly from this SSH-driven root harness
+# creates a Remote=yes process and polkit rejects Initialize. A temporary,
+# harness-only GNOME session entry therefore runs the exact `gtk-launch
+# kikimora` command; it is removed as soon as the process appears. It is not the
+# product autostart entry, which remains off for the first-run journey and is
+# tested separately through the UI.
 #
-# Usage (root, on the disposable ubuntu VM):
+# Usage (root, on the existing Ubuntu acceptance VM, with its protected
+# recovery backup retained through the post-reboot checks):
 #   sudo bash installed-desktop-journey-vm.sh \
 #       --candidate /abs/kikimora_VERSION_ARCH.deb \
 #       --expected-version 1.4.0 \
@@ -36,7 +35,7 @@
 #       --user greymouse \
 #       --artifact-dir /abs/dir \
 #       --phase fresh|post-reboot \
-#       [--autostart off|on]
+#       [--autostart off|on]  # post-reboot sequence: on, reboot, then off
 set -Eeuo pipefail
 
 CANDIDATE=""
@@ -100,9 +99,11 @@ RUNTIME_DIR="/run/user/$JOURNEY_USER_UID"
 
 POLKIT_RULE="/etc/polkit-1/rules.d/49-kikimora-installed-journey.rules"
 USER_AUTOSTART="/home/$JOURNEY_USER/.config/autostart/kikimora.desktop"
-# shellcheck disable=SC2317  # reached through the EXIT trap, never directly.
+JOURNEY_LAUNCHER="/home/$JOURNEY_USER/.config/autostart/kikimora-journey-launch.desktop"
+# shellcheck disable=SC2317,SC2329  # reached through the EXIT trap, never directly.
 cleanup() {
     rm -f "$POLKIT_RULE" 2>/dev/null || true
+    rm -f "$JOURNEY_LAUNCHER" 2>/dev/null || true
     # Harness hygiene: the launched UI does not survive the harness run.
     # (xdg autostart only fires at session start, so nothing respawns it.)
     pkill -u "$JOURNEY_USER" -x kikimora-ui 2>/dev/null || true
@@ -110,6 +111,13 @@ cleanup() {
 trap cleanup EXIT
 
 note "phase=$PHASE autostart=$AUTOSTART user=$JOURNEY_USER candidate=$CANDIDATE"
+
+# Fresh install cleanup removes /etc/kikimora and per-user application data.
+# Fail closed unless the operator's protected recovery copy is still present.
+# This checks only the directory entry; it never reads or prints profile data.
+PROTECTED_RECOVERY_DIR="/var/tmp/kikimora-w6-20261207"
+[[ -d "$PROTECTED_RECOVERY_DIR" && ! -L "$PROTECTED_RECOVERY_DIR" ]] \
+    || fail "protected recovery backup is missing or is not a real directory: $PROTECTED_RECOVERY_DIR"
 
 # ---- step 1: artifact provenance before any install/mutation ----
 actual_deb_sha="$(sha256sum "$CANDIDATE" | cut -d' ' -f1)"
@@ -123,6 +131,11 @@ PROV="$ARTIFACT_DIR/build-info.json"
 dpkg-deb -x "$CANDIDATE" "$ARTIFACT_DIR/prov-extract"
 cp "$ARTIFACT_DIR/prov-extract/usr/share/kikimora/build-info.json" "$PROV" \
     || fail "the candidate carries no usr/share/kikimora/build-info.json (build with 09G-W0.2 provenance)"
+PACKAGE_DESKTOP="$ARTIFACT_DIR/prov-extract/usr/share/applications/kikimora.desktop"
+[[ -f "$PACKAGE_DESKTOP" ]] || fail "candidate has no usr/share/applications/kikimora.desktop"
+DESKTOP_SHA256="$(sha256sum "$PACKAGE_DESKTOP" | cut -d' ' -f1)"
+printf 'command=gtk-launch kikimora\npackage_desktop_sha256=%s\n' "$DESKTOP_SHA256" \
+    >"$ARTIFACT_DIR/desktop-launch.txt"
 bi_source="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_sha"])' "$PROV")"
 bi_leshy="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["leshy_sha"])' "$PROV")"
 bi_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$PROV")"
@@ -157,6 +170,9 @@ if [[ "$PHASE" == "fresh" ]]; then
 fi
 DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "$CANDIDATE" \
     >"$ARTIFACT_DIR/install.log" 2>&1 || fail "candidate install failed (see $ARTIFACT_DIR/install.log)"
+cmp -s "$PACKAGE_DESKTOP" /usr/share/applications/kikimora.desktop \
+    || fail "installed kikimora.desktop differs from the exact candidate payload"
+note "gtk-launch payload verified: $DESKTOP_SHA256"
 
 # ---- the VM-only polkit rule (authorized enrollment only) ----
 cat > "$POLKIT_RULE" <<POLKIT
@@ -172,20 +188,20 @@ POLKIT
 chmod 0644 "$POLKIT_RULE"
 note "polkit enrollment rule installed for $JOURNEY_USER (removed on every exit)"
 
-# ---- fresh phase: let GNOME itself launch the UI in the local active
-# session (see the PLAN CONTRADICTION note in the header) ----
+# ---- fresh phase: run the exact candidate desktop entry through gtk-launch
+# from GNOME's local active session. The temporary trigger is separate from
+# the product autostart entry, which remains disabled. ----
 if [[ "$PHASE" == "fresh" ]]; then
     sudo -u "$JOURNEY_USER" mkdir -p "/home/$JOURNEY_USER/.config/autostart"
-    sudo -u "$JOURNEY_USER" tee "$USER_AUTOSTART" >/dev/null <<'ENTRY'
+    sudo -u "$JOURNEY_USER" tee "$JOURNEY_LAUNCHER" >/dev/null <<'ENTRY'
 [Desktop Entry]
 Type=Application
-Name=Kikimora
-Exec=/usr/bin/kikimora-ui --background
-Icon=kikimora
+Name=Kikimora installed journey launch
+Exec=gtk-launch kikimora
 Terminal=false
 X-GNOME-Autostart-enabled=true
 ENTRY
-    note "per-user autostart entry installed for the journey; restarting GDM"
+    note "temporary session trigger for gtk-launch kikimora installed; product autostart remains off"
     systemctl restart gdm3.service
 fi
 
@@ -213,6 +229,9 @@ SESSION_STATE="$(loginctl show-session "$SESSION_ID" -p State --value)"
 SESSION_REMOTE="$(loginctl show-session "$SESSION_ID" -p Remote --value)"
 SESSION_DISPLAY="$(loginctl show-session "$SESSION_ID" -p Display --value)"
 note "session $SESSION_ID: Type=$SESSION_TYPE State=$SESSION_STATE Remote=$SESSION_REMOTE Display=$SESSION_DISPLAY"
+[[ "$SESSION_TYPE" == "wayland" ]] || fail "W6.7 requires a GNOME/Wayland session; got $SESSION_TYPE"
+[[ "$SESSION_STATE" == "active" ]] || fail "the graphical session is not active"
+[[ "$SESSION_REMOTE" == "no" ]] || fail "the graphical session is remote, not the local console session"
 
 # ---- step 3: the existing graphical-session environment ----
 XDG_RUNTIME_DIR="$RUNTIME_DIR"
@@ -224,6 +243,10 @@ WAYLAND_DISPLAY="$(sed -n 's/^WAYLAND_DISPLAY=//p' <<<"$USER_ENV")"
 USER_XDG_SESSION_TYPE="$(sed -n 's/^XDG_SESSION_TYPE=//p' <<<"$USER_ENV")"
 USER_DISPLAY="$(sed -n 's/^DISPLAY=//p' <<<"$USER_ENV")"
 USER_XDG_CURRENT_DESKTOP="$(sed -n 's/^XDG_CURRENT_DESKTOP=//p' <<<"$USER_ENV")"
+XDG_DATA_HOME="$(sed -n 's/^XDG_DATA_HOME=//p' <<<"$USER_ENV")"
+XDG_DATA_DIRS="$(sed -n 's/^XDG_DATA_DIRS=//p' <<<"$USER_ENV")"
+[[ -n "$XDG_DATA_HOME" ]] || XDG_DATA_HOME="/home/$JOURNEY_USER/.local/share"
+[[ -n "$XDG_DATA_DIRS" ]] || XDG_DATA_DIRS="/usr/local/share:/usr/share"
 if [[ "$SESSION_TYPE" == "wayland" ]]; then
     [[ -n "$WAYLAND_DISPLAY" ]] || fail "the Wayland session has no WAYLAND_DISPLAY in the user environment"
     [[ "$USER_XDG_SESSION_TYPE" == "wayland" ]] || fail "the user environment is not wayland"
@@ -232,6 +255,31 @@ else
     [[ "$USER_XDG_SESSION_TYPE" == "x11" ]] || fail "the user environment is not x11"
 fi
 note "graphical session env captured (type=$USER_XDG_SESSION_TYPE desktop=${USER_XDG_CURRENT_DESKTOP:-unset})"
+
+# gtk-launch resolves desktop IDs through XDG_DATA_HOME first, then
+# XDG_DATA_DIRS. Fail closed if any earlier entry shadows the candidate.
+RESOLVED_DESKTOP=""
+USER_DESKTOP="$XDG_DATA_HOME/applications/kikimora.desktop"
+if [[ -e "$USER_DESKTOP" ]]; then
+    RESOLVED_DESKTOP="$USER_DESKTOP"
+else
+    IFS=: read -r -a GTK_DATA_DIRS <<<"$XDG_DATA_DIRS"
+    for data_dir in "${GTK_DATA_DIRS[@]}"; do
+        [[ -n "$data_dir" ]] || continue
+        candidate_entry="$data_dir/applications/kikimora.desktop"
+        if [[ -e "$candidate_entry" ]]; then
+            RESOLVED_DESKTOP="$candidate_entry"
+            break
+        fi
+    done
+fi
+[[ -n "$RESOLVED_DESKTOP" ]] \
+    || fail "gtk-launch cannot resolve kikimora.desktop in the session XDG paths"
+[[ "$(readlink -f "$RESOLVED_DESKTOP")" == "$(readlink -f /usr/share/applications/kikimora.desktop)" ]] \
+    || fail "gtk-launch would resolve $RESOLVED_DESKTOP instead of the candidate desktop entry"
+printf 'resolved_desktop=%s\nxdg_data_home=%s\nxdg_data_dirs=%s\n' \
+    "$RESOLVED_DESKTOP" "$XDG_DATA_HOME" "$XDG_DATA_DIRS" \
+    >>"$ARTIFACT_DIR/desktop-launch.txt"
 
 # AT-SPI accessibility bus reachable from that session; never launch a second bus.
 sudo -u "$JOURNEY_USER" env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
@@ -273,13 +321,15 @@ note "core service state: $(systemctl is-active kikimora-core.service 2>/dev/nul
 # ---- steps 6-7: the UI process in the local active session ----
 UI_PID=""
 if [[ "$PHASE" == "fresh" ]]; then
-    # GNOME's autostart launched the UI with the session; wait for it.
+    # GNOME invokes the exact gtk-launch command from the temporary trigger.
     for _ in $(seq 1 60); do
         UI_PID="$(pgrep -u "$JOURNEY_USER" -x kikimora-ui | head -1)" || true
         if [[ -n "$UI_PID" ]]; then break; fi
         sleep 1
     done
-    [[ -n "$UI_PID" ]] || fail "the autostarted UI never appeared in the fresh session"
+    [[ -n "$UI_PID" ]] || fail "gtk-launch kikimora never started the installed UI in the fresh session"
+    rm -f "$JOURNEY_LAUNCHER"
+    [[ ! -e "$USER_AUTOSTART" ]] || fail "product autostart became enabled before its UI acceptance step"
 else
     # Post-reboot autostart rows: observe, do not launch. The durable
     # evidence is the UI's own log (a "ui start pid=" line written when the
@@ -332,7 +382,6 @@ PYBOOT
         [[ -n "$ui_found" ]] || fail "autostart on: the session never launched the UI at the next login (no ui start line)"
         UI_PID="$(pgrep -u "$JOURNEY_USER" -x kikimora-ui | head -1)" || true
         note "autostart on: the session launched the UI at the next login (log evidence; live pid ${UI_PID:-none})"
-        pkill -u "$JOURNEY_USER" -x kikimora-ui 2>/dev/null || true
     fi
 fi
 
@@ -341,6 +390,9 @@ if [[ -n "$UI_PID" ]]; then
     [[ "$UI_EXE" == "/usr/bin/kikimora-ui" ]] \
         || fail "the UI process is not /usr/bin/kikimora-ui (got '${UI_EXE:-none}')"
     PROC_ENV="$(tr '\0' '\n' < "/proc/$UI_PID/environ")"
+    PROC_XDG_CURRENT_DESKTOP="$(sed -n 's/^XDG_CURRENT_DESKTOP=//p' <<<"$PROC_ENV")"
+    [[ "$PROC_XDG_CURRENT_DESKTOP" =~ (^|:)GNOME(:|$) ]] \
+        || fail "W6.7 requires GNOME; UI environment has XDG_CURRENT_DESKTOP=${PROC_XDG_CURRENT_DESKTOP:-unset}"
     grep -Fxq "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS" <<<"$PROC_ENV" \
         || fail "the UI process lost the captured session bus"
     if [[ "$SESSION_TYPE" == "wayland" ]]; then
@@ -350,13 +402,41 @@ if [[ -n "$UI_PID" ]]; then
         grep -Fxq "DISPLAY=$USER_DISPLAY" <<<"$PROC_ENV" \
             || fail "the UI process lost DISPLAY"
     fi
-    note "installed /usr/bin/kikimora-ui runs in the session (pid $UI_PID, detected session $SESSION_ID)"
+    PROC_XDG_DATA_HOME="$(sed -n 's/^XDG_DATA_HOME=//p' <<<"$PROC_ENV")"
+    PROC_XDG_DATA_DIRS="$(sed -n 's/^XDG_DATA_DIRS=//p' <<<"$PROC_ENV")"
+    [[ -n "$PROC_XDG_DATA_HOME" ]] || PROC_XDG_DATA_HOME="/home/$JOURNEY_USER/.local/share"
+    [[ -n "$PROC_XDG_DATA_DIRS" ]] || PROC_XDG_DATA_DIRS="/usr/local/share:/usr/share"
+    PROC_DESKTOP=""
+    if [[ -e "$PROC_XDG_DATA_HOME/applications/kikimora.desktop" ]]; then
+        PROC_DESKTOP="$PROC_XDG_DATA_HOME/applications/kikimora.desktop"
+    else
+        IFS=: read -r -a PROC_DATA_DIRS <<<"$PROC_XDG_DATA_DIRS"
+        for data_dir in "${PROC_DATA_DIRS[@]}"; do
+            [[ -n "$data_dir" ]] || continue
+            if [[ -e "$data_dir/applications/kikimora.desktop" ]]; then
+                PROC_DESKTOP="$data_dir/applications/kikimora.desktop"
+                break
+            fi
+        done
+    fi
+    [[ -n "$PROC_DESKTOP" ]] \
+        || fail "the UI process XDG paths do not resolve kikimora.desktop"
+    [[ "$(readlink -f "$PROC_DESKTOP")" == "$(readlink -f /usr/share/applications/kikimora.desktop)" ]] \
+        || fail "the UI process XDG paths resolve $PROC_DESKTOP instead of the candidate desktop entry"
+    SESSION_SCOPE="$(loginctl show-session "$SESSION_ID" -p Scope --value)"
+    [[ -n "$SESSION_SCOPE" ]] || fail "loginctl returned no scope for the active session"
+    PROC_CGROUP="$(tr '\n' ' ' < "/proc/$UI_PID/cgroup")"
+    [[ "$PROC_CGROUP" == *"/$SESSION_SCOPE"* ]] \
+        || fail "the UI PID is outside active session scope $SESSION_SCOPE"
+    printf 'ui_pid=%s\nui_exe=%s\nsession_id=%s\nsession_scope=%s\nresolved_desktop=%s\n' \
+        "$UI_PID" "$UI_EXE" "$SESSION_ID" "$SESSION_SCOPE" "$PROC_DESKTOP" \
+        >>"$ARTIFACT_DIR/desktop-launch.txt"
+    note "installed /usr/bin/kikimora-ui pid $UI_PID is in local Wayland session $SESSION_ID ($SESSION_SCOPE)"
 fi
 
 # ---- step 8: the AT-SPI journey as the same user with the same session ----
-# The fresh phase runs the full first-run authorization journey (the same
-# test that pinned first_run_unusable before W1 now REQUIRES success).
-# The post-reboot phases verify the per-user autostart rows instead.
+# Fresh runs authorize the first-run UI and then exercise the autostart
+# control through AT-SPI. Post-reboot phases observe the persisted state.
 STEP_LOG="$ARTIFACT_DIR/at-spi-steps.jsonl"
 JOURNEY_LOG="$ARTIFACT_DIR/ui-journey.log"
 JOURNEY_ENV=(
@@ -375,37 +455,52 @@ if [[ "$PHASE" == "fresh" ]]; then
     # file, which is exactly the intent (no second identity switch).
     install -o "$JOURNEY_USER" -g "$JOURNEY_USER" -m 0600 /dev/null "$JOURNEY_LOG"
     # shellcheck disable=SC2024
-    sudo -u "$JOURNEY_USER" env "${JOURNEY_ENV[@]}" python3 "$JOURNEY_PY" "$STEP_LOG" \
+    sudo -u "$JOURNEY_USER" env "${JOURNEY_ENV[@]}" python3 "$JOURNEY_PY" "$STEP_LOG" --autostart=on \
         >>"$JOURNEY_LOG" 2>&1 || JOURNEY_RC=$?
+    if [[ "$JOURNEY_RC" -eq 0 ]]; then
+        grep -Fq '"autostart-state"' "$STEP_LOG" \
+            || fail "the AT-SPI log has no successful autostart state step"
+    fi
 else
     JOURNEY_RC=0
     : >"$JOURNEY_LOG"
     if [[ "$AUTOSTART" == "off" ]]; then
-        # W1 acceptance row 10b preparation: enable the per-user autostart the
-        # same way the UI's own toggle writes it, then reboot and rerun with
-        # --autostart on.
-        sudo -u "$JOURNEY_USER" mkdir -p "/home/$JOURNEY_USER/.config/autostart"
-        sudo -u "$JOURNEY_USER" tee "$USER_AUTOSTART" >/dev/null <<'ENTRY'
-[Desktop Entry]
-Type=Application
-Name=Kikimora
-Exec=/usr/bin/kikimora-ui --background
-Icon=kikimora
-Terminal=false
-X-GNOME-Autostart-enabled=true
-ENTRY
-        note "per-user autostart entry written; reboot and rerun with --autostart on"
+        note "autostart off observed after reboot"
+    else
+        note "autostart on observed after reboot; the UI remains active for the accessible off toggle"
     fi
 fi
 
-# ---- step 9: collect evidence ----
+# ---- step 9: toggle autostart off through the UI after the reboot-on row ----
+if [[ "$PHASE" == "post-reboot" && "$AUTOSTART" == "on" ]]; then
+    # This UI instance was launched by GNOME from the persisted autostart
+    # setting. Exercise the reverse transition through the same accessible
+    # control before the operator reboots to verify the off state.
+    install -o "$JOURNEY_USER" -g "$JOURNEY_USER" -m 0600 /dev/null "$STEP_LOG"
+    JOURNEY_RC=0
+    # shellcheck disable=SC2024  # root opens the evidence log; the command runs as the desktop user.
+    sudo -u "$JOURNEY_USER" env "${JOURNEY_ENV[@]}" \
+        python3 "$JOURNEY_PY" "$STEP_LOG" --autostart=off \
+        >>"$JOURNEY_LOG" 2>&1 || JOURNEY_RC=$?
+    [[ "$JOURNEY_RC" -eq 0 ]] \
+        || fail "the accessible UI did not disable autostart (see $JOURNEY_LOG)"
+    grep -Fq '"autostart-state"' "$STEP_LOG" \
+        || fail "the AT-SPI log has no successful autostart state step"
+    grep -Fq '"autostart_updated"' "$STEP_LOG" \
+        || fail "the AT-SPI log has no autostart_updated verdict"
+    [[ ! -e "$USER_AUTOSTART" ]] \
+        || fail "autostart remains enabled after the accessible UI toggle"
+    note "autostart disabled through the UI; reboot and rerun with --autostart off"
+fi
+
+# ---- step 10: collect evidence ----
 journalctl -u kikimora-core.service -b >"$ARTIFACT_DIR/core-journal.log" 2>&1 || true
 systemctl status kikimora-core.service --no-pager >"$ARTIFACT_DIR/core-status.log" 2>&1 || true
 /usr/local/bin/kikimora-core status --socket /run/kikimora/core.sock --json \
     >"$ARTIFACT_DIR/core-snapshot.json" 2>/dev/null || true
 cp "$POLKIT_RULE" "$ARTIFACT_DIR/polkit-rule.used" 2>/dev/null || true
 
-# ---- step 10: verdict ----
+# ---- step 11: verdict ----
 if [[ "$PHASE" == "fresh" ]]; then
     if [[ "$JOURNEY_RC" -ne 0 ]]; then
         fail "the journey did not authorize the first run (exit $JOURNEY_RC, see $JOURNEY_LOG)"
@@ -493,9 +588,11 @@ if not snapshot.get("startup_ready"):
     sys.exit("FAIL: the core is not startup_ready after the authorized first run")
 print("PASS: core startup_ready with zero roles after the authorized first run")
 PYVERIFY
-    # Leave the machine in the autostart-off state (acceptance row 10a).
-    rm -f "$USER_AUTOSTART" 2>/dev/null || true
-    note "journey authorized: the same-session Initialize reached a usable first run"
+    [[ -f "$USER_AUTOSTART" ]] \
+        || fail "the UI did not persist autostart enabled after the accessible toggle"
+    grep -Fxq "Exec=/usr/bin/kikimora-ui --background" "$USER_AUTOSTART" \
+        || fail "the UI autostart entry does not target the installed background application"
+    note "journey authorized; autostart enabled through the UI and ready for the reboot-on row"
 else
     [[ "$JOURNEY_RC" -eq 0 ]] || fail "the post-reboot autostart row failed (see $JOURNEY_LOG)"
 fi

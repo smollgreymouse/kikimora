@@ -35,6 +35,7 @@ func TestConnectRoleRejectsTunnelWithoutCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.monitorCancel()
 	defer manager.Close()
 
@@ -122,10 +123,11 @@ func TestAggregateBecomesDegradedAfterTerminalFailure(t *testing.T) {
 // read it back, and refuse garbage without touching the file.
 func TestHandleRoutingLists(t *testing.T) {
 	dir := t.TempDir()
-	manager, err := NewManager([]string{writeConfig(t, dir, "one", "openconnect")}, &fakeLauncher{}, "")
+	manager, err := NewManager([]string{writeConfigWithZone(t, dir, "one", "openconnect", "stable-one")}, &fakeLauncher{}, "")
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.monitorCancel()
 	defer manager.Close()
 	manager.routingDir = t.TempDir()

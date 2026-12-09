@@ -57,7 +57,9 @@ const (
 // Executor serializes endpoint and parking mutations inside the process, the
 // same contract the Linux netlink executor provides.
 type Executor struct {
-	mu sync.Mutex
+	mu             sync.Mutex
+	handoverFences map[handoverFenceKey]routing.HandoverParkAuthorization
+	handoverHolds  map[handoverFenceKey]routing.SelectedRouteHandoverHold
 	// api is the injected IP Helper seam (08D1 §38.4): production uses
 	// realWindowsRouteApi, tests script a fake and assert call order.
 	api windowsRouteApi
@@ -71,6 +73,11 @@ type Executor struct {
 	// (§48.3): the subscription owns it and its cancellation closes the
 	// stream after unregistering exactly once.
 	selectedObserver *selectedObserverSubscription
+}
+
+type handoverFenceKey struct {
+	operationID string
+	prefix      netip.Prefix
 }
 
 // NewExecutor returns one shared executor usable as both RouteManager and
@@ -115,6 +122,393 @@ func (e *Executor) Apply(_ context.Context, tx routing.Transaction) error {
 	return nil
 }
 
+func (e *Executor) ArmSelectedRouteHandoverFence(_ context.Context, authorization routing.HandoverParkAuthorization) error {
+	if err := validateHandoverFence(authorization); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.handoverFences == nil {
+		e.handoverFences = make(map[handoverFenceKey]routing.HandoverParkAuthorization)
+	}
+	key := handoverFenceKey{operationID: authorization.OperationID, prefix: authorization.Prefix}
+	for existingKey, existing := range e.handoverFences {
+		if existingKey == key {
+			if !sameHandoverFence(existing, authorization) {
+				if !canUpgradeHandoverFence(existing, authorization) {
+					return fmt.Errorf("handover fence for %s changed its durable identity", authorization.Prefix)
+				}
+				e.handoverFences[key] = authorization
+			}
+			return nil
+		}
+		if existing.Prefix == authorization.Prefix {
+			return fmt.Errorf("route identity for %s is already fenced by operation %s", authorization.Prefix, existing.OperationID)
+		}
+	}
+	for key := range e.handoverHolds {
+		if key.prefix == authorization.Prefix {
+			return fmt.Errorf("route identity for %s is held by completed handover %s", authorization.Prefix, key.operationID)
+		}
+	}
+	e.handoverFences[key] = authorization
+	return nil
+}
+
+func (e *Executor) SetSelectedRouteHandoverHold(_ context.Context, previous *routing.SelectedRouteHandoverHold, next routing.SelectedRouteHandoverHold) error {
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if previous != nil {
+		if err := previous.Validate(); err != nil {
+			return fmt.Errorf("previous selected-route handover hold: %w", err)
+		}
+		if previous.OriginOperationID != next.OriginOperationID || previous.StopRequestID != next.StopRequestID ||
+			previous.Revision != next.Revision || previous.ActivationID != next.ActivationID ||
+			previous.ModeGeneration != next.ModeGeneration || previous.Zone != next.Zone ||
+			previous.SourceZone != next.SourceZone || previous.SourceRole != next.SourceRole ||
+			previous.TargetKind != next.TargetKind || previous.TargetRole != next.TargetRole ||
+			!sameWindowsHandoverHoldEntries(previous.Entries, next.Entries) {
+			return fmt.Errorf("selected-route handover hold rebind changed its proof identity or narrowed its native-key set")
+		}
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.handoverHolds == nil {
+		e.handoverHolds = make(map[handoverFenceKey]routing.SelectedRouteHandoverHold)
+	}
+
+	if previous != nil {
+		oldCount, nextCount := 0, 0
+		for key, hold := range e.handoverHolds {
+			if key.operationID == previous.OperationID {
+				entry, ok := windowsHandoverHoldEntry(*previous, key.prefix)
+				if !ok || !sameWindowsHandoverHold(hold, *previous) || hold.OperationID != key.operationID || entry.Prefix != key.prefix {
+					return fmt.Errorf("previous selected-route handover hold %s is changed", key.prefix)
+				}
+				oldCount++
+			}
+			if key.operationID == next.OperationID {
+				if !sameWindowsHandoverHold(hold, next) {
+					return fmt.Errorf("successor selected-route handover hold %s is changed", key.prefix)
+				}
+				if _, ok := windowsHandoverHoldEntry(next, key.prefix); !ok {
+					return fmt.Errorf("successor selected-route handover hold has an unjournaled native key %s", key.prefix)
+				}
+				nextCount++
+			}
+		}
+		if nextCount == len(next.Entries) && oldCount == 0 {
+			for key := range e.handoverFences {
+				if key.prefixMatchesWindowsHold(next) {
+					return fmt.Errorf("writer fence %s coexists with its deny-only hold", key.operationID)
+				}
+			}
+			for key := range e.handoverHolds {
+				if key.operationID != next.OperationID && key.prefixMatchesWindowsHold(next) {
+					return fmt.Errorf("deny-only hold %s conflicts with operation %s", key.prefix, key.operationID)
+				}
+			}
+			return nil
+		}
+		if nextCount != 0 && nextCount != len(next.Entries) {
+			return fmt.Errorf("successor selected-route handover hold is only partially installed")
+		}
+		if oldCount != 0 && oldCount != len(previous.Entries) {
+			return fmt.Errorf("previous selected-route handover hold is only partially installed")
+		}
+		if oldCount == len(previous.Entries) {
+			for _, entry := range previous.Entries {
+				delete(e.handoverHolds, handoverFenceKey{operationID: previous.OperationID, prefix: entry.Prefix})
+			}
+		} else {
+			// A checked durable receipt is also the restart authority. If neither
+			// generation is resident, restore the successor hold directly; exact
+			// stale writer fences are converted below under the same lock.
+			for key, auth := range e.handoverFences {
+				if key.operationID != previous.OperationID {
+					if key.prefixMatchesWindowsHold(next) {
+						return fmt.Errorf("another writer fence owns protected prefix %s", key.prefix)
+					}
+					continue
+				}
+				entry, ok := windowsHandoverHoldEntry(*previous, key.prefix)
+				if !ok || !windowsHandoverHoldMatchesWriter(*previous, entry, auth) || auth.PermitRevision+1 != next.Revision {
+					return fmt.Errorf("writer fence for %s does not match the durable handover receipt", key.prefix)
+				}
+				delete(e.handoverFences, key)
+			}
+		}
+		for key := range e.handoverFences {
+			if key.prefixMatchesWindowsHold(next) {
+				return fmt.Errorf("another writer fence owns a protected prefix during hold installation")
+			}
+		}
+		for key := range e.handoverHolds {
+			if key.prefixMatchesWindowsHold(next) && key.operationID != previous.OperationID {
+				return fmt.Errorf("another deny-only hold owns a protected prefix during hold installation")
+			}
+		}
+	} else {
+		writerKeys := make([]handoverFenceKey, 0)
+		for key, auth := range e.handoverFences {
+			if key.operationID != next.OperationID {
+				if key.prefixMatchesWindowsHold(next) {
+					return fmt.Errorf("selected-route handover hold conflicts with writer operation %s", key.operationID)
+				}
+				continue
+			}
+			entry, ok := windowsHandoverHoldEntry(next, key.prefix)
+			if !ok || !windowsHandoverHoldMatchesWriter(next, entry, auth) || auth.PermitRevision+1 != next.Revision {
+				return fmt.Errorf("writer fence for %s does not match the durable handover receipt", key.prefix)
+			}
+			writerKeys = append(writerKeys, key)
+		}
+		if len(writerKeys) != 0 && len(writerKeys) != len(next.Entries) {
+			return fmt.Errorf("completed handover has only %d of %d matching writer fences", len(writerKeys), len(next.Entries))
+		}
+		for key, hold := range e.handoverHolds {
+			if key.operationID == next.OperationID {
+				if !sameWindowsHandoverHold(hold, next) {
+					return fmt.Errorf("selected-route handover hold %s changed its durable identity", key.prefix)
+				}
+				continue
+			}
+			if key.prefixMatchesWindowsHold(next) {
+				return fmt.Errorf("selected-route handover hold conflicts with operation %s", key.operationID)
+			}
+		}
+		for _, key := range writerKeys {
+			delete(e.handoverFences, key)
+		}
+	}
+	for _, entry := range next.Entries {
+		e.handoverHolds[handoverFenceKey{operationID: next.OperationID, prefix: entry.Prefix}] = next
+	}
+	return nil
+}
+
+func (e *Executor) ReleaseSelectedRouteHandoverHold(_ context.Context, hold routing.SelectedRouteHandoverHold) error {
+	if err := hold.Validate(); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, entry := range hold.Entries {
+		key := handoverFenceKey{operationID: hold.OperationID, prefix: entry.Prefix}
+		current, ok := e.handoverHolds[key]
+		if !ok || !sameWindowsHandoverHold(current, hold) {
+			return fmt.Errorf("selected-route handover hold %s does not match its finalization identity", entry.Prefix)
+		}
+	}
+	for key := range e.handoverHolds {
+		if key.operationID == hold.OperationID {
+			if _, ok := windowsHandoverHoldEntry(hold, key.prefix); !ok {
+				return fmt.Errorf("selected-route handover hold has an unjournaled native key %s", key.prefix)
+			}
+		}
+	}
+	for _, entry := range hold.Entries {
+		delete(e.handoverHolds, handoverFenceKey{operationID: hold.OperationID, prefix: entry.Prefix})
+	}
+	return nil
+}
+
+func sameWindowsHandoverHold(left, right routing.SelectedRouteHandoverHold) bool {
+	return left.OperationID == right.OperationID && left.OriginOperationID == right.OriginOperationID &&
+		left.StopRequestID == right.StopRequestID && left.Revision == right.Revision &&
+		left.ActivationID == right.ActivationID && left.ModeGeneration == right.ModeGeneration &&
+		left.Zone == right.Zone && left.SourceZone == right.SourceZone && left.SourceRole == right.SourceRole &&
+		left.TargetKind == right.TargetKind && left.TargetRole == right.TargetRole &&
+		sameWindowsHandoverHoldEntries(left.Entries, right.Entries)
+}
+
+func sameWindowsHandoverHoldEntries(left, right []routing.SelectedRouteHandoverHoldEntry) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func windowsHandoverHoldEntry(hold routing.SelectedRouteHandoverHold, prefix netip.Prefix) (routing.SelectedRouteHandoverHoldEntry, bool) {
+	for _, entry := range hold.Entries {
+		if entry.Prefix == prefix {
+			return entry, true
+		}
+	}
+	return routing.SelectedRouteHandoverHoldEntry{}, false
+}
+
+func windowsHandoverHoldMatchesWriter(hold routing.SelectedRouteHandoverHold, entry routing.SelectedRouteHandoverHoldEntry, auth routing.HandoverParkAuthorization) bool {
+	return auth.OperationID == hold.OperationID && auth.ActivationID == hold.ActivationID &&
+		auth.ModeGeneration == hold.ModeGeneration && auth.Zone == hold.Zone && auth.SourceZone == hold.SourceZone &&
+		auth.Prefix == entry.Prefix && auth.LookupDestination == entry.Prefix.Addr() &&
+		auth.SourceRole == hold.SourceRole && auth.TargetKind == hold.TargetKind && auth.TargetRole == hold.TargetRole &&
+		auth.RecoveryAction == "" && auth.WriteAction == "" && auth.SourceIdentity == entry.SourceIdentity &&
+		auth.ParkIdentity == entry.ParkIdentity && auth.TargetIdentity == entry.TargetIdentity &&
+		!auth.SourceRouteAbsent && !auth.SourceRouteConfirmed && !auth.ParkRemovalAfterRestorePending && !auth.RollbackPending
+}
+
+func (key handoverFenceKey) prefixMatchesWindowsHold(hold routing.SelectedRouteHandoverHold) bool {
+	_, ok := windowsHandoverHoldEntry(hold, key.prefix)
+	return ok
+}
+
+func (e *Executor) ReleaseSelectedRouteHandoverFence(_ context.Context, operationID string) error {
+	if operationID == "" {
+		return fmt.Errorf("handover fence release requires an operation id")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for key := range e.handoverFences {
+		if key.operationID == operationID {
+			delete(e.handoverFences, key)
+		}
+	}
+	return nil
+}
+
+func validateHandoverFence(authorization routing.HandoverParkAuthorization) error {
+	sourceOnlyTarget := authorization.TargetKind.IsSourceOnly()
+	if authorization.OperationID == "" || authorization.ActivationID == "" ||
+		authorization.ModeGeneration == 0 || authorization.PermitRevision == 0 ||
+		authorization.Zone == "" || authorization.SourceZone == "" ||
+		authorization.SourceRole == "" || (sourceOnlyTarget && authorization.TargetRole != "") ||
+		(!sourceOnlyTarget && authorization.TargetRole == "") ||
+		!authorization.Prefix.IsValid() || authorization.Prefix != authorization.Prefix.Masked() {
+		return fmt.Errorf("selected-route handover fence has incomplete identity")
+	}
+	if authorization.TargetKind != "" && authorization.TargetKind != routing.HandoverTargetRole && !sourceOnlyTarget {
+		return fmt.Errorf("selected-route handover fence has unknown target kind %q", authorization.TargetKind)
+	}
+	if authorization.RecoveryAction != "" && authorization.RecoveryAction != routing.HandoverRecoveryRestoreCommittedOwner {
+		return fmt.Errorf("selected-route handover fence has unknown recovery action %q", authorization.RecoveryAction)
+	}
+	if authorization.TargetKind == routing.HandoverTargetRestoreCommittedOwner &&
+		authorization.RecoveryAction != routing.HandoverRecoveryRestoreCommittedOwner {
+		return fmt.Errorf("committed-owner restore target has no restricted recovery action")
+	}
+	if authorization.RecoveryAction != "" && !sourceOnlyTarget {
+		return fmt.Errorf("selected-route recovery action is valid only for a source-only target")
+	}
+	if err := authorization.SourceIdentity.Validate(authorization.Prefix); err != nil {
+		return fmt.Errorf("selected-route handover source fence: %w", err)
+	}
+	if sourceOnlyTarget {
+		if authorization.TargetIdentity != (routing.SelectedRouteIdentity{}) {
+			return fmt.Errorf("source-only handover fence contains a target route identity")
+		}
+	} else if err := authorization.TargetIdentity.Validate(authorization.Prefix); err != nil {
+		return fmt.Errorf("selected-route handover target fence: %w", err)
+	}
+	if authorization.RestoreIdentity != (routing.SelectedRouteIdentity{}) {
+		if authorization.RecoveryAction != routing.HandoverRecoveryRestoreCommittedOwner || !sourceOnlyTarget {
+			return fmt.Errorf("restore identity is valid only for source-only committed-owner recovery")
+		}
+		if err := authorization.RestoreIdentity.Validate(authorization.Prefix); err != nil {
+			return fmt.Errorf("selected-route handover restore fence: %w", err)
+		}
+		if authorization.RestoreToadGeneration == 0 {
+			return fmt.Errorf("selected-route handover restore fence has no Toad generation")
+		}
+	} else if authorization.RestoreToadGeneration != 0 {
+		return fmt.Errorf("selected-route handover restore fence has a generation without identity")
+	}
+	if err := authorization.ParkIdentity.Validate(authorization.Prefix); err != nil {
+		return fmt.Errorf("selected-route handover park fence: %w", err)
+	}
+	if !sourceOnlyTarget && authorization.SourceIdentity == authorization.TargetIdentity {
+		return fmt.Errorf("selected-route handover source and target identities are indistinguishable")
+	}
+	return nil
+}
+
+func sameHandoverFence(left, right routing.HandoverParkAuthorization) bool {
+	return left.OperationID == right.OperationID && left.ActivationID == right.ActivationID &&
+		left.ModeGeneration == right.ModeGeneration && left.Zone == right.Zone && left.SourceZone == right.SourceZone &&
+		left.PermitRevision == right.PermitRevision && left.RecoveryAction == right.RecoveryAction &&
+		left.Prefix == right.Prefix && left.SourceRole == right.SourceRole && left.TargetRole == right.TargetRole &&
+		left.TargetKind == right.TargetKind && left.SourceIdentity == right.SourceIdentity && left.ParkIdentity == right.ParkIdentity &&
+		left.TargetIdentity == right.TargetIdentity && left.RestoreIdentity == right.RestoreIdentity &&
+		left.RestoreToadGeneration == right.RestoreToadGeneration
+}
+
+func canUpgradeHandoverFence(old, next routing.HandoverParkAuthorization) bool {
+	directRestore := old.OperationID == next.OperationID && old.ActivationID == next.ActivationID &&
+		old.ModeGeneration == next.ModeGeneration && old.Zone == next.Zone && old.SourceZone == next.SourceZone &&
+		old.PermitRevision+1 == next.PermitRevision && old.RecoveryAction == "" &&
+		next.RecoveryAction == routing.HandoverRecoveryRestoreCommittedOwner &&
+		old.TargetKind == routing.HandoverTargetDirect && next.TargetKind == routing.HandoverTargetDirect &&
+		old.TargetRole == "" && next.TargetRole == "" && old.Prefix == next.Prefix &&
+		old.SourceRole == next.SourceRole && old.SourceIdentity == next.SourceIdentity &&
+		old.ParkIdentity == next.ParkIdentity && old.TargetIdentity == (routing.SelectedRouteIdentity{}) &&
+		next.TargetIdentity == (routing.SelectedRouteIdentity{})
+	rebindRestore := old.OperationID == next.OperationID && old.ActivationID == next.ActivationID &&
+		old.ModeGeneration == next.ModeGeneration && old.Zone == next.Zone && old.SourceZone == next.SourceZone &&
+		old.PermitRevision+1 == next.PermitRevision &&
+		old.RecoveryAction == routing.HandoverRecoveryRestoreCommittedOwner &&
+		next.RecoveryAction == routing.HandoverRecoveryRestoreCommittedOwner &&
+		old.TargetKind == next.TargetKind && old.TargetKind.IsSourceOnly() &&
+		old.TargetRole == "" && next.TargetRole == "" && old.Prefix == next.Prefix &&
+		old.SourceRole == next.SourceRole && old.SourceIdentity == next.SourceIdentity &&
+		old.ParkIdentity == next.ParkIdentity &&
+		old.TargetIdentity == (routing.SelectedRouteIdentity{}) && next.TargetIdentity == (routing.SelectedRouteIdentity{}) &&
+		next.RestoreIdentity != (routing.SelectedRouteIdentity{}) && next.RestoreToadGeneration != 0 &&
+		(old.RestoreIdentity != next.RestoreIdentity || old.RestoreToadGeneration != next.RestoreToadGeneration)
+	return directRestore || rebindRestore
+}
+
+func (e *Executor) requireHandoverPermit(authorization routing.HandoverParkAuthorization, action routing.HandoverRouteWriteAction) error {
+	key := handoverFenceKey{operationID: authorization.OperationID, prefix: authorization.Prefix}
+	fence, ok := e.handoverFences[key]
+	if !ok || !sameHandoverFence(fence, authorization) {
+		return fmt.Errorf("selected-route handover %s has no matching writer fence", authorization.Prefix)
+	}
+	if authorization.WriteAction != action {
+		return fmt.Errorf("selected-route handover %s permit %q does not authorize %q", authorization.Prefix, authorization.WriteAction, action)
+	}
+	if authorization.RecoveryAction == routing.HandoverRecoveryRestoreCommittedOwner &&
+		action != routing.HandoverWriteSourceRestore && action != routing.HandoverWriteSourceParkRemoveAfterRestore {
+		return fmt.Errorf("committed-owner recovery permit authorizes only source restoration and its proven park removal")
+	}
+	if authorization.RecoveryAction == "" && action == routing.HandoverWriteSourceRestore &&
+		authorization.TargetKind == routing.HandoverTargetDirect {
+		return fmt.Errorf("direct source restoration has no committed-owner recovery permit")
+	}
+	needsRollback := action == routing.HandoverWriteSourceRestore || action == routing.HandoverWriteTargetRemove
+	committedOwnerRestore := action == routing.HandoverWriteSourceRestore &&
+		authorization.RecoveryAction == routing.HandoverRecoveryRestoreCommittedOwner
+	if needsRollback && !authorization.RollbackPending && !committedOwnerRestore {
+		return fmt.Errorf("selected-route handover %s rollback write has no durable rollback phase", authorization.Prefix)
+	}
+	return nil
+}
+
+func (e *Executor) denyFencedRouteMutation(prefix netip.Prefix, identity routing.SelectedRouteIdentity) error {
+	for _, fence := range e.handoverFences {
+		if fence.Prefix == prefix {
+			// A same-prefix writer can replace a selected row with a different
+			// native identity. Keep the whole protected prefix closed to ordinary
+			// route mutations; the operation permit still binds the exact row.
+			_ = identity
+			return fmt.Errorf("selected route prefix %s is fenced by handover operation %s", prefix, fence.OperationID)
+		}
+	}
+	for key := range e.handoverHolds {
+		if key.prefix == prefix {
+			_ = identity
+			return fmt.Errorf("selected route prefix %s is held deny-only by completed handover %s", prefix, key.operationID)
+		}
+	}
+	return nil
+}
+
 func (e *Executor) applyOperation(op routing.Operation) error {
 	switch op.Kind {
 	case "rule", "delete-rule":
@@ -124,6 +518,11 @@ func (e *Executor) applyOperation(op routing.Operation) error {
 		row, err := e.rowForOperation(op)
 		if err != nil {
 			return err
+		}
+		if op.Kind == "delete-route" {
+			if err := e.denyFencedOperation(op, row); err != nil {
+				return err
+			}
 		}
 		if err := e.api.deleteRoute(&row); err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) {
 			return fmt.Errorf("delete %s on windows: %w", op.Prefix, err)
@@ -146,6 +545,11 @@ func (e *Executor) applyOperation(op routing.Operation) error {
 		if err != nil {
 			return err
 		}
+		if op.Kind == "route" {
+			if err := e.denyFencedOperation(op, row); err != nil {
+				return err
+			}
+		}
 		if err := e.api.createRoute(&row); err != nil {
 			if errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
 				// Replace semantics: drop the stale row and recreate it with
@@ -161,6 +565,22 @@ func (e *Executor) applyOperation(op routing.Operation) error {
 		}
 		return nil
 	}
+}
+
+func (e *Executor) denyFencedOperation(op routing.Operation, row winipcfg.MibIPforwardRow2) error {
+	prefix, err := netip.ParsePrefix(op.Prefix)
+	if err != nil {
+		return err
+	}
+	protocol := op.Protocol
+	if protocol == 0 {
+		protocol = int(row.Protocol)
+	}
+	identity := routing.SelectedRouteIdentity{
+		Table: op.Table, IfIndex: int(row.InterfaceIndex), NextHop: op.Gateway,
+		Protocol: protocol, Metric: row.Metric, InterfaceLuid: uint64(row.InterfaceLUID),
+	}
+	return e.denyFencedRouteMutation(prefix, identity)
 }
 
 // ReconcileEndpointPolicy installs the endpoint host routes on the physical
@@ -307,7 +727,8 @@ func selectedRowsFor(current *routing.KernelState, prefix netip.Prefix) []routin
 					Metric:        row.Metric,
 					InterfaceLuid: row.InterfaceLuid,
 				},
-				Description: description,
+				Description:         description,
+				MayBeSelectedWriter: row.Protocol == ownedRouteProtocol,
 			})
 			continue
 		}
@@ -327,10 +748,16 @@ func selectedRowsFor(current *routing.KernelState, prefix netip.Prefix) []routin
 		// matches. Pre-schema2 protocol-4 rows are never adopted; the
 		// upgrade choreography drains them.
 		if identity.Validate(prefix) != nil || identity.Protocol != ownedRouteProtocol {
-			rows = append(rows, routing.SelectedKernelRow{Kind: routing.SelectedKernelForeign, Description: description})
+			rows = append(rows, routing.SelectedKernelRow{
+				Kind: routing.SelectedKernelForeign, Description: description,
+				MayBeSelectedWriter: row.Protocol == ownedRouteProtocol,
+			})
 			continue
 		}
-		rows = append(rows, routing.SelectedKernelRow{Kind: routing.SelectedKernelRoute, Route: identity, Description: description})
+		rows = append(rows, routing.SelectedKernelRow{
+			Kind: routing.SelectedKernelRoute, Route: identity, Description: description,
+			MayBeSelectedWriter: row.Protocol == ownedRouteProtocol,
+		})
 	}
 	return rows
 }
@@ -429,6 +856,11 @@ func (e *Executor) ReconcileSelectedRoute(_ context.Context, desired routing.Sel
 	if record == nil {
 		return routing.SelectedReconcileResult{}, fmt.Errorf("selected route %v is not registered", desired.Prefix)
 	}
+	if action != routing.SelectedActionNone {
+		if err := e.denyFencedRouteMutation(desired.Prefix, record.Desired); err != nil {
+			return routing.SelectedReconcileResult{}, err
+		}
+	}
 	mutated := false
 	switch action {
 	case routing.SelectedActionNone:
@@ -505,6 +937,77 @@ func (e *Executor) ReconcileSelectedRoute(_ context.Context, desired routing.Sel
 	}
 	if verified != routing.SelectedActionNone {
 		return routing.SelectedReconcileResult{}, fmt.Errorf("selected route %v still needs %d after the apply", desired.Prefix, verified)
+	}
+	return routing.SelectedReconcileResult{Mutated: mutated, Verified: record.Desired}, nil
+}
+
+// PreflightTransferredSelectedRoute is the optional journal-authorized
+// handover path. It takes the executor lock and refreshes the kernel snapshot
+// before accepting the exact park/source proof.
+func (e *Executor) PreflightTransferredSelectedRoute(_ context.Context, prefix netip.Prefix, desired routing.SelectedRouteIdentity, record *routing.SelectedRoute, auth routing.HandoverParkAuthorization) error {
+	if record == nil || !prefix.IsValid() || prefix != prefix.Masked() || record.Prefix != prefix || desired != auth.TargetIdentity {
+		return fmt.Errorf("transferred selected-route preflight has inconsistent target identity")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	snapshot, err := e.stableSelectedRefreshLocked()
+	if err != nil {
+		return err
+	}
+	_, err = routing.PlanTransferredSelectedRoute(snapshot[prefix], record, auth)
+	return err
+}
+
+// ReconcileTransferredSelectedRoute keeps the exact authorized park in the
+// FIB while installing the target route. A fresh snapshot under e.mu verifies
+// the source absence and park identity both before mutation and after read-back.
+func (e *Executor) ReconcileTransferredSelectedRoute(_ context.Context, desired routing.SelectedRouteDesired, record *routing.SelectedRoute, auth routing.HandoverParkAuthorization) (routing.SelectedReconcileResult, error) {
+	if record == nil || !desired.Prefix.IsValid() || desired.Prefix != desired.Prefix.Masked() ||
+		desired.Prefix != record.Prefix || desired.Role != record.Role || desired.IfIndex <= 0 ||
+		auth.TargetIdentity != record.Desired || auth.Prefix != desired.Prefix {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("transferred selected-route reconcile has inconsistent target identity")
+	}
+	if record.State != routing.SelectedApplying && record.State != routing.SelectedActive {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("transferred selected route %s requires applying or active state", desired.Prefix)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.requireHandoverPermit(auth, routing.HandoverWriteTargetInstall); err != nil {
+		return routing.SelectedReconcileResult{}, err
+	}
+	snapshot, err := e.stableSelectedRefreshLocked()
+	if err != nil {
+		return routing.SelectedReconcileResult{}, err
+	}
+	action, err := routing.PlanTransferredSelectedRoute(snapshot[desired.Prefix], record, auth)
+	if err != nil {
+		return routing.SelectedReconcileResult{}, err
+	}
+	mutated := false
+	if action == routing.SelectedActionAdd {
+		row, rowErr := e.rowForOperation(selectedRouteOperation(desired.Prefix, record.Desired))
+		if rowErr != nil {
+			return routing.SelectedReconcileResult{}, rowErr
+		}
+		if err := e.api.createRoute(&row); err != nil && !errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
+			return routing.SelectedReconcileResult{}, err
+		}
+		mutated = true
+	}
+	verifiedRows := snapshot[desired.Prefix]
+	if mutated {
+		snapshot, err = e.stableSelectedRefreshLocked()
+		if err != nil {
+			return routing.SelectedReconcileResult{}, err
+		}
+		verifiedRows = snapshot[desired.Prefix]
+	}
+	verified, err := routing.PlanTransferredSelectedRoute(verifiedRows, record, auth)
+	if err != nil {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("transferred selected route %s failed read-back: %w", desired.Prefix, err)
+	}
+	if verified != routing.SelectedActionNone {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("transferred selected route %s is not installed", desired.Prefix)
 	}
 	return routing.SelectedReconcileResult{Mutated: mutated, Verified: record.Desired}, nil
 }
@@ -593,6 +1096,161 @@ func (e *Executor) RemoveSelectedRoute(_ context.Context, record routing.Selecte
 				return err
 			}
 			break
+		}
+	}
+	return nil
+}
+
+func (e *Executor) WithdrawHandoverSourceRoute(_ context.Context, record routing.SelectedRoute, auth routing.HandoverParkAuthorization) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.requireHandoverPermit(auth, routing.HandoverWriteSourceWithdraw); err != nil {
+		return err
+	}
+	if record.Prefix != auth.Prefix || record.Role != auth.SourceRole || record.Desired != auth.SourceIdentity {
+		return fmt.Errorf("handover source withdrawal does not match the fenced source identity")
+	}
+	snapshot, err := e.stableSelectedRefreshLocked()
+	if err != nil {
+		return err
+	}
+	rows := snapshot[auth.Prefix]
+	parkPresent, sourcePresent, targetPresent := false, false, false
+	for _, row := range rows {
+		parkPresent = parkPresent || row.Kind == routing.SelectedKernelPark && row.Park == auth.ParkIdentity
+		sourcePresent = sourcePresent || routing.SelectedRowMatchesIdentity(row, auth.SourceIdentity)
+		targetPresent = targetPresent || routing.SelectedRowMatchesIdentity(row, auth.TargetIdentity)
+	}
+	if !parkPresent || targetPresent {
+		return fmt.Errorf("handover source withdrawal for %s lacks the exact park or target state", auth.Prefix)
+	}
+	if sourcePresent {
+		row, err := e.rowForOperation(deleteRouteOperation(auth.Prefix, auth.SourceIdentity))
+		if err != nil {
+			return err
+		}
+		if err := e.api.deleteRoute(&row); err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) {
+			return err
+		}
+	}
+	snapshot, err = e.stableSelectedRefreshLocked()
+	if err != nil {
+		return err
+	}
+	for _, row := range snapshot[auth.Prefix] {
+		if routing.SelectedRowMatchesIdentity(row, auth.SourceIdentity) || routing.SelectedRowMatchesIdentity(row, auth.TargetIdentity) {
+			return fmt.Errorf("handover source withdrawal for %s did not leave only the exact park", auth.Prefix)
+		}
+	}
+	return nil
+}
+
+func (e *Executor) RestoreHandoverSourceRoute(_ context.Context, desired routing.SelectedRouteDesired, record *routing.SelectedRoute, auth routing.HandoverParkAuthorization) (routing.SelectedReconcileResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.requireHandoverPermit(auth, routing.HandoverWriteSourceRestore); err != nil {
+		return routing.SelectedReconcileResult{}, err
+	}
+	restoreIdentity := auth.CommittedOwnerRestoreIdentity()
+	if record == nil || desired.Prefix != auth.Prefix || desired.Role != auth.SourceRole ||
+		record.Prefix != auth.Prefix || record.Role != auth.SourceRole || record.Desired != restoreIdentity ||
+		desired.IfIndex != restoreIdentity.IfIndex ||
+		(auth.RestoreToadGeneration != 0 && record.ToadGeneration != auth.RestoreToadGeneration) {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("handover source restore does not match the fenced restore identity/generation")
+	}
+	snapshot, err := e.stableSelectedRefreshLocked()
+	if err != nil {
+		return routing.SelectedReconcileResult{}, err
+	}
+	rows := snapshot[auth.Prefix]
+	parkCount, sourceCount := 0, 0
+	for _, row := range rows {
+		if row.Kind == routing.SelectedKernelPark {
+			if row.Park != auth.ParkIdentity {
+				return routing.SelectedReconcileResult{}, fmt.Errorf("handover source restore for %s found a replaced park", auth.Prefix)
+			}
+			parkCount++
+		} else if row.Kind == routing.SelectedKernelRoute {
+			if !routing.SelectedRowMatchesIdentity(row, restoreIdentity) {
+				return routing.SelectedReconcileResult{}, fmt.Errorf("handover source restore for %s found an old or foreign selected row", auth.Prefix)
+			}
+			sourceCount++
+		} else {
+			return routing.SelectedReconcileResult{}, fmt.Errorf("handover source restore for %s found a foreign row: %s", auth.Prefix, row.Description)
+		}
+	}
+	if parkCount != 1 || sourceCount > 1 {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("handover source restore for %s requires one exact park and no duplicate restore row", auth.Prefix)
+	}
+	mutated := false
+	if sourceCount == 0 {
+		row, err := e.rowForOperation(selectedRouteOperation(auth.Prefix, restoreIdentity))
+		if err != nil {
+			return routing.SelectedReconcileResult{}, err
+		}
+		if err := e.api.createRoute(&row); err != nil && !errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
+			return routing.SelectedReconcileResult{}, err
+		}
+		mutated = true
+	}
+	snapshot, err = e.stableSelectedRefreshLocked()
+	if err != nil {
+		return routing.SelectedReconcileResult{}, err
+	}
+	verifiedCount := 0
+	for _, row := range snapshot[auth.Prefix] {
+		if routing.SelectedRowMatchesIdentity(row, restoreIdentity) {
+			verifiedCount++
+		} else if row.Kind == routing.SelectedKernelRoute {
+			return routing.SelectedReconcileResult{}, fmt.Errorf("handover source restore for %s read back an old or foreign route", auth.Prefix)
+		}
+	}
+	if verifiedCount == 1 {
+		return routing.SelectedReconcileResult{Mutated: mutated, Verified: restoreIdentity}, nil
+	}
+	return routing.SelectedReconcileResult{}, fmt.Errorf("handover source restore for %s failed exact read-back", auth.Prefix)
+}
+
+func (e *Executor) RemoveHandoverTargetRoute(_ context.Context, record routing.SelectedRoute, auth routing.HandoverParkAuthorization) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.requireHandoverPermit(auth, routing.HandoverWriteTargetRemove); err != nil {
+		return err
+	}
+	if record.Prefix != auth.Prefix || record.Role != auth.TargetRole ||
+		(record.Desired != auth.TargetIdentity && (record.Owned == nil || *record.Owned != auth.TargetIdentity)) {
+		return fmt.Errorf("handover target removal does not match the fenced target identity")
+	}
+	snapshot, err := e.stableSelectedRefreshLocked()
+	if err != nil {
+		return err
+	}
+	parkPresent, sourcePresent, targetPresent := false, false, false
+	for _, row := range snapshot[auth.Prefix] {
+		parkPresent = parkPresent || row.Kind == routing.SelectedKernelPark && row.Park == auth.ParkIdentity
+		sourcePresent = sourcePresent || routing.SelectedRowMatchesIdentity(row, auth.SourceIdentity)
+		targetPresent = targetPresent || routing.SelectedRowMatchesIdentity(row, auth.TargetIdentity)
+	}
+	if !parkPresent {
+		return fmt.Errorf("handover target removal for %s requires the exact park", auth.Prefix)
+	}
+	_ = sourcePresent
+	if targetPresent {
+		row, err := e.rowForOperation(deleteRouteOperation(auth.Prefix, auth.TargetIdentity))
+		if err != nil {
+			return err
+		}
+		if err := e.api.deleteRoute(&row); err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) {
+			return err
+		}
+	}
+	snapshot, err = e.stableSelectedRefreshLocked()
+	if err != nil {
+		return err
+	}
+	for _, row := range snapshot[auth.Prefix] {
+		if routing.SelectedRowMatchesIdentity(row, auth.TargetIdentity) {
+			return fmt.Errorf("handover target removal for %s failed exact read-back", auth.Prefix)
 		}
 	}
 	return nil

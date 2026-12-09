@@ -116,3 +116,11 @@ func specPort(spec EndpointSpec) uint16 {
 	return 443
 }
 func (m *Manager) Snapshot() State { m.mu.Lock(); defer m.mu.Unlock(); return m.State }
+
+// Clear forgets the manager's endpoint snapshot after the owning policy has
+// been explicitly withdrawn and verified by its caller.
+func (m *Manager) Clear() {
+	m.mu.Lock()
+	m.State = State{}
+	m.mu.Unlock()
+}

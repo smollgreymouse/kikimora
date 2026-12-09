@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/smollgreymouse/kikimora/toad/internal/config"
 	"github.com/smollgreymouse/kikimora/toad/internal/core"
 	"github.com/smollgreymouse/kikimora/toad/internal/endpoint"
 	"github.com/smollgreymouse/kikimora/toad/internal/leshy"
@@ -47,9 +48,16 @@ func selectedCheckpointFile(t *testing.T, dir, role string) routing.SelectedRout
 func TestRetirePublicationRetiresExactZoneAndStaysFrozen(t *testing.T) {
 	fake := newSelectedRoutesFake()
 	manager, dirs := twoRoleSelectedManager(t, fake)
+	manager.SetBypassOwner(func() BypassOwnerDecision {
+		return BypassOwnerDecision{Role: "primary", Available: true, Epoch: 1}
+	})
 	primaryIntent := LeshyRouteIntent{Zone: "primary", Prefix: "203.0.113.10/32", Source: LeshyRouteDNS}
+	bypassIntent := LeshyRouteIntent{Zone: config.BypassList, Prefix: "203.0.113.12/32", Source: LeshyRouteDNS}
 	secondaryIntent := LeshyRouteIntent{Zone: "secondary", Prefix: "203.0.113.11/32", Source: LeshyRouteDNS}
 	if _, err := manager.Ensure(context.Background(), primaryIntent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.Ensure(context.Background(), bypassIntent); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := manager.Ensure(context.Background(), secondaryIntent); err != nil {
@@ -59,8 +67,8 @@ func TestRetirePublicationRetiresExactZoneAndStaysFrozen(t *testing.T) {
 	if _, err := manager.Ensure(context.Background(), primaryIntent); err != nil {
 		t.Fatal(err)
 	}
-	if fake.reconcileCount() != 2 {
-		t.Fatalf("reconciles before retirement = %d, want 2 (fast path on)", fake.reconcileCount())
+	if fake.reconcileCount() != 3 {
+		t.Fatalf("reconciles before retirement = %d, want 3 (fast path on)", fake.reconcileCount())
 	}
 
 	before := manager.currentGeneration("primary")
@@ -74,8 +82,8 @@ func TestRetirePublicationRetiresExactZoneAndStaysFrozen(t *testing.T) {
 	if manager.currentGeneration("primary") != generation {
 		t.Fatal("the retirement did not leave the advanced generation in place")
 	}
-	if snapshot := manager.RegistrySnapshot("primary"); len(snapshot) != 0 {
-		t.Fatalf("retired ownership survived: %#v", snapshot)
+	if snapshot := manager.RegistrySnapshot("primary"); len(snapshot) != 1 || snapshot[0].Zone != config.BypassList {
+		t.Fatalf("zone-specific retirement should preserve the same role's bypass ownership: %#v", snapshot)
 	}
 	if snapshot := manager.RegistrySnapshot("secondary"); len(snapshot) != 1 || snapshot[0].Zone != "secondary" {
 		t.Fatalf("the unrelated role's ownership did not survive: %#v", snapshot)
@@ -90,8 +98,8 @@ func TestRetirePublicationRetiresExactZoneAndStaysFrozen(t *testing.T) {
 	if checkpoint.RouteGeneration != generation {
 		t.Fatalf("checkpoint generation = %d, want %d", checkpoint.RouteGeneration, generation)
 	}
-	if len(checkpoint.Entries) != 0 {
-		t.Fatalf("checkpoint kept retired ownership: %#v", checkpoint.Entries)
+	if len(checkpoint.Entries) != 1 || checkpoint.Entries[0].Zone != config.BypassList {
+		t.Fatalf("checkpoint did not preserve only the other-zone ownership: %#v", checkpoint.Entries)
 	}
 
 	// A successful republish (OpenPublication) reopens admission without
@@ -106,12 +114,62 @@ func TestRetirePublicationRetiresExactZoneAndStaysFrozen(t *testing.T) {
 	if _, err := manager.Ensure(context.Background(), primaryIntent); err != nil {
 		t.Fatalf("Ensure after the republish: %v", err)
 	}
-	if fake.reconcileCount() != 3 {
-		t.Fatalf("reconciles after the republish = %d, want 3 (token cleared by the retirement)", fake.reconcileCount())
+	if fake.reconcileCount() != 4 {
+		t.Fatalf("reconciles after the republish = %d, want 4 (token cleared by the retirement)", fake.reconcileCount())
 	}
 	// The secondary role was never touched.
 	if manager.currentGeneration("secondary") != 1 {
 		t.Fatalf("unrelated role generation = %d, want the untouched 1", manager.currentGeneration("secondary"))
+	}
+}
+
+func TestRetireRoleOwnershipRetiresEveryZoneAndStaysFrozen(t *testing.T) {
+	fake := newSelectedRoutesFake()
+	manager, dirs := twoRoleSelectedManager(t, fake)
+	manager.SetBypassOwner(func() BypassOwnerDecision {
+		return BypassOwnerDecision{Role: "primary", Available: true, Epoch: 1}
+	})
+	primaryIntent := LeshyRouteIntent{Zone: "primary", Prefix: "203.0.113.20/32", Source: LeshyRouteDNS}
+	bypassIntent := LeshyRouteIntent{Zone: config.BypassList, Prefix: "203.0.113.21/32", Source: LeshyRouteDNS}
+	secondaryIntent := LeshyRouteIntent{Zone: "secondary", Prefix: "203.0.113.22/32", Source: LeshyRouteDNS}
+	for _, intent := range []LeshyRouteIntent{primaryIntent, bypassIntent, secondaryIntent} {
+		if _, err := manager.Ensure(context.Background(), intent); err != nil {
+			t.Fatalf("Ensure %s: %v", intent.Zone, err)
+		}
+	}
+
+	beforePrimary := manager.currentGeneration("primary")
+	beforeSecondary := manager.currentGeneration("secondary")
+	generation, checkpointWriteDeferred, err := manager.RetireRoleOwnership(context.Background(), "primary")
+	if err != nil {
+		t.Fatalf("RetireRoleOwnership: %v", err)
+	}
+	if checkpointWriteDeferred {
+		t.Fatal("ordinary role retirement unexpectedly deferred its checkpoint write")
+	}
+	if generation != beforePrimary+1 || manager.currentGeneration("primary") != generation {
+		t.Fatalf("role-wide retirement generation = %d, before %d", generation, beforePrimary)
+	}
+	if snapshot := manager.RegistrySnapshot("primary"); len(snapshot) != 0 {
+		t.Fatalf("role-wide retirement left selected ownership: %#v", snapshot)
+	}
+	if snapshot := manager.RegistrySnapshot("secondary"); len(snapshot) != 1 || snapshot[0].Zone != "secondary" {
+		t.Fatalf("role-wide retirement changed the other role's ownership: %#v", snapshot)
+	}
+	if manager.currentGeneration("secondary") != beforeSecondary {
+		t.Fatalf("unrelated role generation changed from %d to %d", beforeSecondary, manager.currentGeneration("secondary"))
+	}
+	for _, intent := range []LeshyRouteIntent{primaryIntent, bypassIntent} {
+		if _, err := manager.Ensure(context.Background(), intent); !errors.As(err, new(*SelectedRouteDeniedError)) {
+			t.Fatalf("role-wide retirement reopened %s admission: %v", intent.Zone, err)
+		}
+	}
+	if _, err := manager.Ensure(context.Background(), secondaryIntent); err != nil {
+		t.Fatalf("role-wide retirement blocked the other role: %v", err)
+	}
+	checkpoint := selectedCheckpointFile(t, dirs["primary"], "primary")
+	if checkpoint.RouteGeneration != generation || len(checkpoint.Entries) != 0 {
+		t.Fatalf("role-wide checkpoint = generation %d entries %#v, want %d and empty", checkpoint.RouteGeneration, checkpoint.Entries, generation)
 	}
 }
 
@@ -165,7 +223,7 @@ func managedPublicationDriver(t *testing.T, bridge *scriptedLeshyBridge) (*Manag
 	runtime := readyRuntime("primary", true, true)
 	manager.selectedRoutes.roleRuntime = func(string) (core.RoleRuntime, bool) { return runtime, true }
 	manager.product.UpdateRoleResources("primary", endpoint.State{}, leshy.PublicationState{}, parking.State{}, runtime.Validation)
-	manager.SetRecoveryDriver(NewRecoveryDriver(manager, RecoveryServices{Executor: &routing.Fake{}, Leshy: bridge}))
+	manager.SetRecoveryDriver(NewRecoveryDriver(manager, RecoveryServices{Routes: fake, Executor: &routing.Fake{}, Leshy: bridge}))
 	driver := manager.recoveryDriver.(*recoveryDriver)
 	return manager, driver, fake
 }
@@ -180,7 +238,7 @@ func TestReleasePublicationFreezesAdmissionAndPublishesGeneration(t *testing.T) 
 	}
 	before := manager.selectedRoutes.currentGeneration("primary")
 
-	if errs := driver.releaseManagedSelected(context.Background(), "primary"); len(errs) > 0 {
+	if errs := driver.releaseManagedSelected(context.Background(), "primary", false); len(errs) > 0 {
 		t.Fatalf("releaseManagedSelected: %v", errors.Join(errs...))
 	}
 	generation := manager.selectedRoutes.currentGeneration("primary")
@@ -224,6 +282,40 @@ func TestReleasePublicationFreezesAdmissionAndPublishesGeneration(t *testing.T) 
 		Zone: "primary", Prefix: "203.0.113.14/32", Source: LeshyRouteDNS,
 	}); err != nil {
 		t.Fatalf("Ensure after the republish: %v", err)
+	}
+}
+
+func TestReleaseManagedSelectedForDisconnectAllKeepsEmptyActivationCheckpoint(t *testing.T) {
+	bridge := &scriptedLeshyBridge{}
+	manager, driver, _ := managedPublicationDriver(t, bridge)
+	if _, err := manager.selectedRoutes.Ensure(context.Background(), LeshyRouteIntent{
+		Zone: "primary", Prefix: "203.0.113.10/32", Source: LeshyRouteDNS,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if errs := driver.releaseManagedSelected(context.Background(), "primary", true); len(errs) > 0 {
+		t.Fatalf("releaseManagedSelected for DisconnectAll: %v", errors.Join(errs...))
+	}
+
+	path := filepath.Join(configStateDir(t, manager, "primary"), "selected-routes.json")
+	checkpoint, err := routing.ReadSelectedRoutesCheckpoint(path)
+	if err != nil {
+		t.Fatalf("read retained all-off checkpoint: %v", err)
+	}
+	if checkpoint.Role != "primary" || checkpoint.Platform != routing.RuntimeCheckpointPlatform() {
+		t.Fatalf("retained checkpoint identity = role %q platform %q", checkpoint.Role, checkpoint.Platform)
+	}
+	manager.mu.Lock()
+	activationID := manager.managedActivationID
+	modeGeneration := manager.modeGeneration
+	manager.mu.Unlock()
+	if checkpoint.ActivationID != activationID || checkpoint.ModeGeneration != modeGeneration {
+		t.Fatalf("retained checkpoint activation = %q/%d, want %q/%d", checkpoint.ActivationID,
+			checkpoint.ModeGeneration, activationID, modeGeneration)
+	}
+	if len(checkpoint.Entries) != 0 {
+		t.Fatalf("retained all-off checkpoint still owns routes: %+v", checkpoint.Entries)
 	}
 }
 

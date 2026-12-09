@@ -113,6 +113,7 @@ func TestEndpointPendingRecoveryHandsBackOnLaterReadySnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.monitorCancel()
 	defer manager.Close()
 
@@ -254,6 +255,7 @@ func TestDisconnectCancelsInFlightRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, manager, dir)
 	manager.monitorCancel()
 	defer manager.Close()
 

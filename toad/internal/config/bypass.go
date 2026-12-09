@@ -64,9 +64,10 @@ func ReadBypassModeStrict(path string) (string, error) {
 
 // WriteBypassMode stores the mode through the durable cross-platform
 // primitive (PC8A §1.8): same-directory temp + payload sync + atomic replace
-// with Windows MOVEFILE_WRITE_THROUGH. bypass.conf is the single durable
-// desired owner recovered by PC8B handover, so an acknowledged write must be
-// crash-durable.
+// with Windows MOVEFILE_WRITE_THROUGH. bypass.conf is the durable configured
+// owner recovered by PC8B handover, so an acknowledged write must be
+// crash-durable. Runtime-only all-off policy is represented separately by
+// durable desired state and its transition journal.
 func WriteBypassMode(path, mode string) error {
 	mode = strings.TrimSpace(mode)
 	if mode == "" {

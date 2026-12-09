@@ -68,6 +68,8 @@ private slots:
     void safetyBannerIsAnAlertWithText();
     void unsafeStateDisablesTheConnectControl();
     void profileSelectorAndRoleListArePresent();
+    void roleRowsExposeAccessibleButtonNames();
+    void profileAndImportFieldsExposeAccessibleNames();
 
     void geometryAtReferenceSizes();
     void tabMovesFocusToARealControl();
@@ -184,6 +186,63 @@ void AccessibilityUiTest::profileSelectorAndRoleListArePresent()
     QQuickItem *roles = visualByName(fixture.window->contentItem(),
                                      QStringLiteral("roleList"));
     QVERIFY2(roles, "the role list is missing");
+}
+
+void AccessibilityUiTest::roleRowsExposeAccessibleButtonNames()
+{
+    UiTest::UiTestFixture<FakeCoreBackend> fixture;
+    QVERIFY(fixture.root);
+
+    QQuickItem *row = visualByName(fixture.window->contentItem(), QStringLiteral("roleRow"));
+    QVERIFY2(row, "the primary role row is missing");
+    QAccessibleInterface *iface = accessibleFor(row);
+    QVERIFY2(iface, "the role row has no accessibility interface");
+    QCOMPARE(iface->role(), QAccessible::Button);
+    QCOMPARE(iface->text(QAccessible::Name), QStringLiteral("Primary"));
+
+    QAccessibleActionInterface *actions = iface->actionInterface();
+    QVERIFY2(actions, "the role row exposes no accessible action");
+    QVERIFY(actions->actionNames().contains(QAccessibleActionInterface::pressAction()));
+    actions->doAction(QAccessibleActionInterface::pressAction());
+
+    QObject *drawer = fixture.root->findChild<QObject *>(QStringLiteral("roleDrawer"));
+    QVERIFY(drawer);
+    QTRY_VERIFY_WITH_TIMEOUT(drawer->property("opened").toBool(), 1000);
+}
+
+void AccessibilityUiTest::profileAndImportFieldsExposeAccessibleNames()
+{
+    UiTest::UiTestFixture<FakeCoreBackend> fixture;
+    QVERIFY(fixture.root);
+
+    const auto verifyName = [this, &fixture](const QString &objectName,
+                                             const QString &expectedName) {
+        QQuickItem *item = qobject_cast<QQuickItem *>(
+            fixture.root->findChild<QObject *>(objectName));
+        QVERIFY2(item, qPrintable(QStringLiteral("missing field %1").arg(objectName)));
+        QAccessibleInterface *iface = accessibleFor(item);
+        QVERIFY2(iface, qPrintable(QStringLiteral("%1 has no accessibility interface")
+                                       .arg(objectName)));
+        QCOMPARE(iface->text(QAccessible::Name), expectedName);
+    };
+
+    QObject *createProfileDialog = fixture.root->findChild<QObject *>(
+        QStringLiteral("createProfileDialog"));
+    QVERIFY(createProfileDialog);
+    QVERIFY(QMetaObject::invokeMethod(createProfileDialog, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        fixture.root->findChild<QObject *>(QStringLiteral("profileNameInput")), 1000);
+    verifyName(QStringLiteral("profileNameInput"), QStringLiteral("Название профиля"));
+
+    QVERIFY(QMetaObject::invokeMethod(createProfileDialog, "close"));
+    QObject *profileDrawer = fixture.root->findChild<QObject *>(QStringLiteral("profileDrawer"));
+    QVERIFY(profileDrawer);
+    QVERIFY(QMetaObject::invokeMethod(profileDrawer, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        fixture.root->findChild<QObject *>(QStringLiteral("roleNameField")), 1000);
+    verifyName(QStringLiteral("roleNameField"), QStringLiteral("Название роли"));
+    verifyName(QStringLiteral("importField"),
+               QStringLiteral("Данные для импорта туннеля"));
 }
 
 void AccessibilityUiTest::assertGeometryAt(int width, int height)

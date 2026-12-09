@@ -141,9 +141,8 @@ func TestEnableRejectsDuplicateManagedZones(t *testing.T) {
 		t.Fatalf("zero generation movement after the refusal: %d err=%v", generation, err)
 	}
 
-	// The restart must remain Local: a fresh production manager loads the
-	// committed state through StartupManagedAuthority and must not inherit
-	// any managed authority from the refused attempt.
+	// The restart must not inherit managed authority from the refused attempt.
+	// It must also fail closed on the still-invalid duplicate-zone source map.
 	restart, err := NewManagerWithConfigDir(dir, []string{configA, configB}, &fakeLauncher{}, "", "", "")
 	if err != nil {
 		t.Fatalf("restart manager: %v", err)
@@ -155,10 +154,19 @@ func TestEnableRejectsDuplicateManagedZones(t *testing.T) {
 	restart.bypassConfigPath = manager.bypassConfigPath
 	state, err := restart.StartupManagedAuthority(stateDir)
 	if err != nil {
-		t.Fatalf("restart: %v", err)
+		t.Fatalf("startup authority restore: state=%#v err=%v", state, err)
+	}
+	if err := restart.CompleteStartupModeTransition(); err == nil || !strings.Contains(err.Error(), "claimed by roles") {
+		t.Fatalf("startup config gate must reject the duplicate-zone source map: %v", err)
 	}
 	if state.Managed || state.Generation != 0 {
-		t.Fatalf("the restart must remain Local: %#v", state)
+		t.Fatalf("the restart must remain Local after the config gate refuses: %#v", state)
+	}
+	if restart.managedSocketForGeneration() != "" {
+		t.Fatalf("the refused activation left managed state on restart: %#v", state)
+	}
+	if generation, err := ReadCommittedModeGeneration(stateDir); err != nil || generation != 0 {
+		t.Fatalf("the refused activation changed committed generation: %d err=%v", generation, err)
 	}
 }
 

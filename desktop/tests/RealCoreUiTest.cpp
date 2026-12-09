@@ -10,7 +10,10 @@
 #include <utility>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QElapsedTimer>
+#include <QSignalSpy>
 #include <QTest>
+#include <algorithm>
 
 namespace {
 QQuickItem *itemByName(QObject *root, const char *name)
@@ -127,6 +130,17 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowCount() >= 1, 3000);
         QTRY_VERIFY_WITH_TIMEOUT(roleList->property("count").toInt() >= 1, 3000);
 
+        QSignalSpy commandFinished(&core, &CoreBackend::commandFinished);
+        QVERIFY(commandFinished.isValid());
+        const auto completionIndex = [&commandFinished](int from, const QString &method) {
+            for (int i = from; i < commandFinished.size(); ++i) {
+                const QList<QVariant> arguments = commandFinished.at(i);
+                if (arguments.size() >= 4 && arguments.at(1).toString() == method)
+                    return i;
+            }
+            return -1;
+        };
+
         QCOMPARE(core.aggregateState(), QStringLiteral("Stopped"));
         QCOMPARE(circle->property("state").toString(), QStringLiteral("Stopped"));
         QCOMPARE(circle->property("actionText").toString(), QStringLiteral("CONNECT"));
@@ -138,12 +152,42 @@ private slots:
             aggregateStates.append(core.aggregateState());
         });
 
+        const int beforeInitialConnect = commandFinished.size();
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, clickPoint(circle, window));
+        QTRY_VERIFY_WITH_TIMEOUT(completionIndex(beforeInitialConnect, QStringLiteral("ConnectAll")) >= 0,
+                                 5000);
+        const QList<QVariant> initialConnectResult =
+            commandFinished.at(completionIndex(beforeInitialConnect, QStringLiteral("ConnectAll")));
+        QVERIFY2(initialConnectResult.at(2).toBool(), qPrintable(initialConnectResult.at(3).toString()));
         // Every role starts at once, so the aggregate passes Connecting and
         // PartiallyReady before it settles on Ready - give the real transports
         // time instead of assuming a warm, single-role start.
         QTRY_VERIFY_WITH_TIMEOUT(core.aggregateState() != QStringLiteral("Stopped"), 15000);
-        QTRY_COMPARE_WITH_TIMEOUT(core.aggregateState(), QStringLiteral("Ready"), 90000);
+        QElapsedTimer readyTimer;
+        readyTimer.start();
+        while (core.aggregateState() != QStringLiteral("Ready") && readyTimer.elapsed() < 90000)
+            QTest::qWait(50);
+        if (core.aggregateState() != QStringLiteral("Ready")) {
+            QStringList roleStates;
+            for (int row = 0; row < core.roles()->rowCount(); ++row) {
+                const RoleSnapshot role = core.roles()->roleAt(row);
+                roleStates << QStringLiteral("%1=%2 desired=%3 connected=%4 generation=%5 operation=%6 routeReady=%7 validation=%8 error=%9")
+                                  .arg(role.id, role.state)
+                                  .arg(role.desiredEnabled)
+                                  .arg(role.sessionConnected)
+                                  .arg(role.generation)
+                                  .arg(role.operation)
+                                  .arg(role.routeReady)
+                                  .arg(role.validationReason)
+                                  .arg(role.lastError);
+            }
+            QFAIL(qPrintable(QStringLiteral("aggregate never reached Ready: %1; safe=%2 managed=%3 authority=%4 last command=%5")
+                                  .arg(roleStates.join(QStringLiteral("; ")))
+                                  .arg(core.safeToMutate())
+                                  .arg(core.managedMode())
+                                  .arg(core.routeAuthorityReady())
+                                  .arg(core.lastCommandError())));
+        }
         QTRY_COMPARE_WITH_TIMEOUT(circle->property("state").toString(), QStringLiteral("Ready"), 5000);
         QCOMPARE(circle->property("actionText").toString(), QStringLiteral("DISCONNECT"));
         // The current presentation states protection directly; the old
@@ -173,15 +217,30 @@ private slots:
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, clickPoint(firstTab, window));
         QTRY_COMPARE_WITH_TIMEOUT(rootObject->property("selectedTab").toInt(), 0, 1000);
 
+        const int beforeDisconnect = commandFinished.size();
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, clickPoint(circle, window));
         QTRY_COMPARE_WITH_TIMEOUT(core.aggregateState(), QStringLiteral("Stopped"), 60000);
         QTRY_COMPARE_WITH_TIMEOUT(circle->property("state").toString(), QStringLiteral("Stopped"), 3000);
         QCOMPARE(circle->property("actionText").toString(), QStringLiteral("CONNECT"));
 
+        QTRY_VERIFY_WITH_TIMEOUT(completionIndex(beforeDisconnect, QStringLiteral("DisconnectAll")) >= 0,
+                                 5000);
+        const int disconnectIndex = completionIndex(beforeDisconnect, QStringLiteral("DisconnectAll"));
+        QVERIFY(disconnectIndex >= beforeDisconnect);
+        const QList<QVariant> disconnectResult = commandFinished.at(disconnectIndex);
+        QVERIFY2(disconnectResult.at(2).toBool(), qPrintable(disconnectResult.at(3).toString()));
+
+        QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate() && !core.compositionTransitionActive() && circle->isEnabled(),
+                                 15000);
+
+        const int beforeConnect = commandFinished.size();
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, clickPoint(circle, window));
-        // Every role starts at once, so the aggregate passes Connecting and
-        // PartiallyReady before it settles on Ready - give the real transports
-        // time instead of assuming a warm, single-role start.
+        QTRY_VERIFY_WITH_TIMEOUT(completionIndex(beforeConnect, QStringLiteral("ConnectAll")) >= 0,
+                                 5000);
+        const int connectIndex = completionIndex(beforeConnect, QStringLiteral("ConnectAll"));
+        QVERIFY(connectIndex >= beforeConnect);
+        const QList<QVariant> connectResult = commandFinished.at(connectIndex);
+        QVERIFY2(connectResult.at(2).toBool(), qPrintable(connectResult.at(3).toString()));
         QTRY_VERIFY_WITH_TIMEOUT(core.aggregateState() != QStringLiteral("Stopped"), 15000);
         QTRY_COMPARE_WITH_TIMEOUT(core.aggregateState(), QStringLiteral("Ready"), 90000);
         QTRY_COMPARE_WITH_TIMEOUT(circle->property("state").toString(), QStringLiteral("Ready"), 5000);

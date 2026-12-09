@@ -1,9 +1,14 @@
 #include "LiveCoreFixture.h"
 
 #include <QDir>
+#include <QDebug>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QStandardPaths>
+#include <QUuid>
 #include <QTest>
 #include <utility>
 
@@ -17,10 +22,12 @@ bool writeText(const QString &path, const QString &text)
     return file.write(text.toUtf8()) == text.toUtf8().size();
 }
 
-// One deterministic role: openconnect against example.test credentials that
-// only exist inside the temp root. The fake Toad helper answers locally, so
-// nothing here reaches a real VPN endpoint.
-QString roleConfig(const QString &root, const QString &name, const QStringList &profiles)
+// One deterministic role: OpenConnect against a documentation-only IP and
+// credentials that only exist inside the temp root. A literal IP avoids
+// depending on the VM's DNS while the fake Toad answers locally, so nothing
+// here reaches a real VPN endpoint.
+QString roleConfig(const QString &root, const QString &name, const QStringList &profiles,
+                   const QString &interfaceName, const QString &address, int rulePriority)
 {
     QStringList quoted;
     quoted.reserve(profiles.size());
@@ -31,14 +38,19 @@ QString roleConfig(const QString &root, const QString &name, const QStringList &
     const QStringList sections{
         QStringLiteral("name = \"%1\"").arg(name),
         QStringLiteral("protocol = \"openconnect\""),
-        QStringLiteral("interface = \"kk-%1\"").arg(name + QStringLiteral("0")),
+        QStringLiteral("leshy_zone = \"fixture-%1\"").arg(name),
+        QStringLiteral("interface = \"%1\"").arg(interfaceName),
         QStringLiteral("mtu = 1380"),
         QStringLiteral("state_dir = \"%1\"").arg(QDir(root).filePath(QStringLiteral("state/%1").arg(name))),
-        QStringLiteral("address = [\"10.0.0.2/32\"]"),
+        QStringLiteral("address = [\"%1\"]").arg(address),
         QStringLiteral("profiles = [%1]").arg(quoted.join(QStringLiteral(", "))),
         QStringLiteral(""),
+        QStringLiteral("[endpoint_policy]"),
+        QStringLiteral("source = \"native\""),
+        QStringLiteral("rule_priority = %1").arg(rulePriority),
+        QStringLiteral(""),
         QStringLiteral("[openconnect]"),
-        QStringLiteral("gateway = \"vpn.example.test\""),
+        QStringLiteral("gateway = \"192.0.2.1\""),
         QStringLiteral("username = \"fixture-%1\"").arg(name),
         QStringLiteral("password_file = \"%1\"").arg(passwordFile),
         QStringLiteral("vpn_protocol = \"anyconnect\""),
@@ -74,6 +86,8 @@ bool LiveCoreFixture::resolveBinaries(QString *coreBinary, QString *toadBinary, 
 LiveCoreFixture::LiveCoreFixture(QString coreBinary, QString toadBinary)
     : m_coreBinary(std::move(coreBinary))
     , m_toadBinary(std::move(toadBinary))
+    , m_alphaInterface(QStringLiteral("kka%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8)))
+    , m_betaInterface(QStringLiteral("kkb%1").arg(QUuid::createUuid().toString(QUuid::Id128).left(8)))
 {
     m_core.setProcessChannelMode(QProcess::SeparateChannels);
 }
@@ -91,11 +105,20 @@ QStringList LiveCoreFixture::coreArguments() const
         QStringLiteral("serve"),
         QStringLiteral("--config-dir"), QDir(m_temp.path()).filePath(QStringLiteral("configs")),
         QStringLiteral("--state-dir"), QDir(m_temp.path()).filePath(QStringLiteral("state")),
+        // Layer-C exercises the installed Go-owned lifecycle contract. A
+        // state-dir without this cutover file deliberately leaves lifecycle
+        // ownership legacy and keeps the desired/default authority gate shut.
+        QStringLiteral("--ownership-config"), QDir(m_temp.path()).filePath(QStringLiteral("ownership.toml")),
+        QStringLiteral("--role-state-dir"), QDir(m_temp.path()).filePath(QStringLiteral("state/toads")),
+        QStringLiteral("--secrets-dir"), QDir(m_temp.path()).filePath(QStringLiteral("secrets")),
         QStringLiteral("--leshy-publication-dir"), m_publication,
         QStringLiteral("--leshy-config"), QDir(m_temp.path()).filePath(QStringLiteral("leshy/config.toml")),
         QStringLiteral("--routing-dir"), QDir(m_temp.path()).filePath(QStringLiteral("leshy/domains")),
         QStringLiteral("--bypass-config"), QDir(m_temp.path()).filePath(QStringLiteral("leshy/bypass.json")),
         QStringLiteral("--endpoint-provider-dir"), QDir(m_temp.path()).filePath(QStringLiteral("providers")),
+        // Keep the private startup gate inside this fixture's writable temp
+        // root; the packaged default under /run/kikimora is root-owned.
+        QStringLiteral("--leshy-startup-gate-socket"), QDir(m_temp.path()).filePath(QStringLiteral("leshy-startup.sock")),
         QStringLiteral("--socket"), m_socket,
         QStringLiteral("--toad-binary"), m_toadBinary,
         QStringLiteral("--diagnostics-host-sources=false"),
@@ -112,17 +135,95 @@ namespace {
 // it. The dummy devices must therefore exist with an IPv4 address; the lab
 // guest and hosted runners grant passwordless sudo, so the fixture provisions
 // them itself instead of depending on an undocumented host step.
-void ensureFixtureInterface(const QString &name, const QString &address)
+bool ensureFixtureInterface(const QString &name, const QString &address, QString *error)
 {
-    QProcess::execute(QStringLiteral("sudo"),
-                      {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
-                       QStringLiteral("add"), name, QStringLiteral("type"), QStringLiteral("dummy")});
-    QProcess::execute(QStringLiteral("sudo"),
-                      {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("address"),
-                       QStringLiteral("add"), address, QStringLiteral("dev"), name});
-    QProcess::execute(QStringLiteral("sudo"),
-                      {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
-                       QStringLiteral("set"), name, QStringLiteral("up")});
+    if (QFileInfo::exists(QStringLiteral("/sys/class/net/%1").arg(name))) {
+        *error = QStringLiteral("fixture interface name is already in use: %1").arg(name);
+        return false;
+    }
+    const int added = QProcess::execute(QStringLiteral("sudo"),
+                                        {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
+                                         QStringLiteral("add"), name, QStringLiteral("type"), QStringLiteral("dummy")});
+    if (added != 0) {
+        *error = QStringLiteral("cannot create fixture interface %1 (ip link add exit %2)").arg(name).arg(added);
+        return false;
+    }
+    const QString nmcli = QStandardPaths::findExecutable(QStringLiteral("nmcli"));
+    if (!nmcli.isEmpty()) {
+        QProcess networkManager;
+        networkManager.start(nmcli, {QStringLiteral("-t"), QStringLiteral("-f"),
+                                     QStringLiteral("RUNNING"), QStringLiteral("general")});
+        if (!networkManager.waitForStarted(3000) || !networkManager.waitForFinished(3000)) {
+            networkManager.kill();
+            networkManager.waitForFinished();
+            QProcess::execute(QStringLiteral("sudo"),
+                              {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
+                               QStringLiteral("delete"), QStringLiteral("dev"), name});
+            *error = QStringLiteral("cannot query NetworkManager before creating fixture interface %1")
+                         .arg(name);
+            return false;
+        }
+        if (networkManager.exitStatus() != QProcess::NormalExit || networkManager.exitCode() != 0) {
+            const QByteArray output = networkManager.readAllStandardError();
+            if (!output.contains("NetworkManager is not running")) {
+                QProcess::execute(QStringLiteral("sudo"),
+                                  {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
+                                   QStringLiteral("delete"), QStringLiteral("dev"), name});
+                *error = QStringLiteral("cannot query NetworkManager before creating fixture interface %1: %2")
+                             .arg(name, QString::fromUtf8(output).trimmed());
+                return false;
+            }
+        } else if (networkManager.readAllStandardOutput().trimmed() == QByteArrayLiteral("running")) {
+            const int unmanaged = QProcess::execute(QStringLiteral("sudo"),
+                                                    {QStringLiteral("-n"), nmcli,
+                                                     QStringLiteral("device"), QStringLiteral("set"), name,
+                                                     QStringLiteral("managed"), QStringLiteral("no")});
+            if (unmanaged != 0) {
+                QProcess::execute(QStringLiteral("sudo"),
+                                  {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
+                                   QStringLiteral("delete"), QStringLiteral("dev"), name});
+                *error = QStringLiteral("cannot mark fixture interface %1 unmanaged in NetworkManager (nmcli exit %2)")
+                             .arg(name).arg(unmanaged);
+                return false;
+            }
+        }
+    }
+    const int addressed = QProcess::execute(QStringLiteral("sudo"),
+                                            {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("address"),
+                                             QStringLiteral("add"), address, QStringLiteral("dev"), name});
+    if (addressed != 0) {
+        QProcess::execute(QStringLiteral("sudo"),
+                          {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
+                           QStringLiteral("delete"), QStringLiteral("dev"), name});
+        *error = QStringLiteral("cannot address fixture interface %1 (ip address add exit %2)").arg(name).arg(addressed);
+        return false;
+    }
+    const int raised = QProcess::execute(QStringLiteral("sudo"),
+                                         {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
+                                          QStringLiteral("set"), name, QStringLiteral("up")});
+    if (raised != 0) {
+        QProcess::execute(QStringLiteral("sudo"),
+                          {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
+                           QStringLiteral("delete"), QStringLiteral("dev"), name});
+        *error = QStringLiteral("cannot raise fixture interface %1 (ip link set exit %2)").arg(name).arg(raised);
+        return false;
+    }
+    return true;
+}
+
+void removeFixtureInterface(const QString &name, bool *created)
+{
+    if (!*created)
+        return;
+    const int removed = QProcess::execute(QStringLiteral("sudo"),
+                                          {QStringLiteral("-n"), QStringLiteral("ip"), QStringLiteral("link"),
+                                           QStringLiteral("delete"), QStringLiteral("dev"), name});
+    if (removed == 0) {
+        *created = false;
+    } else {
+        qWarning().noquote() << QStringLiteral("cannot remove owned fixture interface %1 (ip link delete exit %2)")
+                                    .arg(name).arg(removed);
+    }
 }
 
 } // namespace
@@ -139,6 +240,8 @@ bool LiveCoreFixture::start(QString *error)
     }
     root.mkpath(QStringLiteral("configs"));
     root.mkpath(QStringLiteral("state"));
+    root.mkpath(QStringLiteral("state/toads"));
+    root.mkpath(QStringLiteral("secrets"));
     root.mkpath(QStringLiteral("providers"));
     root.mkpath(QStringLiteral("publication"));
     root.mkpath(QStringLiteral("leshy/domains"));
@@ -146,14 +249,27 @@ bool LiveCoreFixture::start(QString *error)
     m_publication = root.filePath(QStringLiteral("publication"));
     m_socket = root.filePath(QStringLiteral("core.sock"));
 
+    if (!writeText(root.filePath(QStringLiteral("ownership.toml")),
+                   QStringLiteral("routing_owner = \"go\"\ntunnel_owner = \"go\"\nendpoint_owner = \"go\"\n"))) {
+        *error = QStringLiteral("cannot write the Go-owned Layer-C ownership fixture");
+        return false;
+    }
     writeText(root.filePath(QStringLiteral("configs/profiles.list")), QStringLiteral("work\nhome\n"));
-    ensureFixtureInterface(QStringLiteral("kk-alpha0"), QStringLiteral("10.0.0.2/32"));
-    ensureFixtureInterface(QStringLiteral("kk-beta0"), QStringLiteral("10.0.0.3/32"));
+    if (!ensureFixtureInterface(m_alphaInterface, QStringLiteral("10.0.0.2/32"), error))
+        return false;
+    m_alphaInterfaceCreated = true;
+    if (!ensureFixtureInterface(m_betaInterface, QStringLiteral("10.0.0.3/32"), error)) {
+        removeFixtureInterface(m_alphaInterface, &m_alphaInterfaceCreated);
+        return false;
+    }
+    m_betaInterfaceCreated = true;
     QFile::remove(m_socket);
     const QString alpha = roleConfig(m_configDir, QStringLiteral("alpha"),
-                                     {QStringLiteral("default"), QStringLiteral("home")});
+                                     {QStringLiteral("default"), QStringLiteral("home")},
+                                     m_alphaInterface, QStringLiteral("10.0.0.2/32"), 50);
     const QString beta = roleConfig(m_configDir, QStringLiteral("beta"),
-                                    {QStringLiteral("default"), QStringLiteral("work")});
+                                    {QStringLiteral("default"), QStringLiteral("work")},
+                                    m_betaInterface, QStringLiteral("10.0.0.3/32"), 51);
     if (alpha.isEmpty() || beta.isEmpty()) {
         *error = QStringLiteral("cannot write deterministic role configs (alpha=%1 beta=%2) configs=%3")
                      .arg(alpha, beta, m_configDir);
@@ -233,20 +349,55 @@ bool LiveCoreFixture::start(QString *error)
         *error = QStringLiteral("generated config %1 carries no route_target").arg(generated);
         return false;
     }
-    return true;
+
+    // The control socket is bound before the asynchronous underlay observer
+    // publishes its first physical path. Tests that connect a role immediately
+    // after start() would race that initial snapshot and leave endpoint
+    // recovery in flight. Wait for the authoritative IPv4 path used by the
+    // fixture's documentation-only endpoint before exposing the fixture.
+    QElapsedTimer underlayTimer;
+    underlayTimer.start();
+    QByteArray lastStatus;
+    while (underlayTimer.elapsed() < 10000) {
+        QProcess status;
+        status.start(m_coreBinary, {QStringLiteral("status"), QStringLiteral("--socket"),
+                                    m_socket, QStringLiteral("--json")});
+        if (status.waitForFinished(1000) && status.exitStatus() == QProcess::NormalExit &&
+            status.exitCode() == 0) {
+            lastStatus = status.readAllStandardOutput();
+            QJsonParseError parseError;
+            const QJsonDocument document = QJsonDocument::fromJson(lastStatus, &parseError);
+            if (parseError.error == QJsonParseError::NoError && document.isObject()) {
+                const QJsonObject underlay = document.object().value(QStringLiteral("underlay")).toObject();
+                const QJsonObject ipv4 = underlay.value(QStringLiteral("ipv4")).toObject();
+                if (ipv4.value(QStringLiteral("ifindex")).toInt() > 0)
+                    return true;
+            }
+        } else {
+            status.kill();
+            status.waitForFinished(1000);
+            lastStatus = status.readAllStandardError();
+        }
+        QTest::qWait(100);
+    }
+    *error = QStringLiteral("core did not publish an IPv4 underlay path within 10s; last status: %1")
+                 .arg(QString::fromUtf8(lastStatus).trimmed());
+    return false;
 }
 
 void LiveCoreFixture::stop()
 {
-    if (!m_running)
-        return;
-    m_running = false;
-    m_core.terminate();
-    if (!m_core.waitForFinished(5000)) {
-        m_core.kill();
-        m_core.waitForFinished(2000);
+    if (m_running) {
+        m_running = false;
+        m_core.terminate();
+        if (!m_core.waitForFinished(5000)) {
+            m_core.kill();
+            m_core.waitForFinished(2000);
+        }
+        m_exitNormal = m_core.exitStatus() == QProcess::NormalExit;
     }
-    m_exitNormal = m_core.exitStatus() == QProcess::NormalExit;
+    removeFixtureInterface(m_betaInterface, &m_betaInterfaceCreated);
+    removeFixtureInterface(m_alphaInterface, &m_alphaInterfaceCreated);
 }
 
 bool LiveCoreFixture::restart(QString *error)

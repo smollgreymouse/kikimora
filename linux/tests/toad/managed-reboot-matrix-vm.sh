@@ -90,6 +90,13 @@ CORE_LOG="$EVIDENCE/core.log"
 SOCKET="$WORK_DIR/core.sock"
 STATE="$WORK_DIR/state"
 CONFIGS="$WORK_DIR/configs"
+LESHY_ROOT="$WORK_DIR/leshy"
+LESHY_CONFIG="$LESHY_ROOT/config.toml"
+ROUTING_DIR="$LESHY_ROOT/domains"
+BYPASS_CONFIG="$LESHY_ROOT/bypass.conf"
+PUBLICATION_DIR="$WORK_DIR/leshy-vpn"
+ROLE_STATE_DIR="$WORK_DIR/role-state"
+SECRETS_DIR="$WORK_DIR/secrets"
 JOURNAL="$STATE/leshy-mode-transition.json"
 MARKER="$CONFIGS/leshy-managed.json"
 BARRIER_DIR="$WORK_DIR/barrier"
@@ -115,7 +122,11 @@ for bin in "$CORE" "$LESHY"; do
         note "$bin sha256: $(sha256sum "$bin" | cut -d' ' -f1)"
     fi
 done
-core_stop() {    systemctl stop kikimora-core.service >/dev/null 2>&1 || true
+CORE_WAS_ACTIVE=0
+LESHY_WAS_ACTIVE=0
+DNS_WAS_ACTIVE=0
+UNITS_CAPTURED=0
+core_stop() {
     if [[ -n "${CORE_PID:-}" ]]; then
         kill "$CORE_PID" 2>/dev/null || true
         wait "$CORE_PID" 2>/dev/null || true
@@ -128,6 +139,7 @@ core_stop() {    systemctl stop kikimora-core.service >/dev/null 2>&1 || true
 # nothing graceful runs between the two.
 CORE_LEAVE_RUNNING=0
 cleanup() {
+    local status=$?
     if [[ "${CORE_LEAVE_RUNNING:-0}" -eq 1 ]]; then
         note "leaving the barrier core running for the reboot (crash semantics)"
         return 0
@@ -136,6 +148,24 @@ cleanup() {
     if [[ -n "${LESHY_PID:-}" ]]; then kill "$LESHY_PID" 2>/dev/null || true; fi
     core_stop
     cleanup_fixture_netns
+    if [[ "$status" -ne 0 && "$UNITS_CAPTURED" -eq 1 ]]; then
+        if [[ "$CORE_WAS_ACTIVE" -eq 1 ]]; then
+            systemctl start kikimora-core.service >/dev/null 2>&1 || true
+        else
+            systemctl stop kikimora-core.service >/dev/null 2>&1 || true
+        fi
+        if [[ "$LESHY_WAS_ACTIVE" -eq 1 ]]; then
+            systemctl start leshy.service >/dev/null 2>&1 || true
+        else
+            systemctl stop leshy.service >/dev/null 2>&1 || true
+        fi
+        if [[ "$DNS_WAS_ACTIVE" -eq 1 ]]; then
+            systemctl start kikimora-leshy-dns.service >/dev/null 2>&1 || true
+        else
+            systemctl stop kikimora-leshy-dns.service >/dev/null 2>&1 || true
+        fi
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
 
@@ -148,16 +178,44 @@ trap cleanup EXIT
 STUB_PID=""
 LESHY_PID=""
 
+capture_unit_state() {
+    systemctl is-active --quiet kikimora-core.service && CORE_WAS_ACTIVE=1 || CORE_WAS_ACTIVE=0
+    systemctl is-active --quiet leshy.service && LESHY_WAS_ACTIVE=1 || LESHY_WAS_ACTIVE=0
+    systemctl is-active --quiet kikimora-leshy-dns.service && DNS_WAS_ACTIVE=1 || DNS_WAS_ACTIVE=0
+    UNITS_CAPTURED=1
+}
+
+capture_barrier_diagnostics() {
+    {
+        echo "=== fixture IPv4 routes ==="
+        ip -n "$FIXTURE_NS" -4 route show table all
+        echo "=== fixture IPv4 rules ==="
+        ip -n "$FIXTURE_NS" -4 rule show
+        echo "=== fixture links ==="
+        ip -n "$FIXTURE_NS" -details link show
+        echo "=== recovery core status ==="
+        "$CORE" status --socket "$SOCKET" --json
+    } >>"$CORE_LOG" 2>&1
+}
+
+capture_unit_state
+
 stage_dns_machinery() {
     [[ -n "$FIXTURES" && "$FIXTURES" = /* && -d "$FIXTURES" ]] \
         || die "selected/park cases require --fixtures <linux/tests/toad/fixtures dir>"
-    mkdir -p /etc/kikimora/leshy/domains
-    cat > /etc/kikimora/leshy/config.toml <<'TOML'
+    mkdir -p "$ROUTING_DIR" "$PUBLICATION_DIR" "$ROLE_STATE_DIR" "$SECRETS_DIR"
+    cat > "$LESHY_CONFIG" <<'TOML'
 [server]
 listen_address = "127.0.0.1:15353"
 default_upstream = ["127.0.0.1:15354"]
 route_failure_mode = "servfail"
 TOML
+    # A successful DNS answer alone does not create a selected route. Give
+    # the fixture an explicit zone/domain and matching role device file, using
+    # the same input contract as managed-leshy-routing-netns.sh.
+    printf 'example.com\n' > "$ROUTING_DIR/primary.txt"
+    printf '%s\n' "$MANAGED_IF" > "$PUBLICATION_DIR/primary.dev"
+    printf 'direct\n' > "$BYPASS_CONFIG"
     ip netns exec "$FIXTURE_NS" python3 "$FIXTURES/dns-stub.py" >"$EVIDENCE/dns-stub.log" 2>&1 &
     STUB_PID=$!
 }
@@ -165,7 +223,7 @@ TOML
 dnsq() { ip netns exec "$FIXTURE_NS" python3 "$FIXTURES/dnsq.py" "$@"; }
 
 start_leshy_child() {
-    ip netns exec "$FIXTURE_NS" "$LESHY" /etc/kikimora/leshy/config.toml \
+    ip netns exec "$FIXTURE_NS" "$LESHY" "$LESHY_CONFIG" \
         >"$EVIDENCE/leshy.log" 2>&1 &
     LESHY_PID=$!
 }
@@ -244,7 +302,11 @@ start_core_server() {
     if [[ "$barrier_step" == "-" ]]; then
         ip netns exec "$FIXTURE_NS" "$CORE" serve \
             --socket "$SOCKET" --state-dir "$STATE" --config-dir "$CONFIGS" \
+            --leshy-startup-gate-socket "$WORK_DIR/leshy-startup.sock" \
             --ownership-config "$CONFIGS/ownership.conf" \
+            --leshy-config "$LESHY_CONFIG" --routing-dir "$ROUTING_DIR" \
+            --bypass-config "$BYPASS_CONFIG" --leshy-publication-dir "$PUBLICATION_DIR" \
+            --role-state-dir "$ROLE_STATE_DIR" --secrets-dir "$SECRETS_DIR" \
             --toad-binary "$READY_TOAD" --leshy-reload=false \
             >>"$CORE_LOG" 2>&1 &
     else
@@ -252,7 +314,11 @@ start_core_server() {
             KK_RECOVERY_BARRIER_DIR="$BARRIER_DIR" \
             ip netns exec "$FIXTURE_NS" "$CORE" serve \
             --socket "$SOCKET" --state-dir "$STATE" --config-dir "$CONFIGS" \
+            --leshy-startup-gate-socket "$WORK_DIR/leshy-startup.sock" \
             --ownership-config "$CONFIGS/ownership.conf" \
+            --leshy-config "$LESHY_CONFIG" --routing-dir "$ROUTING_DIR" \
+            --bypass-config "$BYPASS_CONFIG" --leshy-publication-dir "$PUBLICATION_DIR" \
+            --role-state-dir "$ROLE_STATE_DIR" --secrets-dir "$SECRETS_DIR" \
             --toad-binary "$READY_TOAD" --leshy-reload=false \
             >>"$CORE_LOG" 2>&1 &
     fi
@@ -299,6 +365,28 @@ print(role.get('route_ready', ''))") || rr=""
     done
 }
 
+wait_selected_route() { # wait_selected_route <tenths-of-a-second>
+    local attempts=$1
+    while [[ "$attempts" -gt 0 ]]; do
+        local active
+        active=$("$CORE" status --socket "$SOCKET" --json 2>/dev/null | python3 -c "
+import json, sys
+try:
+    snap = json.load(sys.stdin)
+except Exception:
+    print(0)
+    raise SystemExit
+role = next((r for r in snap.get('roles', []) if r.get('id') == 'primary'), {})
+print(role.get('selected_routes', {}).get('active', 0))") || active=0
+        if [[ "$active" =~ ^[0-9]+$ && "$active" -gt 0 && -s "$STATE/primary/selected-routes.json" ]]; then
+            return 0
+        fi
+        sleep 0.1
+        attempts=$((attempts - 1))
+    done
+    return 1
+}
+
 # ---- prepare ---------------------------------------------------------------
 prepare() {
     note "G4 prepare: case=$CASE"
@@ -308,9 +396,20 @@ prepare() {
     # The packaged services must be out of the way while the harness owns the
     # state directory.
     systemctl stop kikimora-core.service leshy.service >/dev/null 2>&1 || true
-    rm -rf "$STATE" "$CONFIGS"
-    mkdir -p "$STATE" "$CONFIGS" "$BARRIER_DIR"
+    rm -rf "$STATE" "$CONFIGS" "$LESHY_ROOT" "$PUBLICATION_DIR" \
+        "$ROLE_STATE_DIR" "$SECRETS_DIR"
+    mkdir -p "$STATE" "$CONFIGS" "$BARRIER_DIR" "$LESHY_ROOT" \
+        "$ROUTING_DIR" "$PUBLICATION_DIR" "$ROLE_STATE_DIR" "$SECRETS_DIR"
     rm -f "$SOCKET"
+    cat > "$LESHY_CONFIG" <<'TOML'
+[server]
+listen_address = "127.0.0.1:15353"
+default_upstream = ["127.0.0.1:15354"]
+route_failure_mode = "servfail"
+TOML
+    # Keep the no-role local startup in explicit all-off/direct mode. The
+    # selected-route cases create their own managed fixture and set this again.
+    printf 'direct\n' > "$BYPASS_CONFIG"
 
     # One managed role config; the harness owns the fixture namespace.
     cat > "$CONFIGS/primary.toml" <<EOF
@@ -319,6 +418,7 @@ protocol = "openconnect"
 interface = "kkprimary0"
 mtu = 1380
 state_dir = "$STATE/primary"
+leshy_zone = "primary"
 address = ["10.204.0.2/32"]
 
 [openconnect]
@@ -359,7 +459,11 @@ OWN
             esac
             env "KK_MODE_FAILPOINT=enable/$boundary" "$CORE" serve \
                 --socket "$SOCKET" --state-dir "$STATE" --config-dir "$CONFIGS" \
+                --leshy-startup-gate-socket "$WORK_DIR/leshy-startup.sock" \
                 --ownership-config "$CONFIGS/ownership.conf" \
+                --leshy-config "$LESHY_CONFIG" --routing-dir "$ROUTING_DIR" \
+                --bypass-config "$BYPASS_CONFIG" --leshy-publication-dir "$PUBLICATION_DIR" \
+                --role-state-dir "$ROLE_STATE_DIR" --secrets-dir "$SECRETS_DIR" \
                 --toad-binary /bin/true --leshy-reload=false \
                 >"$CORE_LOG" 2>&1 &
             CORE_PID=$!
@@ -385,16 +489,12 @@ OWN
             fi
             ;;
         selected-active|park-applying|park-retiring)
-            # The recovery-transaction boundary through the SAME machinery
-            # the startup resume replays: one canary query ensures a real
-            # selected route (the registry checkpoint carries it), the core
-            # crashes with the checkpoint durable, and the barrier core's
-            # startup resume runs the production recovery sequence into the
-            # named step — the host reboots mid-barrier (G4 2026-11-20: the
-            # trigger RPC computes ActionValidate for a healthy role and a
-            # plain toad respawn never runs the recovery engine; the
-            # checkpoint resume is the one path that always crosses
-            # Freeze→Park→WithdrawSelected→Withdraw).
+            # Stage the recovery-transaction boundary through the same managed
+            # machinery: a canary query ensures a real selected route and a
+            # durable checkpoint. The replacement core first resumes that checkpoint
+            # and validates the ready fixture. A deterministic default-gateway
+            # change then enters the normal underlay recovery sequence, where
+            # the tagged core pauses at the requested step for the host reboot.
             [[ -n "$READY_TOAD" && "$READY_TOAD" = /* && -x "$READY_TOAD" ]] \
                 || die "selected/park cases require --ready-toad <abs executable>"
             [[ -n "$ROUTEPROBE" && "$ROUTEPROBE" = /* && -x "$ROUTEPROBE" ]] \
@@ -419,16 +519,16 @@ OWN
             canary=$(dnsq example.com 1 2>/dev/null || true)
             [[ "$canary" == "rcode=0 answers=1"* ]] \
                 || die "the canary query never ensured the selected route: $canary"
+            wait_selected_route 50 \
+                || die "the canary returned without an active, durable selected-route checkpoint"
             # Crash semantics, not a graceful stop: SIGTERM releases the
-            # network and empties the registry checkpoint BY DESIGN — the
-            # barrier core's startup resume would replay an empty registry
-            # and no barrier step would ever run (G4 2026-11-20). SIGKILL
-            # leaves the exact selected ownership durable for the resume.
+            # network and empties the registry checkpoint by design. SIGKILL
+            # leaves the exact selected ownership durable for startup validation.
             kill -9 "${CORE_PID:-0}" 2>/dev/null || true
             wait "${CORE_PID:-0}" 2>/dev/null || true
             CORE_PID=""
-            # Crash semantics: SIGKILL leaves the checkpoint durable — the
-            # exact selected ownership the startup resume replays.
+            # Crash semantics: SIGKILL leaves the checkpoint durable for the
+            # replacement core's startup validation.
             local step
             case "$CASE" in
                 selected-active) step="withdraw-selected" ;;
@@ -438,8 +538,20 @@ OWN
             start_core_server "$step"
             "$CORE" wait-startup --socket "$SOCKET" --timeout 30s >/dev/null 2>&1 \
                 || die "the barrier core never became ready; log: $CORE_LOG"
-            wait_file "$BARRIER_DIR/primary.$step.waiting" 60 \
-                || die "the recovery barrier for primary/$step never engaged; log: $CORE_LOG"
+            wait_role_ready 60 \
+                || die "the checkpointed role never validated before the underlay recovery; log: $CORE_LOG"
+            # Startup validation is intentionally non-disruptive and does not
+            # traverse WithdrawSelected. Change only the isolated fixture's
+            # default gateway so the real underlay watcher selects ActionRebind
+            # (or its supported restart fallback) and enters the full managed
+            # recovery sequence while the selected checkpoint is active.
+            note "triggering managed recovery with a fixture gateway change"
+            ip -n "$FIXTURE_NS" route replace default via 198.51.100.3 \
+                dev "$UNDERLAY_IF" onlink
+            if ! wait_file "$BARRIER_DIR/primary.$step.waiting" 60; then
+                capture_barrier_diagnostics
+                die "the recovery barrier for primary/$step never engaged; log: $CORE_LOG"
+            fi
             note "recovery barrier engaged: primary/$step (the host must reboot now)"
             ;;
     esac
@@ -474,34 +586,20 @@ try:
     print(marker.get('mode_generation', 0))
 except Exception:
     print(0)")
-    if [[ "$CASE" == "selected-active" || "$CASE" == "park-applying" || "$CASE" == "park-retiring" ]]; then
-        # Drive the live composition to the exact selected/park boundary via
-        # the tagged recovery barrier: the core blocks after the named step
-        # until the harness records the state and lets the reboot happen.
-        local step
-        case "$CASE" in
-            selected-active) step="withdraw-selected" ;;
-            park-applying) step="park" ;;
-            park-retiring) step="withdraw" ;;
-        esac
-        KK_RECOVERY_BARRIER_STEP="$step" KK_RECOVERY_BARRIER_DIR="$BARRIER_DIR" \
-            "$CORE" serve --socket "$SOCKET" --state-dir "$STATE" --config-dir "$CONFIGS" \
-            --toad-binary /bin/true --leshy-config "$WORK_DIR/leshy/config.toml" \
-            --routing-dir "$WORK_DIR/leshy/domains" --bypass-config "$WORK_DIR/leshy/bypass.json" \
-            --leshy-publication-dir "$WORK_DIR/publication" --leshy-reload=false \
-            >"$CORE_LOG" 2>&1 &
-        CORE_PID=$!
-        wait_file "$BARRIER_DIR/primary.$step.waiting" 60 ||
-            die "recovery barrier for primary/$step never engaged"
-    fi
-
-    python3 - "$CASE" "$SOURCE_SHA" "$expected_generation" "$WORK_DIR" <<'JSON'
+    python3 - "$CASE" "$SOURCE_SHA" "$expected_generation" "$WORK_DIR" \
+        "$CORE_WAS_ACTIVE" "$LESHY_WAS_ACTIVE" "$DNS_WAS_ACTIVE" <<'JSON'
 import json, sys
 case, sha, generation, work = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+core_active, leshy_active, dns_active = map(int, sys.argv[5:8])
 payload = {
     "case": case,
     "source_sha": sha,
     "expected_generation": int(generation or 0),
+    "unit_state_before": {
+        "kikimora_core": core_active,
+        "leshy": leshy_active,
+        "kikimora_leshy_dns": dns_active,
+    },
     "expected": {
         "prepared": {"journal_phase": "prepared", "marker": False},
         "config-written": {"journal_phase": "config_written", "marker": False},
@@ -516,19 +614,40 @@ open(work + "/reboot-case.json", "w").write(json.dumps(payload, indent=2) + "\n"
 JSON
 
     note "G4 prepare complete: $CASE is reboot-safe (case file: $CASE_FILE)"
+    case "$CASE" in
+        selected-active|park-applying|park-retiring) CORE_LEAVE_RUNNING=1 ;;
+    esac
 }
 
 # ---- verify ---------------------------------------------------------------
 verify() {
     note "G4 verify: case=$CASE"
     [[ -f "$CASE_FILE" ]] || die "case file missing: was prepare run before the reboot?"
-    local recorded_case recorded_sha expected_generation
+    local recorded_case recorded_sha expected_generation recorded_core_active recorded_leshy_active recorded_dns_active
     recorded_case=$(python3 -c "import json;print(json.load(open('$CASE_FILE'))['case'])")
     recorded_sha=$(python3 -c "import json;print(json.load(open('$CASE_FILE'))['source_sha'])")
     expected_generation=$(python3 -c "import json;print(json.load(open('$CASE_FILE'))['expected_generation'])")
+    recorded_core_active=$(python3 -c "import json;print(json.load(open('$CASE_FILE')).get('unit_state_before', {}).get('kikimora_core', 1))")
+    recorded_leshy_active=$(python3 -c "import json;print(json.load(open('$CASE_FILE')).get('unit_state_before', {}).get('leshy', 1))")
+    recorded_dns_active=$(python3 -c "import json;print(json.load(open('$CASE_FILE')).get('unit_state_before', {}).get('kikimora_leshy_dns', 0))")
+    CORE_WAS_ACTIVE="$recorded_core_active"
+    LESHY_WAS_ACTIVE="$recorded_leshy_active"
+    DNS_WAS_ACTIVE="$recorded_dns_active"
+    UNITS_CAPTURED=1
     [[ "$recorded_case" == "$CASE" ]] || die "case file holds '$recorded_case', not '$CASE'"
     [[ "$recorded_sha" == "$SOURCE_SHA" ]] ||
         die "case SHA $recorded_sha != current $SOURCE_SHA (prepare/verify must be one head)"
+
+    # Case-state replay is an isolated Core instance but still uses the shared
+    # host Leshy writer lock. Release that lock before replay, then the existing
+    # finalizer below restores the exact pre-prepare unit activity. Set
+    # UNITS_CAPTURED first so the EXIT trap restores those units on failure too.
+    systemctl stop leshy.service kikimora-leshy-dns.service \
+        || die "cannot stop the system Leshy/DNS units for isolated case-state replay"
+    systemctl is-active --quiet leshy.service \
+        && die "leshy.service remained active during isolated case-state replay"
+    systemctl is-active --quiet kikimora-leshy-dns.service \
+        && die "kikimora-leshy-dns.service remained active during isolated case-state replay"
 
     # Case-state convergence: the staged boundary state itself must recover
     # across the reboot. The tagged core starts over the case state WITHOUT
@@ -542,6 +661,10 @@ verify() {
         prepared|config-written|marker-written|generation-committed)
             "$CORE" serve --socket "$SOCKET" --state-dir "$STATE" \
                 --config-dir "$CONFIGS" --ownership-config "$CONFIGS/ownership.conf" \
+                --leshy-startup-gate-socket "$WORK_DIR/leshy-startup.sock" \
+                --leshy-config "$LESHY_CONFIG" --routing-dir "$ROUTING_DIR" \
+                --bypass-config "$BYPASS_CONFIG" --leshy-publication-dir "$PUBLICATION_DIR" \
+                --role-state-dir "$ROLE_STATE_DIR" --secrets-dir "$SECRETS_DIR" \
                 --toad-binary /bin/true --leshy-reload=false \
                 >>"$CORE_LOG" 2>&1 &
             CORE_PID=$!
@@ -637,6 +760,24 @@ except Exception:
     routes_now=$(snapshot_routes)
     echo "$routes_now" > "$EVIDENCE/routes-after.sha"
     note "route/rule snapshot recorded ($routes_now)"
+
+    # Restore the exact packaged-unit activity captured before prepare. The
+    # DNS companion is PartOf both services and must be resumed after Leshy.
+    if [[ "$CORE_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl start kikimora-core.service
+    else
+        systemctl stop kikimora-core.service >/dev/null 2>&1 || true
+    fi
+    if [[ "$LESHY_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl start leshy.service
+    else
+        systemctl stop leshy.service >/dev/null 2>&1 || true
+    fi
+    if [[ "$DNS_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl start kikimora-leshy-dns.service
+    else
+        systemctl stop kikimora-leshy-dns.service >/dev/null 2>&1 || true
+    fi
 
     # Evidence stays for inspection; only this case's pending marker goes.
     rm -f "$CASE_FILE"

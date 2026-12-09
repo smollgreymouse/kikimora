@@ -142,14 +142,17 @@ func ReadLeshyServer(path string) LeshyServer {
 	}
 	var parsed struct {
 		Server struct {
-			ListenAddress    string   `toml:"listen_address"`
-			Upstream         []string `toml:"default_upstream"`
-			DNSProtocol      string   `toml:"dns_protocol"`
-			RouteFailureMode string   `toml:"route_failure_mode"`
-			RoutingBackend   string   `toml:"routing_backend"`
-			KikimoraSocket   string   `toml:"kikimora_socket"`
-			WriterLock       string   `toml:"writer_lock"`
-			AutoReload       bool     `toml:"auto_reload"`
+			ListenAddress          string   `toml:"listen_address"`
+			Upstream               []string `toml:"default_upstream"`
+			DNSProtocol            string   `toml:"dns_protocol"`
+			RouteFailureMode       string   `toml:"route_failure_mode"`
+			RoutingBackend         string   `toml:"routing_backend"`
+			KikimoraSocket         string   `toml:"kikimora_socket"`
+			KikimoraAuthFile       string   `toml:"kikimora_auth_file"`
+			KikimoraActivationID   string   `toml:"kikimora_activation_id"`
+			KikimoraModeGeneration uint64   `toml:"kikimora_mode_generation"`
+			WriterLock             string   `toml:"writer_lock"`
+			AutoReload             bool     `toml:"auto_reload"`
 		} `toml:"server"`
 	}
 	if _, err := toml.Decode(string(data), &parsed); err != nil {
@@ -172,6 +175,9 @@ func ReadLeshyServer(path string) LeshyServer {
 	server.AutoReload = parsed.Server.AutoReload
 	server.RoutingBackend = parsed.Server.RoutingBackend
 	server.KikimoraSocket = parsed.Server.KikimoraSocket
+	server.KikimoraAuthFile = parsed.Server.KikimoraAuthFile
+	server.KikimoraActivationID = parsed.Server.KikimoraActivationID
+	server.KikimoraModeGeneration = parsed.Server.KikimoraModeGeneration
 	return server
 }
 
@@ -195,14 +201,17 @@ func ReadLeshyServerForRegeneration(path string) (LeshyServer, error) {
 	}
 	var parsed struct {
 		Server struct {
-			ListenAddress    string   `toml:"listen_address"`
-			Upstream         []string `toml:"default_upstream"`
-			DNSProtocol      string   `toml:"dns_protocol"`
-			RouteFailureMode string   `toml:"route_failure_mode"`
-			RoutingBackend   string   `toml:"routing_backend"`
-			KikimoraSocket   string   `toml:"kikimora_socket"`
-			WriterLock       string   `toml:"writer_lock"`
-			AutoReload       bool     `toml:"auto_reload"`
+			ListenAddress          string   `toml:"listen_address"`
+			Upstream               []string `toml:"default_upstream"`
+			DNSProtocol            string   `toml:"dns_protocol"`
+			RouteFailureMode       string   `toml:"route_failure_mode"`
+			RoutingBackend         string   `toml:"routing_backend"`
+			KikimoraSocket         string   `toml:"kikimora_socket"`
+			KikimoraAuthFile       string   `toml:"kikimora_auth_file"`
+			KikimoraActivationID   string   `toml:"kikimora_activation_id"`
+			KikimoraModeGeneration uint64   `toml:"kikimora_mode_generation"`
+			WriterLock             string   `toml:"writer_lock"`
+			AutoReload             bool     `toml:"auto_reload"`
 		} `toml:"server"`
 	}
 	if _, err := toml.Decode(string(data), &parsed); err != nil {
@@ -228,6 +237,9 @@ func ReadLeshyServerForRegeneration(path string) (LeshyServer, error) {
 	server.AutoReload = parsed.Server.AutoReload
 	server.RoutingBackend = parsed.Server.RoutingBackend
 	server.KikimoraSocket = parsed.Server.KikimoraSocket
+	server.KikimoraAuthFile = parsed.Server.KikimoraAuthFile
+	server.KikimoraActivationID = parsed.Server.KikimoraActivationID
+	server.KikimoraModeGeneration = parsed.Server.KikimoraModeGeneration
 	if err := ValidateDNSProtocol(server.DNSProtocol); err != nil {
 		return LeshyServer{}, err
 	}

@@ -295,23 +295,58 @@ QString FakeCoreBackend::aggregateStateText() const
     if (m_aggregateState == QStringLiteral("Recovering")) return QStringLiteral("Partially protected · recovering");
     if (m_aggregateState == QStringLiteral("PartiallyReady")) return QStringLiteral("Partially protected");
     if (m_aggregateState == QStringLiteral("WaitingForUnderlay")) return QStringLiteral("Waiting for physical network");
-    if (m_aggregateState == QStringLiteral("Failed")) return QStringLiteral("Protection degraded");
+    if (m_aggregateState == QStringLiteral("Failed") || m_aggregateState == QStringLiteral("Degraded"))
+        return QStringLiteral("Protection degraded");
     return QStringLiteral("Not connected");
 }
 
 QString FakeCoreBackend::aggregateActionText() const
 {
-    return anyRoleActive() ? QStringLiteral("DISCONNECT") : QStringLiteral("CONNECT");
+    return m_aggregateState.isEmpty() || m_aggregateState == QStringLiteral("Stopped") ||
+                   m_aggregateState == QStringLiteral("Failed")
+               ? QStringLiteral("CONNECT")
+               : QStringLiteral("DISCONNECT");
 }
 
-bool FakeCoreBackend::anyRoleActive() const
+void FakeCoreBackend::updateAggregateState()
 {
+    bool anyDesired = false;
+    bool allDesiredReady = true;
+    int readyDesired = 0;
+    bool waiting = false;
+    bool recovering = false;
+    bool failed = false;
+    QString fallback = QStringLiteral("Stopped");
     for (int i = 0; i < m_roles.rowCount(); ++i) {
-        const auto state = m_roles.roleAt(i).state;
-        if (state != QStringLiteral("Stopped") && state != QStringLiteral("Unsupported"))
-            return true;
+        const RoleSnapshot role = m_roles.roleAt(i);
+        if (role.desiredEnabled) {
+            anyDesired = true;
+            if (role.state == QStringLiteral("Ready"))
+                ++readyDesired;
+            else
+                allDesiredReady = false;
+        }
+        waiting = waiting || role.state == QStringLiteral("WaitingForUnderlay");
+        recovering = recovering || role.state == QStringLiteral("Recovering");
+        failed = failed || role.state == QStringLiteral("Failed");
+        if (role.state != QStringLiteral("Stopped") && role.state != QStringLiteral("Failed"))
+            fallback = QStringLiteral("Connecting");
+        if (role.state == QStringLiteral("Recovering"))
+            fallback = QStringLiteral("Recovering");
     }
-    return false;
+
+    if (anyDesired && allDesiredReady)
+        m_aggregateState = QStringLiteral("Ready");
+    else if (recovering)
+        m_aggregateState = QStringLiteral("Recovering");
+    else if (waiting)
+        m_aggregateState = QStringLiteral("WaitingForUnderlay");
+    else if (readyDesired > 0)
+        m_aggregateState = QStringLiteral("PartiallyReady");
+    else if (failed)
+        m_aggregateState = QStringLiteral("Failed");
+    else
+        m_aggregateState = fallback;
 }
 
 QString FakeCoreBackend::nextRequestId()
@@ -323,7 +358,7 @@ QString FakeCoreBackend::nextRequestId()
 
 QString FakeCoreBackend::toggleAll()
 {
-    return anyRoleActive() ? disconnectAll() : connectAll();
+    return aggregateActionText() == QStringLiteral("DISCONNECT") ? disconnectAll() : connectAll();
 }
 
 QString FakeCoreBackend::connectAll()
@@ -336,12 +371,13 @@ QString FakeCoreBackend::connectAll()
     m_scenario = 0;
     for (int i = 0; i < m_roles.rowCount(); ++i) {
         auto role = m_roles.roleAt(i);
+        role.desiredEnabled = true;
         role.state = QStringLiteral("Connecting");
         role.stateText = QStringLiteral("Connecting");
         role.lastError = QStringLiteral("—");
         m_roles.updateRole(i, withActions(role));
     }
-    m_aggregateState = QStringLiteral("Connecting");
+    updateAggregateState();
     bumpRevision();
     QTimer::singleShot(850, this, &FakeCoreBackend::finishConnectAll);
     return nextRequestId();
@@ -351,6 +387,7 @@ void FakeCoreBackend::finishConnectAll()
 {
     for (int i = 0; i < m_roles.rowCount(); ++i) {
         auto role = m_roles.roleAt(i);
+        role.desiredEnabled = true;
         role.state = QStringLiteral("Ready");
         role.stateText = QStringLiteral("Ready");
         role.leshyPublished = leshySupported();
@@ -358,7 +395,7 @@ void FakeCoreBackend::finishConnectAll()
         role.lastRecovery = QStringLiteral("Initial connect");
         m_roles.updateRole(i, withActions(role));
     }
-    m_aggregateState = QStringLiteral("Ready");
+    updateAggregateState();
     bumpRevision();
 }
 
@@ -371,6 +408,7 @@ QString FakeCoreBackend::disconnectAll()
     }
     for (int i = 0; i < m_roles.rowCount(); ++i) {
         auto role = m_roles.roleAt(i);
+        role.desiredEnabled = false;
         role.state = QStringLiteral("Disconnecting");
         role.stateText = QStringLiteral("Disconnecting");
         role.leshyPublished = false;
@@ -386,6 +424,7 @@ void FakeCoreBackend::finishDisconnectAll()
 {
     for (int i = 0; i < m_roles.rowCount(); ++i) {
         auto role = m_roles.roleAt(i);
+        role.desiredEnabled = false;
         role.state = QStringLiteral("Stopped");
         role.stateText = QStringLiteral("Stopped");
         role.leshyPublished = false;
@@ -393,7 +432,7 @@ void FakeCoreBackend::finishDisconnectAll()
         m_roles.updateRole(i, withActions(role));
     }
     syncDefaultOwnerActions();
-    m_aggregateState = QStringLiteral("Stopped");
+    updateAggregateState();
     bumpRevision();
 }
 
@@ -547,6 +586,7 @@ QString FakeCoreBackend::roleActionByName(const QString &roleId, const QString &
 
     bool changed = true;
     if (action == QStringLiteral("connect")) {
+        role.desiredEnabled = true;
         role.state = QStringLiteral("Ready");
         role.stateText = QStringLiteral("Ready");
         role.leshyPublished = leshySupported();
@@ -554,12 +594,14 @@ QString FakeCoreBackend::roleActionByName(const QString &roleId, const QString &
         role.lastRecovery = QStringLiteral("Manual per-role connect");
         role.lastError = QStringLiteral("—");
     } else if (action == QStringLiteral("disconnect")) {
+        role.desiredEnabled = false;
         role.state = QStringLiteral("Stopped");
         role.stateText = QStringLiteral("Stopped");
         role.leshyPublished = false;
         role.parkedRoutes = 0;
         role.lastRecovery = QStringLiteral("Manual per-role disconnect");
     } else if (action == QStringLiteral("retry")) {
+        role.desiredEnabled = true;
         role.state = QStringLiteral("Ready");
         role.stateText = QStringLiteral("Ready");
         role.leshyPublished = leshySupported();
@@ -580,16 +622,7 @@ QString FakeCoreBackend::roleActionByName(const QString &roleId, const QString &
         return roleId;
 
     m_roles.updateRole(row, withActions(role));
-
-    bool allReady = true;
-    bool anyActive = false;
-    for (int i = 0; i < m_roles.rowCount(); ++i) {
-        const auto s = m_roles.roleAt(i).state;
-        allReady = allReady && s == QStringLiteral("Ready");
-        anyActive = anyActive || s != QStringLiteral("Stopped");
-    }
-    m_aggregateState = allReady ? QStringLiteral("Ready")
-                                : (anyActive ? QStringLiteral("Recovering") : QStringLiteral("Stopped"));
+    updateAggregateState();
     bumpRevision();
     return roleId;
 }
@@ -813,6 +846,8 @@ void FakeCoreBackend::applyScenario(int scenario)
 {
     auto p = primaryRole();
     auto s = secondaryRole();
+    p.desiredEnabled = scenario != 0;
+    s.desiredEnabled = scenario != 0;
     m_underlaySummary = QStringLiteral("Wi-Fi · wlan0 · 192.168.1.52");
 
     switch (scenario) {
@@ -823,7 +858,6 @@ void FakeCoreBackend::applyScenario(int scenario)
         s.state = s.stateText = QStringLiteral("Recovering");
         s.parkedRoutes = 14;
         s.lastRecovery = QStringLiteral("Transport restart after underlay change");
-        m_aggregateState = QStringLiteral("Recovering");
         break;
     case 2:
         p.state = p.stateText = QStringLiteral("WaitingForUnderlay");
@@ -833,7 +867,6 @@ void FakeCoreBackend::applyScenario(int scenario)
         s.endpointState = QStringLiteral("pending");
         s.parkedRoutes = 14;
         m_underlaySummary = QStringLiteral("Physical network unavailable");
-        m_aggregateState = QStringLiteral("WaitingForUnderlay");
         break;
     case 3:
         p.state = p.stateText = QStringLiteral("Ready");
@@ -842,7 +875,6 @@ void FakeCoreBackend::applyScenario(int scenario)
         s.parkedRoutes = 14;
         s.lastError = QStringLiteral("Demo: transport validation failed");
         s.lastRecovery = QStringLiteral("Full role restart exhausted");
-        m_aggregateState = QStringLiteral("Failed");
         break;
     case 4:
         p.state = p.stateText = QStringLiteral("Ready");
@@ -851,7 +883,6 @@ void FakeCoreBackend::applyScenario(int scenario)
         s.state = s.stateText = QStringLiteral("Ready");
         s.leshyPublished = leshySupported();
         s.lastRecovery = QStringLiteral("Validated on underlay epoch 42");
-        m_aggregateState = QStringLiteral("Ready");
         break;
     case 5:
         p.state = p.stateText = QStringLiteral("Recovering");
@@ -859,19 +890,16 @@ void FakeCoreBackend::applyScenario(int scenario)
         p.lastRecovery = QStringLiteral("Transport restart after underlay change");
         s.state = s.stateText = QStringLiteral("Ready");
         s.leshyPublished = leshySupported();
-        m_aggregateState = QStringLiteral("Recovering");
         break;
     case 6:
         p.state = p.stateText = QStringLiteral("Stopped");
         s.state = s.stateText = QStringLiteral("Ready");
         s.leshyPublished = leshySupported();
         s.lastRecovery = QStringLiteral("Validated on underlay epoch 42");
-        m_aggregateState = QStringLiteral("Recovering");
         break;
     case 7:
         p.state = p.stateText = QStringLiteral("Connecting");
         s.state = s.stateText = QStringLiteral("Connecting");
-        m_aggregateState = QStringLiteral("Connecting");
         break;
     case 8:
         p.state = p.stateText = QStringLiteral("Recovering");
@@ -881,7 +909,6 @@ void FakeCoreBackend::applyScenario(int scenario)
         s.state = s.stateText = QStringLiteral("WaitingForUnderlay");
         s.parkedRoutes = 14;
         s.endpointState = QStringLiteral("pending");
-        m_aggregateState = QStringLiteral("Recovering");
         break;
     case 9:
         p.state = p.stateText = QStringLiteral("Failed");
@@ -889,7 +916,6 @@ void FakeCoreBackend::applyScenario(int scenario)
         p.lastError = QStringLiteral("Demo: recovery attempts exhausted");
         p.lastRecovery = QStringLiteral("Full role restart exhausted");
         s.state = s.stateText = QStringLiteral("Stopped");
-        m_aggregateState = QStringLiteral("Failed");
         break;
     case 10:
         // The core reports PartiallyReady when some desired roles are Ready
@@ -901,7 +927,6 @@ void FakeCoreBackend::applyScenario(int scenario)
         p.lastRecovery = QStringLiteral("Validated on underlay epoch 42");
         s.state = s.stateText = QStringLiteral("Connecting");
         s.lastError = QStringLiteral("Demo: data phase stalled");
-        m_aggregateState = QStringLiteral("PartiallyReady");
         break;
     default:
         m_aggregateState = QStringLiteral("Stopped");
@@ -909,6 +934,7 @@ void FakeCoreBackend::applyScenario(int scenario)
     }
 
     m_roles.setRoles({withActions(p), withActions(s)});
+    updateAggregateState();
     bumpRevision();
 }
 

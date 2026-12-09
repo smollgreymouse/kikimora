@@ -99,6 +99,7 @@ MPFEOF
 ip netns exec "$MPF_CLIENT_NS" "$CORE_BIN" serve \
     --socket "$CORE_SOCKET" \
     --state-dir "$CORE_STATE" \
+    --leshy-startup-gate-socket "${CORE_SOCKET}.leshy-startup" \
     --config "${MPF_TMP}/awg.toml" \
     --config "${MPF_TMP}/xray.toml" \
     --config "${MPF_TMP}/openconnect.toml" \
@@ -622,6 +623,7 @@ wait "$CORE_PID" 2>/dev/null || true
 ip netns exec "$MPF_CLIENT_NS" "$CORE_BIN" serve \
     --socket "$CORE_SOCKET" \
     --state-dir "$CORE_STATE" \
+    --leshy-startup-gate-socket "${CORE_SOCKET}.leshy-startup" \
     --config "${MPF_TMP}/awg.toml" \
     --config "${MPF_TMP}/xray.toml" \
     --config "${MPF_TMP}/openconnect.toml" \

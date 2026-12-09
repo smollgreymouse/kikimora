@@ -181,6 +181,63 @@ func TestRecoveryBarrierMatchingStepCreatesWaitingAndContinueReleases(t *testing
 	}
 }
 
+func TestRecoveryBarrierMultipleStepsCanBeArmedSequentially(t *testing.T) {
+	dir := t.TempDir()
+	armFile := filepath.Join(dir, "armed")
+	t.Setenv("KK_RECOVERY_BARRIER_STEP", "park, withdraw-selected,restore-selected")
+	t.Setenv("KK_RECOVERY_BARRIER_ROLE", "one")
+	t.Setenv("KK_RECOVERY_BARRIER_DIR", dir)
+	t.Setenv("KK_RECOVERY_BARRIER_ARM_FILE", armFile)
+
+	// The tagged core can run from process startup while the recovery barrier
+	// stays dormant through earlier recovery activity. The harness arms it only
+	// immediately before the specific recovery it wants to inspect.
+	done := make(chan error, 1)
+	go func() { done <- processRecoveryBarrier(context.Background(), "one", RecoveryPark) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("disarmed barrier: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the disarmed barrier waited")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "one.park.waiting")); !os.IsNotExist(err) {
+		t.Fatal("the disarmed barrier created a waiting marker")
+	}
+	if err := os.WriteFile(armFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, step := range []RecoveryStep{RecoveryPark, RecoveryWithdrawSelected, RecoveryRestoreSelected} {
+		waiting := filepath.Join(dir, "one."+string(step)+".waiting")
+		cont := filepath.Join(dir, "one."+string(step)+".continue")
+		done := make(chan error, 1)
+		go func(step RecoveryStep) { done <- processRecoveryBarrier(context.Background(), "one", step) }(step)
+		waitForBarrier(t, waiting)
+		if _, err := os.Stat(cont); !os.IsNotExist(err) {
+			t.Fatalf("%s .continue appeared before the test staged it", step)
+		}
+		if err := os.WriteFile(cont, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("continue did not release %s barrier: %v", step, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf(".continue did not release %s barrier", step)
+		}
+		if _, err := os.Stat(cont); !os.IsNotExist(err) {
+			t.Fatalf("%s .continue survived the release", step)
+		}
+		if _, err := os.Stat(waiting); !os.IsNotExist(err) {
+			t.Fatalf("%s .waiting survived the release", step)
+		}
+	}
+}
+
 func TestRecoveryBarrierMissingDirIsAnError(t *testing.T) {
 	t.Setenv("KK_RECOVERY_BARRIER_STEP", "park")
 	t.Setenv("KK_RECOVERY_BARRIER_ROLE", "")

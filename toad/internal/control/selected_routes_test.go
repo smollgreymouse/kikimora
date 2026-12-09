@@ -14,6 +14,7 @@ import (
 	"github.com/smollgreymouse/kikimora/toad/internal/config"
 	"github.com/smollgreymouse/kikimora/toad/internal/core"
 	"github.com/smollgreymouse/kikimora/toad/internal/endpoint"
+	"github.com/smollgreymouse/kikimora/toad/internal/leshy"
 	"github.com/smollgreymouse/kikimora/toad/internal/parking"
 	"github.com/smollgreymouse/kikimora/toad/internal/routing"
 	"github.com/smollgreymouse/kikimora/toad/internal/toadctl"
@@ -22,19 +23,162 @@ import (
 // selectedRoutesFake is the fake platform writer: it records reconciles and
 // simulates a kernel that always lands the desired row (exact read-back).
 type selectedRoutesFake struct {
-	mu          sync.Mutex
-	reconciles  []routing.SelectedRouteDesired
-	removes     []routing.SelectedRoute
-	applies     []routing.Transaction
-	rows        map[string][]routing.SelectedKernelRow
-	applyErr    error
-	failReserve bool
-	parkRows    map[string]routing.SelectedParkIdentity
-	parkRemoves int
+	mu               sync.Mutex
+	reconciles       []routing.SelectedRouteDesired
+	kernelMutations  int
+	removes          []routing.SelectedRoute
+	applies          []routing.Transaction
+	rows             map[string][]routing.SelectedKernelRow
+	applyErr         error
+	failReserve      bool
+	parkRows         map[string]routing.SelectedParkIdentity
+	parkRemoves      int
+	handoverFences   map[string]routing.HandoverParkAuthorization
+	handoverHolds    map[string]routing.SelectedRouteHandoverHold
+	lastHoldPrevious *routing.SelectedRouteHandoverHold
 }
 
 func newSelectedRoutesFake() *selectedRoutesFake {
-	return &selectedRoutesFake{rows: make(map[string][]routing.SelectedKernelRow), parkRows: make(map[string]routing.SelectedParkIdentity)}
+	return &selectedRoutesFake{rows: make(map[string][]routing.SelectedKernelRow), parkRows: make(map[string]routing.SelectedParkIdentity), handoverFences: make(map[string]routing.HandoverParkAuthorization), handoverHolds: make(map[string]routing.SelectedRouteHandoverHold)}
+}
+
+func (f *selectedRoutesFake) ArmSelectedRouteHandoverFence(_ context.Context, auth routing.HandoverParkAuthorization) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := auth.OperationID + "/" + auth.Prefix.String()
+	f.handoverFences[key] = auth
+	return nil
+}
+
+func (f *selectedRoutesFake) ReleaseSelectedRouteHandoverFence(_ context.Context, operationID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for key, auth := range f.handoverFences {
+		if auth.OperationID == operationID {
+			delete(f.handoverFences, key)
+		}
+	}
+	return nil
+}
+
+func (f *selectedRoutesFake) SetSelectedRouteHandoverHold(_ context.Context, previous *routing.SelectedRouteHandoverHold, next routing.SelectedRouteHandoverHold) error {
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if previous != nil {
+		copy := *previous
+		copy.Entries = append([]routing.SelectedRouteHandoverHoldEntry(nil), previous.Entries...)
+		f.lastHoldPrevious = &copy
+		for i := range previous.Entries {
+			oldKey := previous.OperationID + "/" + previous.Entries[i].Prefix.String()
+			if hold, ok := f.handoverHolds[oldKey]; ok && !sameControlTestHandoverHold(hold, *previous) {
+				return fmt.Errorf("previous hold changed")
+			}
+			delete(f.handoverHolds, oldKey)
+		}
+	} else {
+		f.lastHoldPrevious = nil
+	}
+	for _, entry := range next.Entries {
+		f.handoverHolds[next.OperationID+"/"+entry.Prefix.String()] = next
+		for key, auth := range f.handoverFences {
+			if auth.OperationID == next.OperationID && auth.Prefix == entry.Prefix {
+				delete(f.handoverFences, key)
+			}
+		}
+	}
+	return nil
+}
+
+func (f *selectedRoutesFake) ReleaseSelectedRouteHandoverHold(_ context.Context, hold routing.SelectedRouteHandoverHold) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, entry := range hold.Entries {
+		key := hold.OperationID + "/" + entry.Prefix.String()
+		current, ok := f.handoverHolds[key]
+		if !ok || !sameControlTestHandoverHold(current, hold) {
+			return fmt.Errorf("hold identity changed")
+		}
+	}
+	for _, entry := range hold.Entries {
+		delete(f.handoverHolds, hold.OperationID+"/"+entry.Prefix.String())
+	}
+	return nil
+}
+
+func sameControlTestHandoverHold(left, right routing.SelectedRouteHandoverHold) bool {
+	if left.OperationID != right.OperationID || left.OriginOperationID != right.OriginOperationID ||
+		left.StopRequestID != right.StopRequestID || left.Revision != right.Revision ||
+		left.ActivationID != right.ActivationID || left.ModeGeneration != right.ModeGeneration ||
+		left.Zone != right.Zone || left.SourceZone != right.SourceZone || left.SourceRole != right.SourceRole ||
+		left.TargetKind != right.TargetKind || left.TargetRole != right.TargetRole || len(left.Entries) != len(right.Entries) {
+		return false
+	}
+	for i := range left.Entries {
+		if left.Entries[i] != right.Entries[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (f *selectedRoutesFake) WithdrawHandoverSourceRoute(_ context.Context, record routing.SelectedRoute, auth routing.HandoverParkAuthorization) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if auth.WriteAction != routing.HandoverWriteSourceWithdraw || auth.OperationID == "" {
+		return fmt.Errorf("source withdrawal lacks the exact handover permit")
+	}
+	f.removes = append(f.removes, record)
+	key := keyFor(record.Prefix)
+	kept := f.rows[key][:0]
+	for _, row := range f.rows[key] {
+		if row.Kind == routing.SelectedKernelRoute && row.Route == auth.SourceIdentity {
+			continue
+		}
+		kept = append(kept, row)
+	}
+	f.rows[key] = kept
+	return nil
+}
+
+func (f *selectedRoutesFake) RestoreHandoverSourceRoute(_ context.Context, desired routing.SelectedRouteDesired, record *routing.SelectedRoute, auth routing.HandoverParkAuthorization) (routing.SelectedReconcileResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	restoreIdentity := auth.CommittedOwnerRestoreIdentity()
+	if record == nil || auth.WriteAction != routing.HandoverWriteSourceRestore ||
+		(!auth.RollbackPending && auth.RecoveryAction != routing.HandoverRecoveryRestoreCommittedOwner) ||
+		record.Desired != restoreIdentity || desired.IfIndex != restoreIdentity.IfIndex ||
+		(auth.RestoreToadGeneration != 0 && record.ToadGeneration != auth.RestoreToadGeneration) {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("source restore lacks the exact rollback permit")
+	}
+	key := keyFor(desired.Prefix)
+	for _, row := range f.rows[key] {
+		if row.Kind == routing.SelectedKernelRoute && row.Route == restoreIdentity {
+			return routing.SelectedReconcileResult{Verified: restoreIdentity}, nil
+		}
+	}
+	f.rows[key] = append(f.rows[key], routing.SelectedKernelRow{Kind: routing.SelectedKernelRoute, Route: restoreIdentity})
+	return routing.SelectedReconcileResult{Mutated: true, Verified: restoreIdentity}, nil
+}
+
+func (f *selectedRoutesFake) RemoveHandoverTargetRoute(_ context.Context, record routing.SelectedRoute, auth routing.HandoverParkAuthorization) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if auth.WriteAction != routing.HandoverWriteTargetRemove || !auth.RollbackPending {
+		return fmt.Errorf("target removal lacks the exact rollback permit")
+	}
+	key := keyFor(record.Prefix)
+	kept := f.rows[key][:0]
+	for _, row := range f.rows[key] {
+		if row.Kind == routing.SelectedKernelRoute && row.Route == auth.TargetIdentity {
+			continue
+		}
+		kept = append(kept, row)
+	}
+	f.rows[key] = kept
+	return nil
 }
 
 func keyFor(prefix netip.Prefix) string { return prefix.String() }
@@ -63,7 +207,68 @@ func (f *selectedRoutesFake) ReconcileSelectedRoute(_ context.Context, desired r
 		Kind:  routing.SelectedKernelRoute,
 		Route: identity,
 	}}
+	if mutated {
+		f.kernelMutations++
+	}
 	return routing.SelectedReconcileResult{Mutated: mutated, Verified: identity}, nil
+}
+
+func (f *selectedRoutesFake) kernelMutationCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.kernelMutations
+}
+
+func (f *selectedRoutesFake) PreflightTransferredSelectedRoute(
+	ctx context.Context,
+	prefix netip.Prefix,
+	desired routing.SelectedRouteIdentity,
+	record *routing.SelectedRoute,
+	auth routing.HandoverParkAuthorization,
+) error {
+	snapshot, err := f.SnapshotSelectedRoutes(ctx)
+	if err != nil {
+		return err
+	}
+	if desired != auth.TargetIdentity || prefix != auth.Prefix {
+		return fmt.Errorf("transferred preflight identity does not match authorization")
+	}
+	_, err = routing.PlanTransferredSelectedRoute(snapshot[prefix], record, auth)
+	return err
+}
+
+func (f *selectedRoutesFake) ReconcileTransferredSelectedRoute(
+	_ context.Context,
+	desired routing.SelectedRouteDesired,
+	record *routing.SelectedRoute,
+	auth routing.HandoverParkAuthorization,
+) (routing.SelectedReconcileResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if record == nil || desired.Prefix != auth.Prefix || desired.Role != auth.TargetRole || desired.Prefix != record.Prefix {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("transferred reconcile identity does not match authorization")
+	}
+	rows := f.rows[keyFor(desired.Prefix)]
+	action, err := routing.PlanTransferredSelectedRoute(rows, record, auth)
+	if err != nil {
+		return routing.SelectedReconcileResult{}, err
+	}
+	mutated := false
+	if action == routing.SelectedActionAdd {
+		f.rows[keyFor(desired.Prefix)] = append(rows, routing.SelectedKernelRow{
+			Kind: routing.SelectedKernelRoute, Route: record.Desired,
+		})
+		mutated = true
+	}
+	f.reconciles = append(f.reconciles, desired)
+	verified, err := routing.PlanTransferredSelectedRoute(f.rows[keyFor(desired.Prefix)], record, auth)
+	if err != nil {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("transferred route read-back failed: %w", err)
+	}
+	if verified != routing.SelectedActionNone {
+		return routing.SelectedReconcileResult{}, fmt.Errorf("transferred target route was not installed")
+	}
+	return routing.SelectedReconcileResult{Mutated: mutated, Verified: record.Desired}, nil
 }
 
 // NormalizeSelectedRoute mirrors the Linux normalization: the identity the
@@ -89,7 +294,32 @@ func (f *selectedRoutesFake) RemoveSelectedRoute(_ context.Context, owned routin
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.removes = append(f.removes, owned)
-	delete(f.rows, keyFor(owned.Prefix))
+	candidates := make(map[routing.SelectedRouteIdentity]bool)
+	if owned.Owned != nil {
+		candidates[*owned.Owned] = true
+	}
+	switch owned.State {
+	case routing.SelectedApplying:
+		candidates[owned.Desired] = true
+	case routing.SelectedRetiring:
+		if owned.RetireDesired {
+			candidates[owned.Desired] = true
+		}
+	}
+	key := keyFor(owned.Prefix)
+	rows := f.rows[key]
+	kept := rows[:0]
+	for _, row := range rows {
+		if row.Kind == routing.SelectedKernelRoute && candidates[row.Route] {
+			continue
+		}
+		kept = append(kept, row)
+	}
+	if len(kept) == 0 {
+		delete(f.rows, key)
+	} else {
+		f.rows[key] = kept
+	}
 	return nil
 }
 
@@ -175,6 +405,11 @@ func (f *selectedRoutesFake) ReconcileManagedPark(_ context.Context, _ string, p
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	for _, row := range f.rows[keyFor(prefix)] {
+		if row.Kind == routing.SelectedKernelPark && row.Park == record.Park.Desired {
+			return routing.SelectedParkReconcileResult{Verified: record.Park.Desired}, nil
+		}
+	}
 	f.rows[keyFor(prefix)] = append(f.rows[keyFor(prefix)], routing.SelectedKernelRow{
 		Kind: routing.SelectedKernelPark,
 		Park: record.Park.Desired,
@@ -200,15 +435,77 @@ func (f *selectedRoutesFake) RemoveManagedPark(_ context.Context, _ string, pref
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.parkRemoves++
-	delete(f.parkRows, keyFor(prefix))
-	rows := f.rows[keyFor(prefix)]
-	kept := rows[:0]
-	for _, row := range rows {
-		if row.Kind != routing.SelectedKernelPark {
-			kept = append(kept, row)
+	candidates := make(map[routing.SelectedParkIdentity]bool)
+	switch park.State {
+	case routing.SelectedParkApplying:
+		if park.Owned != nil {
+			candidates[*park.Owned] = true
+		}
+		candidates[park.Desired] = true
+	case routing.SelectedParkActive:
+		if park.Owned != nil {
+			candidates[*park.Owned] = true
+		}
+	case routing.SelectedParkRetiring:
+		if park.Owned != nil {
+			candidates[*park.Owned] = true
+		}
+		if park.RetireDesired {
+			candidates[park.Desired] = true
 		}
 	}
-	f.rows[keyFor(prefix)] = kept
+	key := keyFor(prefix)
+	if existing, ok := f.parkRows[key]; ok && candidates[existing] {
+		delete(f.parkRows, key)
+	}
+	rows := f.rows[key]
+	kept := rows[:0]
+	for _, row := range rows {
+		if row.Kind == routing.SelectedKernelPark && candidates[row.Park] {
+			continue
+		}
+		kept = append(kept, row)
+	}
+	if len(kept) == 0 {
+		delete(f.rows, key)
+	} else {
+		f.rows[key] = kept
+	}
+	return nil
+}
+
+func (f *selectedRoutesFake) RemoveHandoverSourceParkAfterRestore(_ context.Context, auth routing.HandoverParkAuthorization) error {
+	if auth.WriteAction != routing.HandoverWriteSourceParkRemoveAfterRestore ||
+		auth.RecoveryAction != routing.HandoverRecoveryRestoreCommittedOwner ||
+		!auth.SourceRouteConfirmed || !auth.ParkRemovalAfterRestorePending {
+		return fmt.Errorf("source park removal lacks the exact committed-owner proof")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := keyFor(auth.Prefix)
+	restoreIdentity := auth.CommittedOwnerRestoreIdentity()
+	rows := f.rows[key]
+	sourcePresent, targetPresent, parkPresent := false, false, false
+	for _, row := range rows {
+		if row.Kind == routing.SelectedKernelRoute {
+			sourcePresent = sourcePresent || row.Route == restoreIdentity
+			targetPresent = targetPresent || row.Route == auth.TargetIdentity
+		}
+		if row.Kind == routing.SelectedKernelPark && row.Park == auth.ParkIdentity {
+			parkPresent = true
+		}
+	}
+	if !sourcePresent || targetPresent || !parkPresent {
+		return fmt.Errorf("source park removal lacks exact source, target, or park rows")
+	}
+	kept := rows[:0]
+	for _, row := range rows {
+		if row.Kind == routing.SelectedKernelPark && row.Park == auth.ParkIdentity {
+			continue
+		}
+		kept = append(kept, row)
+	}
+	f.rows[key] = kept
 	return nil
 }
 
@@ -245,6 +542,9 @@ func (f *selectedRoutesFake) Snapshot(context.Context) (routing.KernelState, err
 // readyRuntime is the authoritative product role the manager snapshots.
 func readyRuntime(zone string, v4Ready, v6Ready bool) core.RoleRuntime {
 	runtime := core.RoleRuntime{Desired: true, ToadGeneration: 1}
+	if zone != "" {
+		runtime.Publication = leshy.PublicationState{Published: true, Zone: zone}
+	}
 	runtime.Validation = toadctl.ValidationResult{
 		Healthy: true,
 		State:   "ready",
@@ -254,7 +554,6 @@ func readyRuntime(zone string, v4Ready, v6Ready bool) core.RoleRuntime {
 		},
 	}
 	runtime.Toad = toadctl.Snapshot{InterfaceName: "kk-awg0", IfIndex: 7}
-	_ = zone
 	return runtime
 }
 
@@ -317,6 +616,255 @@ func newTestSelectedManager(t *testing.T, runtime core.RoleRuntime, fake *select
 	manager.SetActivationFence(testActivationFence)
 	manager.SetManagedRoleCheck(func(string) bool { return true })
 	return manager
+}
+
+func TestRetryQuarantinedRoleRequiresExactParkOwnership(t *testing.T) {
+	fake := newSelectedRoutesFake()
+	manager := newTestSelectedManager(t, readyRuntime("primary", true, false), fake)
+	prefix := netip.MustParsePrefix("203.0.113.10/32")
+	desired := routing.SelectedRouteIdentity{
+		Table:    routing.ManagedSelectedRouteTable,
+		IfIndex:  7,
+		Protocol: 4,
+		Scope:    routing.ScopeLink,
+	}
+	if err := manager.registry.Reserve("primary", "primary", prefix, routing.SelectedDNS, 1, 1, "kk-awg0", desired); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.registry.MarkApplying("primary", prefix); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.registry.MarkActive("primary", prefix, desired); err != nil {
+		t.Fatal(err)
+	}
+
+	unownedPark := routing.SelectedParkIdentity{
+		Kind:     routing.SelectedParkUnreachable,
+		Table:    routing.ManagedSelectedRouteTable,
+		Protocol: 4,
+		Metric:   routing.ManagedParkMetric,
+	}
+	key := keyFor(prefix)
+	fake.mu.Lock()
+	fake.rows[key] = []routing.SelectedKernelRow{
+		{Kind: routing.SelectedKernelRoute, Route: desired, Description: "exact selected route"},
+		{Kind: routing.SelectedKernelPark, Park: unownedPark, Description: "unowned unreachable park"},
+	}
+	fake.mu.Unlock()
+
+	manager.mu.Lock()
+	state := manager.roleState("primary")
+	state.frozen = true
+	state.integrityQuarantined = true
+	state.integrityReason = "unowned park row"
+	manager.mu.Unlock()
+
+	_, err := manager.retryQuarantinedRole(context.Background(), "primary")
+	if err == nil || !strings.Contains(err.Error(), "unauthorized park row") {
+		t.Fatalf("unowned park row must retain quarantine, got %v", err)
+	}
+	manager.mu.Lock()
+	state = manager.roleState("primary")
+	quarantined, frozen, reason := state.integrityQuarantined, state.frozen, state.integrityReason
+	manager.mu.Unlock()
+	if !quarantined || !frozen || reason != "unowned park row" {
+		t.Fatalf("conflicting park changed quarantine state: quarantined=%t frozen=%t reason=%q", quarantined, frozen, reason)
+	}
+	if fake.kernelMutationCount() != 0 {
+		t.Fatalf("quarantine retry must not mutate the kernel, got %d mutations", fake.kernelMutationCount())
+	}
+
+	// Simulate the conflict disappearing outside the retry path. A fresh exact
+	// snapshot may prove recovery is safe, but must leave quarantine and freeze
+	// intact until Manager accepts the managed recovery reservation.
+	fake.mu.Lock()
+	fake.rows[key] = []routing.SelectedKernelRow{{
+		Kind: routing.SelectedKernelRoute, Route: desired, Description: "exact selected route",
+	}}
+	fake.mu.Unlock()
+	proof, err := manager.retryQuarantinedRole(context.Background(), "primary")
+	if err != nil {
+		t.Fatalf("clean exact snapshot should produce a read-only proof: %v", err)
+	}
+	if proof.Role != "primary" || proof.ActivationID == "" || proof.ModeGeneration != 1 ||
+		proof.SelectedRouteGeneration != 1 || proof.ToadGeneration != 1 {
+		t.Fatalf("clean snapshot returned incomplete recovery identity: %#v", proof)
+	}
+	manager.mu.Lock()
+	state = manager.roleState("primary")
+	quarantined, frozen, reason = state.integrityQuarantined, state.frozen, state.integrityReason
+	manager.mu.Unlock()
+	if !quarantined || !frozen || reason != "unowned park row" {
+		t.Fatalf("read-only proof must leave quarantine and freeze intact: quarantined=%t frozen=%t reason=%q", quarantined, frozen, reason)
+	}
+	if fake.kernelMutationCount() != 0 {
+		t.Fatalf("quarantine retry must not mutate the kernel, got %d mutations", fake.kernelMutationCount())
+	}
+}
+
+func TestManagedRecoveryFreezeStaysClosedUntilPublicationGenerationIsStored(t *testing.T) {
+	fake := newSelectedRoutesFake()
+	manager := newTestSelectedManager(t, readyRuntime("primary", true, false), fake)
+	stateDir := t.TempDir()
+	manager.stateDir = func(string) (string, bool) { return stateDir, true }
+	reservation := &managedRecoveryReservation{identity: managedRecoveryIdentity{
+		Role: "primary", ActivationID: "0123456789abcdef0123456789abcdef", ModeGeneration: 1,
+		SelectedRouteGeneration: 7, ToadGeneration: 1, Operation: 1, UnderlayEpoch: 1,
+	}}
+	manager.mu.Lock()
+	state := manager.roleState("primary")
+	state.frozen = true
+	state.routeGeneration = reservation.identity.SelectedRouteGeneration
+	state.recoveryOwner = reservation
+	manager.mu.Unlock()
+	prefix := netip.MustParsePrefix("203.0.113.10/32")
+	desired := routing.SelectedRouteIdentity{
+		Table: routing.ManagedSelectedRouteTable, IfIndex: 7,
+		Protocol: 4, Scope: routing.ScopeLink,
+	}
+	if err := manager.registry.Reserve("primary", "primary", prefix, routing.SelectedDNS, 1, 7, "kk-awg0", desired); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.registry.MarkApplying("primary", prefix); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.registry.MarkActive("primary", prefix, desired); err != nil {
+		t.Fatal(err)
+	}
+	initialEntries := manager.RegistrySnapshot("primary")
+	if len(initialEntries) != 1 || initialEntries[0].State != routing.SelectedActive || initialEntries[0].RouteGeneration != 7 {
+		t.Fatalf("expected one active route at generation 7, got %#v", initialEntries)
+	}
+	if err := manager.writeCheckpoint("primary", 7); err != nil {
+		t.Fatalf("write initial recovery checkpoint: %v", err)
+	}
+
+	generation, valid := manager.nextRecoveryGeneration("primary", reservation)
+	if !valid || generation != 8 {
+		t.Fatalf("expected owned recovery to propose generation 8, got generation=%d valid=%t", generation, valid)
+	}
+	if opened := manager.OpenPublication("primary"); opened != reservation.identity.SelectedRouteGeneration {
+		t.Fatalf("OpenPublication changed the frozen generation: got %d want %d", opened, reservation.identity.SelectedRouteGeneration)
+	}
+	if opened := manager.Unfreeze("primary"); opened != reservation.identity.SelectedRouteGeneration {
+		t.Fatalf("Unfreeze changed the generation while recovery owned the freeze: got %d want %d", opened, reservation.identity.SelectedRouteGeneration)
+	}
+	manager.mu.Lock()
+	state = manager.roleState("primary")
+	currentGeneration, frozen, owner := state.routeGeneration, state.frozen, state.recoveryOwner
+	manager.mu.Unlock()
+	if !frozen || owner != reservation {
+		t.Fatalf("recovery admission opened before publication generation was stored: frozen=%t owner=%p", frozen, owner)
+	}
+	beforeFailure := true
+	manager.SetFailpoint(func(point, role string, _ netip.Prefix) error {
+		if point == "selected-recovery-checkpoint-before-write" && role == "primary" && beforeFailure {
+			beforeFailure = false
+			return errors.New("injected failure before checkpoint write")
+		}
+		return nil
+	})
+	if manager.finalizeRecovery("primary", reservation, generation, func() bool { return true }, func() bool { return true }) {
+		t.Fatal("checkpoint write failure must keep the recovery freeze closed")
+	}
+	manager.SetFailpoint(nil)
+	routeCheckpointPath := filepath.Join(stateDir, "selected-routes.json")
+	checkpoint, err := routing.ReadSelectedRoutesCheckpoint(routeCheckpointPath)
+	if err != nil {
+		t.Fatalf("read checkpoint after pre-write failure: %v", err)
+	}
+	if checkpoint.RouteGeneration != 7 || len(checkpoint.Entries) != 1 || checkpoint.Entries[0].RouteGeneration != 7 {
+		t.Fatalf("pre-write failure changed the durable checkpoint: %#v", checkpoint)
+	}
+	manager.mu.Lock()
+	state = manager.roleState("primary")
+	currentGeneration, frozen, owner = state.routeGeneration, state.frozen, state.recoveryOwner
+	manager.mu.Unlock()
+	if currentGeneration != 7 || !frozen || owner != reservation {
+		t.Fatalf("pre-write failure changed live recovery state: generation=%d frozen=%t owner=%p", currentGeneration, frozen, owner)
+	}
+
+	afterWriteFailure := true
+	manager.SetFailpoint(func(point, role string, _ netip.Prefix) error {
+		if point == "selected-recovery-checkpoint-after-write" && role == "primary" && afterWriteFailure {
+			afterWriteFailure = false
+			return errors.New("injected failure after checkpoint rename")
+		}
+		return nil
+	})
+	if manager.finalizeRecovery("primary", reservation, generation, func() bool { return true }, func() bool { return false }) {
+		t.Fatal("failed publication commit must leave the freeze and generation untouched")
+	}
+	manager.SetFailpoint(nil)
+	checkpoint, err = routing.ReadSelectedRoutesCheckpoint(routeCheckpointPath)
+	if err != nil {
+		t.Fatalf("read prepared checkpoint after post-write failure: %v", err)
+	}
+	if checkpoint.RouteGeneration != 8 || len(checkpoint.Entries) != 1 || checkpoint.Entries[0].RouteGeneration != 8 {
+		t.Fatalf("post-write retry must persist the same generation 8: %#v", checkpoint)
+	}
+	manager.mu.Lock()
+	state = manager.roleState("primary")
+	currentGeneration, frozen, owner = state.routeGeneration, state.frozen, state.recoveryOwner
+	manager.mu.Unlock()
+	if currentGeneration != reservation.identity.SelectedRouteGeneration || !frozen || owner != reservation {
+		t.Fatalf("failed commit changed recovery state: generation=%d frozen=%t owner=%p", currentGeneration, frozen, owner)
+	}
+	if got := manager.RegistrySnapshot("primary"); len(got) != 1 || got[0].State != routing.SelectedActive || got[0].RouteGeneration != 7 || got[0].Owned == nil || *got[0].Owned != desired {
+		t.Fatalf("failed publication commit changed active route evidence: %#v", got)
+	}
+	if !manager.finalizeRecovery("primary", reservation, generation, func() bool { return true }, func() bool { return true }) {
+		t.Fatal("owned recovery should finalize after publication generation is stored")
+	}
+	manager.mu.Lock()
+	state = manager.roleState("primary")
+	currentGeneration, frozen, owner = state.routeGeneration, state.frozen, state.recoveryOwner
+	manager.mu.Unlock()
+	if currentGeneration != generation || frozen || owner != nil {
+		t.Fatalf("owned recovery did not commit generation and release freeze: generation=%d frozen=%t owner=%p", currentGeneration, frozen, owner)
+	}
+	finalEntries := manager.RegistrySnapshot("primary")
+	if len(finalEntries) != 1 || finalEntries[0].State != routing.SelectedActive || finalEntries[0].RouteGeneration != generation ||
+		finalEntries[0].Desired != desired || finalEntries[0].Owned == nil || *finalEntries[0].Owned != desired ||
+		finalEntries[0].ToadGeneration != initialEntries[0].ToadGeneration || finalEntries[0].Interface != initialEntries[0].Interface {
+		t.Fatalf("finalization did not preserve the exact active ownership identity: %#v", finalEntries)
+	}
+	checkpoint, err = routing.ReadSelectedRoutesCheckpoint(routeCheckpointPath)
+	if err != nil {
+		t.Fatalf("read final recovery checkpoint: %v", err)
+	}
+	if checkpoint.RouteGeneration != generation || len(checkpoint.Entries) != 1 || checkpoint.Entries[0].RouteGeneration != generation ||
+		checkpoint.Entries[0].State != routing.SelectedActive || checkpoint.Entries[0].Owned == nil || *checkpoint.Entries[0].Owned != desired {
+		t.Fatalf("final checkpoint does not match the published generation and active identity: %#v", checkpoint)
+	}
+	if got := fake.kernelMutationCount(); got != 0 {
+		t.Fatalf("recovery generation commit must not mutate kernel routes, got %d mutations", got)
+	}
+}
+
+func TestPersistRecoveryCheckpointWritesEmptyEntriesAsPresentArray(t *testing.T) {
+	manager := newTestSelectedManager(t, readyRuntime("primary", true, false), newSelectedRoutesFake())
+	stateDir := t.TempDir()
+	manager.stateDir = func(string) (string, bool) { return stateDir, true }
+	reservation := &managedRecoveryReservation{identity: managedRecoveryIdentity{
+		Role: "primary", ActivationID: "0123456789abcdef0123456789abcdef", ModeGeneration: 1,
+		SelectedRouteGeneration: 7, ToadGeneration: 1, Operation: 1, UnderlayEpoch: 1,
+	}}
+
+	oldCheckpoint, preparedCheckpoint, err := manager.persistRecoveryCheckpoint("primary", reservation, 7, 8)
+	if err != nil {
+		t.Fatalf("persist empty recovery checkpoint: %v", err)
+	}
+	if oldCheckpoint.Entries == nil || preparedCheckpoint.Entries == nil || len(oldCheckpoint.Entries) != 0 || len(preparedCheckpoint.Entries) != 0 {
+		t.Fatalf("empty inventories must remain present empty arrays: old=%#v prepared=%#v", oldCheckpoint.Entries, preparedCheckpoint.Entries)
+	}
+	checkpoint, err := routing.ReadSelectedRoutesCheckpoint(filepath.Join(stateDir, "selected-routes.json"))
+	if err != nil {
+		t.Fatalf("read persisted empty recovery checkpoint: %v", err)
+	}
+	if checkpoint.RouteGeneration != 8 || checkpoint.Entries == nil || len(checkpoint.Entries) != 0 {
+		t.Fatalf("persisted checkpoint must carry generation 8 and an empty entries array: %#v", checkpoint)
+	}
 }
 
 func TestEnsureAppliesAReadyV4HostIntent(t *testing.T) {
@@ -857,6 +1405,110 @@ func TestConfiguredZoneMustMapToExactlyOneRole(t *testing.T) {
 	}
 }
 
+func TestCustomZoneSwapKeepsRendererAndRouteResolverAligned(t *testing.T) {
+	configDir := t.TempDir()
+	officePath := writeConfigWithZone(t, configDir, "office", "amneziawg2", "vpn-office")
+	studioPath := writeConfigWithZone(t, configDir, "studio", "amneziawg2", "vpn-studio")
+	paths := hermeticRuntimePaths(t)
+	for role, content := range map[string]string{
+		"office": "office.dev\n",
+		"studio": "studio.dev\n",
+	} {
+		if err := config.WriteRoutingList(paths.RoutingDir, role, content); err != nil {
+			t.Fatalf("write %s routing list: %v", role, err)
+		}
+	}
+
+	readTargets := func(configPath string) map[string]string {
+		t.Helper()
+		zones, err := config.ReadLeshyZones(configPath)
+		if err != nil {
+			t.Fatalf("read generated Leshy zones: %v", err)
+		}
+		targets := make(map[string]string, len(zones))
+		for _, zone := range zones {
+			targets[zone.Name] = zone.RouteTarget
+		}
+		return targets
+	}
+
+	before, err := NewManager([]string{officePath, studioPath}, &fakeLauncher{}, controlTestSocket(t, configDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeClosed := false
+	t.Cleanup(func() {
+		if !beforeClosed {
+			before.Close()
+		}
+	})
+	if err := before.SetRuntimePaths(paths); err != nil {
+		t.Fatal(err)
+	}
+	if err := before.RegenerateLeshyConfig(); err != nil {
+		t.Fatalf("generate the original custom-zone policy: %v", err)
+	}
+	beforeTargets := readTargets(paths.LeshyConfig)
+	if len(beforeTargets) != 2 || beforeTargets["vpn-office"] != config.RoleZoneTarget(paths.LeshyPublication, "office") ||
+		beforeTargets["vpn-studio"] != config.RoleZoneTarget(paths.LeshyPublication, "studio") {
+		t.Fatalf("original custom-zone targets = %#v", beforeTargets)
+	}
+	if got := before.selectedRoutes.zoneRoles["vpn-office"]; len(got) != 1 || got[0] != "office" {
+		t.Fatalf("original vpn-office route owner = %v, want office", got)
+	}
+
+	before.Close()
+	beforeClosed = true
+	officePath = writeConfigWithZone(t, configDir, "office", "amneziawg2", "vpn-studio")
+	studioPath = writeConfigWithZone(t, configDir, "studio", "amneziawg2", "vpn-office")
+	manager, err := NewManager([]string{officePath, studioPath}, &fakeLauncher{}, controlTestSocket(t, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.Close() })
+	if err := manager.SetRuntimePaths(paths); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.RegenerateLeshyConfig(); err != nil {
+		t.Fatalf("regenerate the swapped custom-zone policy: %v", err)
+	}
+	afterTargets := readTargets(paths.LeshyConfig)
+	if len(afterTargets) != len(beforeTargets) || afterTargets["vpn-office"] != config.RoleZoneTarget(paths.LeshyPublication, "studio") ||
+		afterTargets["vpn-studio"] != config.RoleZoneTarget(paths.LeshyPublication, "office") {
+		t.Fatalf("swapped custom-zone targets = %#v; original zone set = %#v", afterTargets, beforeTargets)
+	}
+	if got := manager.selectedRoutes.zoneRoles["vpn-office"]; len(got) != 1 || got[0] != "studio" {
+		t.Fatalf("swapped vpn-office route owner = %v, want studio", got)
+	}
+
+	for _, role := range []string{"office", "studio"} {
+		activateManagedRoleForTest(manager, role)
+	}
+	manager.selectedRoutes.SetRouteAuthorityReady()
+	fake := newSelectedRoutesFake()
+	manager.selectedRoutes.SetRoutes(fake)
+	manager.selectedRoutes.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+		zone, ok := map[string]string{"office": "vpn-studio", "studio": "vpn-office"}[role]
+		if !ok {
+			return core.RoleRuntime{}, false
+		}
+		return readyRuntime(zone, true, true), true
+	}
+	token := armPrivilegedAuthForTest(t, manager)
+	response := manager.Handle(context.Background(), Request{
+		Version: 3, ID: "custom-zone-swap", Method: "EnsureLeshyRoute", Role: "studio",
+		PrivilegedAuth: token,
+		LeshyRoute:     fencedIntent(manager, "vpn-office", "203.0.113.10/32", LeshyRouteDNS),
+	})
+	if !response.OK || response.LeshyRoute == nil || response.LeshyRoute.State != "applied" ||
+		response.LeshyRoute.Role != "studio" || response.LeshyRoute.Zone != "vpn-office" {
+		t.Fatalf("Ensure(vpn-office) after the role swap = %#v (%v), want an applied route through studio", response, response.Error)
+	}
+	if fake.reconcileCount() != 1 {
+		t.Fatalf("the swapped zone must reconcile once through its resolved owner, got %d", fake.reconcileCount())
+	}
+}
+
 func TestManagedModeGateRequiresSocketAndVerifiedLeshy(t *testing.T) {
 	dir := shortSocketDir(t)
 	manager, err := NewManager([]string{writeConfig(t, dir, "primary", "amneziawg2")}, &fakeLauncher{}, controlTestSocket(t, dir))
@@ -884,6 +1536,7 @@ func TestManagedModeActivationGeneratesTheManagedConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manager.routingDir = filepath.Join(dir, "routes")
 	configPath := filepath.Join(dir, "leshy", "config.toml")
 	manager.leshyConfigPath = configPath
 	enableManagedForTest(t, manager, dir, "/run/kikimora/core.sock")
@@ -906,6 +1559,10 @@ func TestManagedModeActivationGeneratesTheManagedConfig(t *testing.T) {
 	}
 	restarted.configDir = dir
 	restarted.SetStateDir(dir)
+	restarted.routingDir = manager.routingDir
+	restarted.bypassConfigPath = manager.bypassConfigPath
+	restarted.bypassMode = ""
+	restarted.bypassModeLoaded = false
 	restarted.leshyConfigPath = configPath
 	if !restarted.managedSelected("primary") || restarted.managedSocketForGeneration() != "/run/kikimora/core.sock" {
 		t.Fatalf("the marker must re-arm the managed mode at boot: %#v", restarted.managedSelectedRoles)
@@ -926,6 +1583,7 @@ func TestManagedModeDisableIsOneExplicitTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manager.routingDir = filepath.Join(dir, "routes")
 	configPath := filepath.Join(dir, "leshy", "config.toml")
 	manager.leshyConfigPath = configPath
 	enableManagedForTest(t, manager, dir, "/run/kikimora/core.sock")

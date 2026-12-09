@@ -273,7 +273,6 @@ ColumnLayout {
             return
         }
         const patch = root.buildRolePatch()
-        console.log("KIKI-PATCH", JSON.stringify(patch))
         root.configRequestId = Core.updateRole(patch)
     }
 

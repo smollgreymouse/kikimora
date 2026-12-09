@@ -891,6 +891,7 @@ ApplicationWindow {
             TextField {
                 id: profileNameInput
                 objectName: "profileNameInput"
+                Accessible.name: "Название профиля"
                 Layout.fillWidth: true
                 Layout.preferredHeight: 44
                 enabled: !createProfileDialog.busy

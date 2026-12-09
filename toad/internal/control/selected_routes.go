@@ -1,7 +1,10 @@
 package control
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +34,11 @@ type SelectedRouteManager struct {
 	mu       sync.Mutex
 	registry routing.SelectedRouteRegistry
 	routes   platform.RouteManager
+	// checkpointWriteMu serializes checkpoint writes with receipt witness
+	// installation, rebinding and release. A drain receipt makes every
+	// checkpoint byte it witnessed immutable until the receipt is consumed.
+	checkpointWriteMu sync.Mutex
+	checkpointGuards  map[string]selectedCheckpointWitnessGuard
 	// routesResolved distinguishes "no writer on this platform" from "not
 	// wired yet": both deny every intent fail-closed.
 	routesResolved bool
@@ -47,6 +56,9 @@ type SelectedRouteManager struct {
 	bypassOwner func() BypassOwnerDecision
 	// stateDir resolves a role's state directory for its checkpoint.
 	stateDir func(role string) (string, bool)
+	// handoverJournalStateDir resolves the core state directory that owns the
+	// single profile/bypass policy journal.
+	handoverJournalStateDir func() string
 	// routeManagers per platform may be unavailable (darwin); nil routes
 	// denies every intent.
 
@@ -94,6 +106,15 @@ type SelectedRouteManager struct {
 	authorityReady atomic.Bool
 }
 
+type selectedCheckpointWitnessGuard struct {
+	role           string
+	sha256         string
+	operationID    string
+	stopRequestID  string
+	activationID   string
+	modeGeneration uint64
+}
+
 // SetFailpoint installs the unit-test interruption seam (08D1 §22.1).
 func (m *SelectedRouteManager) SetFailpoint(hook selectedFailpoint) {
 	m.mu.Lock()
@@ -123,9 +144,16 @@ const selectedRouteProtocol = 4
 const SelectedRouteCapacity = 16384
 
 type selectedRoleState struct {
-	frozen          bool
-	inFlight        int
-	routeGeneration uint64
+	frozen           bool
+	processExitFence *managedProcessExitFence
+	inFlight         int
+	routeGeneration  uint64
+	// startupFence and startupRouteGeneration retain the exact activation
+	// generation seeded from the checkpoint. Startup audit tokens are valid
+	// only for this same committed activation and seeded route generation.
+	startupFence           selectedActivationFence
+	startupRouteGeneration uint64
+	startupFenceSet        bool
 	// inFlightZero is the context-aware zero-in-flight signal (08D1 §31.20):
 	// created open when inFlight goes 0 -> 1 and closed exactly once when it
 	// reaches zero again. Freeze snapshots it before waiting, so a Freeze
@@ -139,6 +167,15 @@ type selectedRoleState struct {
 	// frozen, observed, never auto-recovered and never torn down.
 	integrityQuarantined bool
 	integrityReason      string
+	// recoveryOwner transfers a proven quarantine freeze to exactly one
+	// accepted managed recovery task. A stale worker cannot release another
+	// task's freeze.
+	recoveryOwner *managedRecoveryReservation
+	// recoveryProofRequired is separate from integrityQuarantined: it means a
+	// previous task's identity became stale or its proof failed, so a fresh
+	// exact snapshot is required before another retry can own the freeze.
+	recoveryProofRequired bool
+	recoveryProofReason   string
 	// verification holds the in-memory zero-I/O fast-path tokens (§5.2):
 	// checkpoint restore never creates one, and invalidation clears them.
 	verification map[netip.Prefix]selectedVerification
@@ -182,6 +219,12 @@ func (m *SelectedRouteManager) SetActivationFence(fence func(role string) (selec
 	m.activationFence = fence
 }
 
+func (m *SelectedRouteManager) SetHandoverJournalStateDir(resolve func() string) {
+	m.mu.Lock()
+	m.handoverJournalStateDir = resolve
+	m.mu.Unlock()
+}
+
 // SetManagedRoleCheck installs the mode-authorization check (D8 §8.5).
 // Production wires it to the Manager's managedSelectedRoles; tests inject an
 // explicit allow-list. Without a check every mutation is denied.
@@ -198,6 +241,10 @@ type BypassOwnerDecision struct {
 	Role       string
 	Available  bool
 	Transition bool
+	// Epoch changes whenever the bypass admission fence is armed or reopened.
+	// A request captures it before waiting on a role applyMu and must present
+	// the same value again after acquiring that lock.
+	Epoch uint64
 }
 
 // SetBypassOwner installs the resolver for the synthetic catch-all zone. The
@@ -219,6 +266,11 @@ func (m *SelectedRouteManager) ManagesRole(role string) bool {
 // the current validated global default-route owner (PROD2A, 2026-11-16 audit
 // §3). Every Ensure/Forget/Flush path goes through this resolver.
 func (m *SelectedRouteManager) resolveZoneRole(zone string) (string, error) {
+	role, _, err := m.resolveZoneRoleWithEpoch(zone)
+	return role, err
+}
+
+func (m *SelectedRouteManager) resolveZoneRoleWithEpoch(zone string) (string, uint64, error) {
 	if zone == config.BypassList {
 		m.mu.Lock()
 		owner := m.bypassOwner
@@ -231,23 +283,49 @@ func (m *SelectedRouteManager) resolveZoneRole(zone string) (string, error) {
 			// internal flush path (FlushBypassOwner) never consults this
 			// resolver and carries the owner explicitly.
 			if decision.Transition {
-				return "", &SelectedRouteDeniedError{
+				return "", decision.Epoch, &SelectedRouteDeniedError{
 					Zone: zone,
 					Reason: "the global default-route owner is switching; " +
 						"bypass intents are denied until the switch commits",
 				}
 			}
 			if decision.Available && decision.Role != "" {
-				return decision.Role, nil
+				return decision.Role, decision.Epoch, nil
 			}
+			return "", decision.Epoch, fmt.Errorf("the global default route is %s", config.BypassDirect)
 		}
-		return "", fmt.Errorf("the global default route is %s", config.BypassDirect)
+		return "", 0, fmt.Errorf("the global default route is %s", config.BypassDirect)
 	}
 	candidates := m.zoneRoles[zone]
 	if len(candidates) != 1 {
-		return "", fmt.Errorf("zone maps to %d configured roles", len(candidates))
+		return "", 0, fmt.Errorf("zone maps to %d configured roles", len(candidates))
 	}
-	return candidates[0], nil
+	return candidates[0], 0, nil
+}
+
+// revalidateBypassAdmission closes the admission-to-applyMu race. A handover
+// may arm and even roll back while a request waits for the role lock; either
+// event advances the epoch, so the stale request cannot restore a bypass row.
+// Ordinary role zones do not use this global fence.
+func (m *SelectedRouteManager) revalidateBypassAdmission(zone, role string, epoch uint64) error {
+	if zone != config.BypassList {
+		return nil
+	}
+	m.mu.Lock()
+	owner := m.bypassOwner
+	m.mu.Unlock()
+	if owner == nil {
+		return &SelectedRouteDeniedError{Role: role, Zone: zone, Reason: "the bypass owner is unavailable"}
+	}
+	decision := owner()
+	if decision.Transition || !decision.Available || decision.Role != role || decision.Epoch != epoch {
+		return &SelectedRouteDeniedError{
+			Role:   role,
+			Zone:   zone,
+			Reason: "the bypass owner admission changed while the route request waited for its role lock",
+		}
+	}
+	return nil
 }
 
 // requireManagedRole is the shared §8.5 pre-mutation gate for Ensure, Forget
@@ -310,13 +388,14 @@ func NewSelectedRouteManager(
 	stateDir func(role string) (string, bool),
 ) *SelectedRouteManager {
 	m := &SelectedRouteManager{
-		registry:       registry,
-		roleRuntime:    roleRuntime,
-		zoneRoles:      zoneRoles,
-		stateDir:       stateDir,
-		routesResolved: routes != nil,
-		roles:          make(map[string]*selectedRoleState),
-		capacity:       SelectedRouteCapacity,
+		registry:         registry,
+		roleRuntime:      roleRuntime,
+		zoneRoles:        zoneRoles,
+		stateDir:         stateDir,
+		routesResolved:   routes != nil,
+		roles:            make(map[string]*selectedRoleState),
+		capacity:         SelectedRouteCapacity,
+		checkpointGuards: make(map[string]selectedCheckpointWitnessGuard),
 	}
 	if routes != nil {
 		m.routes = routes
@@ -399,9 +478,85 @@ func (m *SelectedRouteManager) Ensure(ctx context.Context, intent LeshyRouteInte
 					s.capacityDenials.Add(1)
 				}
 			})
+			m.debugDeniedEnsure(intent, result, denied)
 		}
 	}
 	return result, err
+}
+
+// debugDeniedEnsure records one complete admission snapshot for an explicitly
+// enabled debug capture. The request and runtime fields are copied after
+// ensure returns; the selected-route flags and recovery reservation are copied
+// under the manager lock so the trace never retains a mutable reservation.
+func (m *SelectedRouteManager) debugDeniedEnsure(
+	intent LeshyRouteIntent,
+	result LeshyRouteResult,
+	denied *SelectedRouteDeniedError,
+) {
+	if !debugEnabled() {
+		return
+	}
+	type recoveryOwnerSnapshot struct {
+		present                 bool
+		retryPending            bool
+		activationID            string
+		modeGeneration          uint64
+		selectedRouteGeneration uint64
+		toadGeneration          uint64
+		operation               uint64
+		underlayEpoch           uint64
+	}
+	var (
+		frozen, restorePending, integrityQuarantined bool
+		integrityReason, recoveryProofReason         string
+		recoveryProofRequired                        bool
+		routeGeneration                              uint64
+		reservation                                  recoveryOwnerSnapshot
+	)
+	m.mu.Lock()
+	if state := m.roles[result.Role]; state != nil {
+		frozen = state.frozen
+		restorePending = state.restorePending
+		integrityQuarantined = state.integrityQuarantined
+		integrityReason = state.integrityReason
+		recoveryProofRequired = state.recoveryProofRequired
+		recoveryProofReason = state.recoveryProofReason
+		routeGeneration = state.routeGeneration
+		if owner := state.recoveryOwner; owner != nil {
+			reservation = recoveryOwnerSnapshot{
+				present:                 true,
+				retryPending:            owner.retryPending,
+				activationID:            owner.identity.ActivationID,
+				modeGeneration:          owner.identity.ModeGeneration,
+				selectedRouteGeneration: owner.identity.SelectedRouteGeneration,
+				toadGeneration:          owner.identity.ToadGeneration,
+				operation:               owner.identity.Operation,
+				underlayEpoch:           owner.identity.UnderlayEpoch,
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	runtime, runtimeFound := m.roleRuntime(result.Role)
+	activeFence, activeFenceAvailable := selectedActivationFence{}, false
+	if m.activationFence != nil {
+		activeFence, activeFenceAvailable = m.activationFence(result.Role)
+	}
+	managedRole := m.owner != nil && m.owner.managedSelected(result.Role)
+	modeTransition := m.owner != nil && m.owner.modeTransitionGateActive()
+	publication := runtime.Publication
+	Debugf("selected-route ensure denied zone=%q role=%q prefix=%q source=%q request_activation_id=%q request_mode_generation=%d reason=%q result_generation=%d route_generation=%d frozen=%t restore_pending=%t integrity_quarantined=%t integrity_reason=%q recovery_proof_required=%t recovery_proof_reason=%q recovery_owner_present=%t recovery_owner_retry_pending=%t recovery_owner_activation_id=%q recovery_owner_mode_generation=%d recovery_owner_selected_route_generation=%d recovery_owner_toad_generation=%d recovery_owner_operation=%d recovery_owner_underlay_epoch=%d active_fence_available=%t active_activation_id=%q active_mode_generation=%d managed_role=%t mode_transition=%t route_authority_ready=%t runtime_found=%t runtime_state=%q runtime_desired=%t runtime_operation=%d runtime_toad_generation=%d validation_healthy=%t publication_published=%t publication_zone=%q publication_interface=%q publication_generation=%d publication_ipv4_ready=%t publication_ipv6_ready=%t",
+		intent.Zone, result.Role, result.Prefix, intent.Source, intent.ActivationID, intent.ModeGeneration,
+		denied.Reason, result.Generation, routeGeneration, frozen, restorePending,
+		integrityQuarantined, integrityReason, recoveryProofRequired, recoveryProofReason,
+		reservation.present, reservation.retryPending, reservation.activationID,
+		reservation.modeGeneration, reservation.selectedRouteGeneration, reservation.toadGeneration,
+		reservation.operation, reservation.underlayEpoch, activeFenceAvailable,
+		activeFence.ActivationID, activeFence.ModeGeneration, managedRole, modeTransition,
+		m.authorityReady.Load(), runtimeFound, runtime.State, runtime.Desired, runtime.Operation,
+		runtime.ToadGeneration, runtime.Validation.Healthy, publication.Published, publication.Zone,
+		publication.Interface, publication.Generation, publication.Families.IPv4.Ready,
+		publication.Families.IPv6.Ready)
 }
 
 // countRoleStat runs fn on the role's counter block; the result carries the
@@ -418,7 +573,7 @@ func (m *SelectedRouteManager) countRoleStat(role string, fn func(*selectedRoleS
 func (m *SelectedRouteManager) ensure(ctx context.Context, intent LeshyRouteIntent) (LeshyRouteResult, error) {
 	// (1) zone -> exactly one role; an unknown or ambiguous zone is a hard
 	// error with no route mutation.
-	role, err := m.resolveZoneRole(intent.Zone)
+	role, bypassEpoch, err := m.resolveZoneRoleWithEpoch(intent.Zone)
 	if err != nil {
 		result := LeshyRouteResult{
 			Zone:   intent.Zone,
@@ -495,6 +650,13 @@ func (m *SelectedRouteManager) ensure(ctx context.Context, intent LeshyRouteInte
 	m.mu.Lock()
 	state := m.roleState(role)
 	state.ensures.Add(1)
+	if state.processExitFence != nil && state.processExitFence.exited.Load() {
+		m.mu.Unlock()
+		return result, &SelectedRouteDeniedError{
+			Role: role, Zone: intent.Zone, Prefix: prefix.String(),
+			Reason: "the current Toad process has exited",
+		}
+	}
 	// (3)+(4) a frozen role denies new intents (they must wait for
 	// Unfreeze rather than race the recovery).
 	if state.frozen {
@@ -595,6 +757,13 @@ func (m *SelectedRouteManager) ensure(ctx context.Context, intent LeshyRouteInte
 		source = routing.SelectedStatic
 	}
 	state.applyMu.Lock()
+	if err := m.revalidateBypassAdmission(intent.Zone, role, bypassEpoch); err != nil {
+		state.applyMu.Unlock()
+		m.mu.Lock()
+		m.endFlight(state)
+		m.mu.Unlock()
+		return result, err
+	}
 	fastPath, ensureErr := m.applySelectedRouteCanonical(ctx, role, intent.Zone, prefix, source, ifIndex, iface, generation, toadGeneration)
 	state.applyMu.Unlock()
 	result.Generation = generation
@@ -615,6 +784,15 @@ func (m *SelectedRouteManager) ensure(ctx context.Context, intent LeshyRouteInte
 	m.mu.Unlock()
 
 	return result, ensureErr
+}
+
+func (m *SelectedRouteManager) setProcessExitFence(role string, fence *managedProcessExitFence) {
+	if m == nil || role == "" {
+		return
+	}
+	m.mu.Lock()
+	m.roleState(role).processExitFence = fence
+	m.mu.Unlock()
 }
 
 // applySelectedRoute runs Reserve + Pending checkpoint, the kernel
@@ -661,7 +839,15 @@ func (m *SelectedRouteManager) Unfreeze(role string) uint64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state := m.roleState(role)
+	if state.integrityQuarantined || state.recoveryProofRequired || state.recoveryOwner != nil {
+		return state.routeGeneration
+	}
 	state.frozen = false
+	state.restorePending = false
+	state.startupFence = selectedActivationFence{}
+	state.startupRouteGeneration = 0
+	state.startupFenceSet = false
+	state.verification = nil
 	state.routeGeneration++
 	m.cond.Broadcast()
 	return state.routeGeneration
@@ -772,13 +958,16 @@ func (m *SelectedRouteManager) Restore(ctx context.Context, role string, v4Ready
 			// readiness of one family never authorizes the other.
 			continue
 		}
-		if entry.Park == nil && entry.State == routing.SelectedActive && entry.Owned != nil &&
+		if entry.Park == nil && entry.State == routing.SelectedActive &&
+			entry.ToadGeneration == runtime.ToadGeneration && entry.Owned != nil &&
 			*entry.Owned == entry.Desired && entry.Desired.IfIndex == ifIndex {
-			// Already exactly verified on this interface with no park
-			// transaction in flight: a re-apply would only churn. A record
-			// carrying a park must fall through: the managed cycle's
-			// WithdrawSelected removed the exact row by design and the §7.5
-			// park cleanup cannot prove restoration until it is back.
+			// Already exactly verified on this interface, under the current Toad
+			// generation, and with no park transaction in flight: a re-apply would
+			// only churn. A process replacement must fall through even when the
+			// interface and route row are unchanged so Reserve can rebind the
+			// checkpoint generation. A record carrying a park also falls through:
+			// the managed cycle's WithdrawSelected removed the exact row by design
+			// and the §7.5 park cleanup cannot prove restoration until it is back.
 			continue
 		}
 		desired := routing.SelectedRouteDesired{Role: role, Prefix: entry.Prefix, IfIndex: ifIndex}
@@ -824,11 +1013,15 @@ func (m *SelectedRouteManager) writeCheckpoint(role string, generation uint64) e
 	if !ok || dir == "" {
 		return nil
 	}
+	entries := m.registry.Snapshot(role)
+	if entries == nil {
+		entries = make([]routing.SelectedRoute, 0)
+	}
 	checkpoint := routing.SelectedRoutesCheckpoint{
 		Schema:          routing.SelectedRoutesCheckpointSchema,
 		Role:            role,
 		RouteGeneration: generation,
-		Entries:         m.registry.Snapshot(role),
+		Entries:         entries,
 		Platform:        routing.RuntimeCheckpointPlatform(),
 	}
 	// D7R §6.2: every checkpoint write carries the active activation fence.
@@ -841,7 +1034,736 @@ func (m *SelectedRouteManager) writeCheckpoint(role string, generation uint64) e
 	}
 	checkpoint.ActivationID = fence.ActivationID
 	checkpoint.ModeGeneration = fence.ModeGeneration
-	return routing.WriteSelectedRoutesCheckpoint(filepath.Join(dir, "selected-routes.json"), checkpoint)
+	path := filepath.Join(dir, "selected-routes.json")
+	m.checkpointWriteMu.Lock()
+	defer m.checkpointWriteMu.Unlock()
+	if guard, guarded := m.checkpointGuards[path]; guarded {
+		current, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read immutable all-off checkpoint witness for %q: %w", role, err)
+		}
+		currentDigest := sha256.Sum256(current)
+		if hex.EncodeToString(currentDigest[:]) != guard.sha256 {
+			return fmt.Errorf("all-off checkpoint witness for %q changed since its durable drain receipt", role)
+		}
+		candidate, err := json.Marshal(checkpoint)
+		if err != nil {
+			return fmt.Errorf("encode checkpoint for %q while its drain receipt is active: %w", role, err)
+		}
+		candidate = append(candidate, '\n')
+		candidateDigest := sha256.Sum256(candidate)
+		if hex.EncodeToString(candidateDigest[:]) != guard.sha256 {
+			return fmt.Errorf("checkpoint write for %q would change bytes protected by its durable drain receipt", role)
+		}
+		return nil
+	}
+	return routing.WriteSelectedRoutesCheckpoint(path, checkpoint)
+}
+
+var errRecoveryCheckpointConflict = errors.New("selected-route recovery checkpoint conflicts with the frozen registry")
+
+func selectedRoutesCheckpointBytes(checkpoint routing.SelectedRoutesCheckpoint) ([]byte, error) {
+	data, err := json.Marshal(checkpoint)
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+// persistRecoveryCheckpoint prepares the one permitted N -> N+1 recovery
+// checkpoint. The registry remains at N until the durable N+1 file has been
+// written and recovery proof has been rechecked. If an earlier attempt renamed
+// the prepared file but could not confirm the directory sync, the exact same
+// N+1 checkpoint is written again; a third on-disk state fails closed.
+func (m *SelectedRouteManager) persistRecoveryCheckpoint(
+	role string,
+	reservation *managedRecoveryReservation,
+	currentGeneration uint64,
+	generation uint64,
+) (routing.SelectedRoutesCheckpoint, routing.SelectedRoutesCheckpoint, error) {
+	if reservation == nil || generation != currentGeneration+1 {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("recovery checkpoint requires the next generation")
+	}
+	identity := reservation.currentIdentity()
+	entries := m.registry.Snapshot(role)
+	if entries == nil {
+		entries = make([]routing.SelectedRoute, 0)
+	}
+	oldEntries := make([]routing.SelectedRoute, len(entries))
+	copy(oldEntries, entries)
+	newEntries := make([]routing.SelectedRoute, len(entries))
+	copy(newEntries, entries)
+	for i := range newEntries {
+		if newEntries[i].State != routing.SelectedActive {
+			continue
+		}
+		if newEntries[i].RouteGeneration != currentGeneration {
+			return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf(
+				"active selected route %s has generation %d, want frozen generation %d",
+				newEntries[i].Prefix, newEntries[i].RouteGeneration, currentGeneration,
+			)
+		}
+		newEntries[i].RouteGeneration = generation
+	}
+	oldCheckpoint := routing.SelectedRoutesCheckpoint{
+		Schema: routing.SelectedRoutesCheckpointSchema, Role: role,
+		RouteGeneration: currentGeneration, Entries: oldEntries,
+		ActivationID: identity.ActivationID, ModeGeneration: identity.ModeGeneration,
+		Platform: routing.RuntimeCheckpointPlatform(),
+	}
+	newCheckpoint := routing.SelectedRoutesCheckpoint{
+		Schema: routing.SelectedRoutesCheckpointSchema, Role: role,
+		RouteGeneration: generation, Entries: newEntries,
+		ActivationID: identity.ActivationID, ModeGeneration: identity.ModeGeneration,
+		Platform: routing.RuntimeCheckpointPlatform(),
+	}
+	if err := routing.ValidateSelectedRoutesCheckpoint(oldCheckpoint, role, ""); err != nil {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("validate frozen recovery checkpoint: %w", err)
+	}
+	if err := routing.ValidateSelectedRoutesCheckpoint(newCheckpoint, role, ""); err != nil {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("validate prepared recovery checkpoint: %w", err)
+	}
+
+	if m.stateDir == nil {
+		return oldCheckpoint, newCheckpoint, nil
+	}
+	dir, ok := m.stateDir(role)
+	if !ok || dir == "" {
+		return oldCheckpoint, newCheckpoint, nil
+	}
+	fence, fenced := m.activationFenceFor(role)
+	if !fenced || fence.ActivationID != identity.ActivationID || fence.ModeGeneration != identity.ModeGeneration {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("role %q recovery activation fence changed before checkpoint commit", role)
+	}
+	path := filepath.Join(dir, "selected-routes.json")
+	oldBytes, err := selectedRoutesCheckpointBytes(oldCheckpoint)
+	if err != nil {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("encode frozen recovery checkpoint: %w", err)
+	}
+	newBytes, err := selectedRoutesCheckpointBytes(newCheckpoint)
+	if err != nil {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("encode prepared recovery checkpoint: %w", err)
+	}
+
+	m.checkpointWriteMu.Lock()
+	defer m.checkpointWriteMu.Unlock()
+	if guard, guarded := m.checkpointGuards[path]; guarded {
+		current, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("read immutable all-off checkpoint witness for %q: %w", role, readErr)
+		}
+		currentDigest := sha256.Sum256(current)
+		if hex.EncodeToString(currentDigest[:]) != guard.sha256 {
+			return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("all-off checkpoint witness for %q changed since its durable drain receipt", role)
+		}
+		candidateDigest := sha256.Sum256(newBytes)
+		if hex.EncodeToString(candidateDigest[:]) != guard.sha256 || !bytes.Equal(current, newBytes) {
+			return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("recovery checkpoint for %q would change bytes protected by its durable drain receipt", role)
+		}
+		return oldCheckpoint, newCheckpoint, nil
+	}
+
+	current, readErr := os.ReadFile(path)
+	missing := errors.Is(readErr, fs.ErrNotExist)
+	if readErr != nil && !missing {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("read frozen recovery checkpoint for %q: %w", role, readErr)
+	}
+	preparedAlreadyPresent := !missing && bytes.Equal(current, newBytes)
+	oldCheckpointPresent := !missing && bytes.Equal(current, oldBytes)
+	if missing && len(oldEntries) == 0 {
+		oldCheckpointPresent = true
+	}
+	if !oldCheckpointPresent && !preparedAlreadyPresent {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("%w: on-disk checkpoint is neither the exact frozen nor prepared snapshot for %q", errRecoveryCheckpointConflict, role)
+	}
+	writePrepared := func() error {
+		return routing.WriteSelectedRoutesCheckpoint(path, newCheckpoint)
+	}
+	if preparedAlreadyPresent {
+		if err := writePrepared(); err != nil {
+			return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("confirm durable recovery checkpoint for %q: %w", role, err)
+		}
+		return oldCheckpoint, newCheckpoint, nil
+	}
+	if err := m.runFailpoint("selected-recovery-checkpoint-before-write", role, netip.Prefix{}); err != nil {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, err
+	}
+	writeErr := writePrepared()
+	if writeErr == nil {
+		writeErr = m.runFailpoint("selected-recovery-checkpoint-after-write", role, netip.Prefix{})
+	}
+	if writeErr == nil {
+		return oldCheckpoint, newCheckpoint, nil
+	}
+	current, readErr = os.ReadFile(path)
+	if readErr == nil && bytes.Equal(current, newBytes) {
+		// The rename may have completed before an error was reported (for
+		// example, a failed directory sync). Confirm that same N+1 snapshot;
+		// never derive or write N+2 here.
+		if retryErr := writePrepared(); retryErr != nil {
+			return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("retry durable recovery checkpoint for %q at generation %d after %v: %w", role, generation, writeErr, retryErr)
+		}
+		return oldCheckpoint, newCheckpoint, nil
+	}
+	stillOld := readErr == nil && bytes.Equal(current, oldBytes)
+	if missing && errors.Is(readErr, fs.ErrNotExist) && len(oldEntries) == 0 {
+		stillOld = true
+	}
+	if stillOld {
+		return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("write recovery checkpoint for %q at generation %d: %w", role, generation, writeErr)
+	}
+	return routing.SelectedRoutesCheckpoint{}, routing.SelectedRoutesCheckpoint{}, fmt.Errorf("%w: checkpoint for %q changed unexpectedly after a failed write", errRecoveryCheckpointConflict, role)
+}
+
+// protectBypassDrainReceiptCheckpoints verifies every exact checkpoint byte
+// witnessed by a durable all-off receipt, then makes those paths immutable
+// under the shared checkpoint writer until the receipt is consumed.
+func (m *SelectedRouteManager) protectBypassDrainReceiptCheckpoints(
+	journal ProfileSwitchJournal,
+	roles []string,
+	activationID string,
+	modeGeneration uint64,
+) error {
+	if journal.DrainReceipt == nil {
+		return fmt.Errorf("the durable all-off operation has no bypass drain receipt")
+	}
+	receipt := *journal.DrainReceipt
+	if err := validateDisconnectAllDrainReceiptBinding(journal, receipt.Hold.SourceRole, activationID, modeGeneration); err != nil {
+		return err
+	}
+	if receipt.Hold.ActivationID != activationID || receipt.Hold.ModeGeneration != modeGeneration {
+		return fmt.Errorf("the bypass drain receipt belongs to a different managed activation")
+	}
+	orderedRoles := append([]string(nil), roles...)
+	sort.Strings(orderedRoles)
+	if len(orderedRoles) == 0 || len(orderedRoles) != len(receipt.CheckpointWitnesses) {
+		return fmt.Errorf("the all-off checkpoint inventory differs from its durable drain receipt")
+	}
+	for i, role := range orderedRoles {
+		if !config.ValidateInstanceName(role) || (i > 0 && role == orderedRoles[i-1]) {
+			return fmt.Errorf("all-off checkpoint inventory has invalid or duplicate role %q", role)
+		}
+		if receipt.CheckpointWitnesses[i].Role != role {
+			return fmt.Errorf("the all-off checkpoint inventory differs from its durable drain receipt")
+		}
+		if _, err := hex.DecodeString(receipt.CheckpointWitnesses[i].SHA256); err != nil || len(receipt.CheckpointWitnesses[i].SHA256) != sha256.Size*2 {
+			return fmt.Errorf("the all-off checkpoint witness for %q has an invalid SHA-256", role)
+		}
+	}
+
+	m.mu.Lock()
+	stateDir := m.stateDir
+	m.mu.Unlock()
+	if stateDir == nil {
+		return fmt.Errorf("all-off checkpoint receipt has no checkpoint path resolver")
+	}
+	guards := make(map[string]selectedCheckpointWitnessGuard, len(orderedRoles))
+	for i, role := range orderedRoles {
+		dir, ok := stateDir(role)
+		if !ok || dir == "" {
+			return fmt.Errorf("role %q has no selected-route checkpoint path", role)
+		}
+		path := filepath.Join(dir, "selected-routes.json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read all-off checkpoint witness for %q: %w", role, err)
+		}
+		checkpoint, err := routing.ReadSelectedRoutesCheckpoint(path)
+		if err != nil {
+			return fmt.Errorf("decode all-off checkpoint witness for %q: %w", role, err)
+		}
+		if checkpoint.Role != role || checkpoint.Platform != routing.RuntimeCheckpointPlatform() ||
+			checkpoint.ActivationID != activationID || checkpoint.ModeGeneration != modeGeneration {
+			return fmt.Errorf("checkpoint witness for %q does not match the current managed activation", role)
+		}
+		for _, entry := range checkpoint.Entries {
+			if entry.Zone == config.BypassList {
+				return fmt.Errorf("checkpoint witness for %q still contains synthetic bypass ownership", role)
+			}
+		}
+		digest := sha256.Sum256(data)
+		if hex.EncodeToString(digest[:]) != receipt.CheckpointWitnesses[i].SHA256 {
+			return fmt.Errorf("the all-off checkpoint witness for %q changed since its durable drain receipt", role)
+		}
+		guards[path] = selectedCheckpointWitnessGuard{
+			role: role, sha256: receipt.CheckpointWitnesses[i].SHA256,
+			operationID: journal.ID, stopRequestID: journal.StopRequest.ID,
+			activationID: activationID, modeGeneration: modeGeneration,
+		}
+	}
+
+	m.checkpointWriteMu.Lock()
+	defer m.checkpointWriteMu.Unlock()
+	for path, guard := range guards {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("recheck all-off checkpoint witness for %q: %w", guard.role, err)
+		}
+		digest := sha256.Sum256(data)
+		if hex.EncodeToString(digest[:]) != guard.sha256 {
+			return fmt.Errorf("the all-off checkpoint witness for %q changed while its durable drain receipt was being restored", guard.role)
+		}
+		if previous, exists := m.checkpointGuards[path]; exists && previous != guard {
+			return fmt.Errorf("checkpoint %q is already protected by a different drain receipt", guard.role)
+		}
+	}
+	if m.checkpointGuards == nil {
+		m.checkpointGuards = make(map[string]selectedCheckpointWitnessGuard, len(guards))
+	}
+	for path, guard := range guards {
+		m.checkpointGuards[path] = guard
+	}
+	return nil
+}
+
+func (m *SelectedRouteManager) rebindBypassDrainCheckpointGuard(
+	previousReceipt BypassDrainReceipt,
+	nextReceipt BypassDrainReceipt,
+) error {
+	if previousReceipt.Version != nextReceipt.Version ||
+		previousReceipt.Hold.OperationID == nextReceipt.Hold.OperationID ||
+		previousReceipt.Hold.StopRequestID != nextReceipt.Hold.StopRequestID ||
+		previousReceipt.Hold.ActivationID != nextReceipt.Hold.ActivationID ||
+		previousReceipt.Hold.ModeGeneration != nextReceipt.Hold.ModeGeneration ||
+		len(previousReceipt.CheckpointWitnesses) != len(nextReceipt.CheckpointWitnesses) {
+		return fmt.Errorf("successor bypass drain receipt changed its checkpoint guard identity")
+	}
+	for i := range previousReceipt.CheckpointWitnesses {
+		if previousReceipt.CheckpointWitnesses[i] != nextReceipt.CheckpointWitnesses[i] {
+			return fmt.Errorf("successor bypass drain receipt changed its checkpoint proof")
+		}
+	}
+	m.mu.Lock()
+	stateDir := m.stateDir
+	m.mu.Unlock()
+	if stateDir == nil {
+		return fmt.Errorf("all-off checkpoint receipt has no checkpoint path resolver")
+	}
+	m.checkpointWriteMu.Lock()
+	defer m.checkpointWriteMu.Unlock()
+	paths := make([]string, 0, len(previousReceipt.CheckpointWitnesses))
+	for _, witness := range previousReceipt.CheckpointWitnesses {
+		dir, ok := stateDir(witness.Role)
+		if !ok || dir == "" {
+			return fmt.Errorf("role %q has no selected-route checkpoint path", witness.Role)
+		}
+		path := filepath.Join(dir, "selected-routes.json")
+		guard, exists := m.checkpointGuards[path]
+		if !exists || guard.role != witness.Role || guard.sha256 != witness.SHA256 ||
+			guard.operationID != previousReceipt.Hold.OperationID ||
+			guard.stopRequestID != previousReceipt.Hold.StopRequestID ||
+			guard.activationID != previousReceipt.Hold.ActivationID ||
+			guard.modeGeneration != previousReceipt.Hold.ModeGeneration {
+			return fmt.Errorf("checkpoint %q is not protected by the predecessor drain receipt", witness.Role)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("recheck all-off checkpoint witness for %q: %w", witness.Role, err)
+		}
+		digest := sha256.Sum256(data)
+		if hex.EncodeToString(digest[:]) != guard.sha256 {
+			return fmt.Errorf("the all-off checkpoint witness for %q changed before receipt rebind", witness.Role)
+		}
+		paths = append(paths, path)
+	}
+	for _, path := range paths {
+		guard := m.checkpointGuards[path]
+		guard.operationID = nextReceipt.Hold.OperationID
+		m.checkpointGuards[path] = guard
+	}
+	return nil
+}
+
+func (m *SelectedRouteManager) releaseBypassDrainCheckpointGuard(receipt BypassDrainReceipt) error {
+	m.mu.Lock()
+	stateDir := m.stateDir
+	m.mu.Unlock()
+	if stateDir == nil || len(receipt.CheckpointWitnesses) == 0 {
+		return fmt.Errorf("all-off checkpoint receipt has no checkpoint guard identity")
+	}
+	m.checkpointWriteMu.Lock()
+	defer m.checkpointWriteMu.Unlock()
+	paths := make([]string, 0, len(receipt.CheckpointWitnesses))
+	for _, witness := range receipt.CheckpointWitnesses {
+		dir, ok := stateDir(witness.Role)
+		if !ok || dir == "" {
+			return fmt.Errorf("role %q has no selected-route checkpoint path", witness.Role)
+		}
+		path := filepath.Join(dir, "selected-routes.json")
+		guard, exists := m.checkpointGuards[path]
+		if !exists || guard.role != witness.Role || guard.sha256 != witness.SHA256 ||
+			guard.operationID != receipt.Hold.OperationID ||
+			guard.stopRequestID != receipt.Hold.StopRequestID ||
+			guard.activationID != receipt.Hold.ActivationID ||
+			guard.modeGeneration != receipt.Hold.ModeGeneration {
+			return fmt.Errorf("checkpoint %q is not protected by the completed drain receipt", witness.Role)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("recheck all-off checkpoint witness for %q: %w", witness.Role, err)
+		}
+		digest := sha256.Sum256(data)
+		if hex.EncodeToString(digest[:]) != guard.sha256 {
+			return fmt.Errorf("the all-off checkpoint witness for %q changed before receipt consumption", witness.Role)
+		}
+		paths = append(paths, path)
+	}
+	for _, path := range paths {
+		delete(m.checkpointGuards, path)
+	}
+	return nil
+}
+
+// persistAllOffBypassCheckpoint proves that a role has no unfinished
+// synthetic-bypass ownership in either memory or its durable checkpoint.
+func (m *SelectedRouteManager) persistAllOffBypassCheckpoint(role string) error {
+	for _, entry := range m.registry.Snapshot(role) {
+		if entry.Zone == config.BypassList {
+			return fmt.Errorf("role %q still has a registered bypass route %s", role, entry.Prefix)
+		}
+	}
+	if err := m.writeCheckpoint(role, m.routeGenerationLocked(role)); err != nil {
+		return err
+	}
+	if m.stateDir == nil {
+		return nil
+	}
+	dir, ok := m.stateDir(role)
+	if !ok || dir == "" {
+		return nil
+	}
+	checkpoint, err := routing.ReadSelectedRoutesCheckpoint(filepath.Join(dir, "selected-routes.json"))
+	if err != nil {
+		return fmt.Errorf("read back the all-off bypass checkpoint for %q: %w", role, err)
+	}
+	if checkpoint.Role != role || checkpoint.Platform != routing.RuntimeCheckpointPlatform() {
+		return fmt.Errorf("all-off bypass checkpoint for %q has the wrong role or platform", role)
+	}
+	fence, fenced := m.activationFenceFor(role)
+	if !fenced || checkpoint.ActivationID != fence.ActivationID || checkpoint.ModeGeneration != fence.ModeGeneration {
+		return fmt.Errorf("all-off bypass checkpoint for %q does not match the active activation", role)
+	}
+	for _, entry := range checkpoint.Entries {
+		if entry.Zone == config.BypassList {
+			return fmt.Errorf("role %q checkpoint still has a bypass route %s", role, entry.Prefix)
+		}
+	}
+	return nil
+}
+
+// verifyStartupAllOffBypassAbsence is a read-only startup proof for an
+// all-off policy that has no durable handover journal. Without a journal there
+// is no authority to remove a route: the registry/checkpoint must already
+// contain no synthetic bypass ownership, and a fresh kernel snapshot must show
+// no row at either catch-all prefix in the selected-route table.
+func (m *SelectedRouteManager) verifyStartupAllOffBypassAbsence(ctx context.Context, roles []string, activationID string, modeGeneration uint64) error {
+	if m == nil {
+		return fmt.Errorf("all-off startup proof has no selected-route manager")
+	}
+	m.mu.Lock()
+	routes := m.routes
+	routesResolved := m.routesResolved
+	stateDir := m.stateDir
+	m.mu.Unlock()
+	if !routesResolved || routes == nil {
+		return fmt.Errorf("all-off startup proof has no selected-route snapshot reader")
+	}
+	entries := make([]routing.SelectedRoute, 0)
+	for _, role := range roles {
+		for _, entry := range m.RegistrySnapshot(role) {
+			if entry.Zone == config.BypassList {
+				return fmt.Errorf("role %q registry still has synthetic bypass ownership for %s", role, entry.Prefix)
+			}
+		}
+		if stateDir == nil {
+			return fmt.Errorf("role %q has no selected-route checkpoint reader", role)
+		}
+		dir, ok := stateDir(role)
+		if !ok || dir == "" {
+			return fmt.Errorf("role %q has no selected-route checkpoint path", role)
+		}
+		checkpoint, err := routing.ReadSelectedRoutesCheckpoint(filepath.Join(dir, "selected-routes.json"))
+		if err != nil {
+			return fmt.Errorf("read the all-off bypass checkpoint for %q: %w", role, err)
+		}
+		if checkpoint.Role != role {
+			return fmt.Errorf("all-off bypass checkpoint for %q does not match the current managed activation (checkpoint role %q)", role, checkpoint.Role)
+		}
+		if checkpoint.Platform != routing.RuntimeCheckpointPlatform() {
+			return fmt.Errorf("all-off bypass checkpoint for %q does not match the current managed activation (checkpoint platform %q)", role, checkpoint.Platform)
+		}
+		if checkpoint.ActivationID != activationID {
+			return fmt.Errorf("all-off bypass checkpoint for %q does not match the current managed activation (activation fingerprints %q != %q)",
+				role, activationIDFingerprint(checkpoint.ActivationID), activationIDFingerprint(activationID))
+		}
+		if checkpoint.ModeGeneration != modeGeneration {
+			return fmt.Errorf("all-off bypass checkpoint for %q does not match the current managed activation (mode generations %d != %d)",
+				role, checkpoint.ModeGeneration, modeGeneration)
+		}
+		for _, entry := range checkpoint.Entries {
+			if entry.Zone == config.BypassList {
+				return fmt.Errorf("role %q checkpoint still has synthetic bypass ownership for %s", role, entry.Prefix)
+			}
+		}
+		entries = append(entries, checkpoint.Entries...)
+	}
+
+	snapshot, err := routes.SnapshotSelectedRoutes(ctx)
+	if err != nil {
+		return fmt.Errorf("take a fresh selected-route snapshot for the all-off bypass proof: %w", err)
+	}
+	return verifyNoUnaccountedSelectedRows(snapshot, entries)
+}
+
+func verifyNoSelectedCatchAllRows(snapshot map[netip.Prefix][]routing.SelectedKernelRow) error {
+	for _, raw := range []string{"0.0.0.0/0", "::/0"} {
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return err
+		}
+		for _, row := range snapshot[prefix] {
+			if row.Kind == routing.SelectedKernelPark || row.MayBeSelectedWriter {
+				return fmt.Errorf("all-off bypass proof found an ambiguous selected-table %s row at catch-all prefix %s: %s", row.Kind, prefix, row.Description)
+			}
+		}
+	}
+	return nil
+}
+
+// ensureStartupAllOffCheckpointInventory creates an empty activation-fenced
+// checkpoint only after a fresh kernel snapshot shows that every possible
+// selected-writer row is either absent or exactly accounted for by an existing
+// non-bypass checkpoint. This is the clean baseline for roles whose old
+// checkpoint was retired after their last route was removed. It runs before
+// startup admits any route writer.
+func (m *SelectedRouteManager) ensureStartupAllOffCheckpointInventory(
+	ctx context.Context,
+	roles []string,
+	activationID string,
+	modeGeneration uint64,
+) error {
+	if m == nil {
+		return fmt.Errorf("all-off checkpoint inventory has no selected-route manager")
+	}
+	m.mu.Lock()
+	routes := m.routes
+	routesResolved := m.routesResolved
+	stateDir := m.stateDir
+	m.mu.Unlock()
+	if !routesResolved || routes == nil || stateDir == nil {
+		return fmt.Errorf("all-off checkpoint inventory has no route snapshot or checkpoint reader")
+	}
+
+	missing := make([]string, 0)
+	knownEntries := make([]routing.SelectedRoute, 0)
+	for _, role := range roles {
+		dir, ok := stateDir(role)
+		if !ok || dir == "" {
+			return fmt.Errorf("role %q has no selected-route checkpoint path", role)
+		}
+		path := filepath.Join(dir, "selected-routes.json")
+		checkpoint, err := routing.ReadSelectedRoutesCheckpoint(path)
+		if errors.Is(err, os.ErrNotExist) {
+			if entries := m.RegistrySnapshot(role); len(entries) != 0 {
+				return fmt.Errorf("role %q has in-memory ownership but no durable checkpoint", role)
+			}
+			missing = append(missing, role)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read checkpoint inventory for %q: %w", role, err)
+		}
+		if checkpoint.Role != role || checkpoint.Platform != routing.RuntimeCheckpointPlatform() ||
+			checkpoint.ActivationID != activationID || checkpoint.ModeGeneration != modeGeneration {
+			return fmt.Errorf("checkpoint inventory for %q does not match the current managed activation", role)
+		}
+		for _, entry := range checkpoint.Entries {
+			if entry.Zone == config.BypassList {
+				return fmt.Errorf("role %q checkpoint still has synthetic bypass ownership for %s", role, entry.Prefix)
+			}
+		}
+		knownEntries = append(knownEntries, checkpoint.Entries...)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+
+	snapshot, err := routes.SnapshotSelectedRoutes(ctx)
+	if err != nil {
+		return fmt.Errorf("take a fresh selected-route snapshot before establishing an empty checkpoint baseline: %w", err)
+	}
+	if err := verifyNoUnaccountedSelectedRows(snapshot, knownEntries); err != nil {
+		return fmt.Errorf("the kernel does not prove a clean checkpoint baseline: %w", err)
+	}
+	for _, role := range missing {
+		dir, ok := stateDir(role)
+		if !ok || dir == "" {
+			return fmt.Errorf("role %q lost its checkpoint path while establishing the baseline", role)
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create checkpoint directory for %q: %w", role, err)
+		}
+		m.mu.Lock()
+		state := m.roleState(role)
+		if state.routeGeneration == 0 {
+			state.routeGeneration = 1
+		}
+		generation := state.routeGeneration
+		m.mu.Unlock()
+		if err := m.writeCheckpoint(role, generation); err != nil {
+			return fmt.Errorf("write the clean checkpoint baseline for %q: %w", role, err)
+		}
+		checkpoint, err := routing.ReadSelectedRoutesCheckpoint(filepath.Join(dir, "selected-routes.json"))
+		if err != nil {
+			return fmt.Errorf("read back the clean checkpoint baseline for %q: %w", role, err)
+		}
+		fence, fenced := m.activationFenceFor(role)
+		if !fenced || checkpoint.Role != role || checkpoint.Platform != routing.RuntimeCheckpointPlatform() ||
+			checkpoint.ActivationID != fence.ActivationID || checkpoint.ActivationID != activationID ||
+			checkpoint.ModeGeneration != fence.ModeGeneration || checkpoint.ModeGeneration != modeGeneration ||
+			len(checkpoint.Entries) != 0 {
+			return fmt.Errorf("clean checkpoint baseline for %q failed exact read-back", role)
+		}
+	}
+	return nil
+}
+
+func (m *SelectedRouteManager) startupAllOffCheckpointWitnesses(
+	roles []string,
+	activationID string,
+	modeGeneration uint64,
+) ([]BypassDrainCheckpointWitness, error) {
+	if m == nil || activationID == "" || modeGeneration == 0 {
+		return nil, fmt.Errorf("all-off checkpoint witness has incomplete managed identity")
+	}
+	m.mu.Lock()
+	stateDir := m.stateDir
+	m.mu.Unlock()
+	if stateDir == nil {
+		return nil, fmt.Errorf("all-off checkpoint witness has no checkpoint reader")
+	}
+	ordered := append([]string(nil), roles...)
+	sort.Strings(ordered)
+	if len(ordered) == 0 {
+		return nil, fmt.Errorf("all-off checkpoint witness has no managed roles")
+	}
+	witnesses := make([]BypassDrainCheckpointWitness, 0, len(ordered))
+	previous := ""
+	for _, role := range ordered {
+		if !config.ValidateInstanceName(role) || role == previous {
+			return nil, fmt.Errorf("all-off checkpoint witness has invalid or duplicate role %q", role)
+		}
+		previous = role
+		dir, ok := stateDir(role)
+		if !ok || dir == "" {
+			return nil, fmt.Errorf("role %q has no selected-route checkpoint path", role)
+		}
+		path := filepath.Join(dir, "selected-routes.json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("read checkpoint witness for %q: %w", role, err)
+		}
+		checkpoint, err := routing.ReadSelectedRoutesCheckpoint(path)
+		if err != nil {
+			return nil, fmt.Errorf("decode checkpoint witness for %q: %w", role, err)
+		}
+		if checkpoint.Role != role || checkpoint.Platform != routing.RuntimeCheckpointPlatform() ||
+			checkpoint.ActivationID != activationID || checkpoint.ModeGeneration != modeGeneration {
+			return nil, fmt.Errorf("checkpoint witness for %q does not match the current managed activation", role)
+		}
+		for _, entry := range checkpoint.Entries {
+			if entry.Zone == config.BypassList {
+				return nil, fmt.Errorf("checkpoint witness for %q still contains bypass ownership for %s", role, entry.Prefix)
+			}
+		}
+		digest := sha256.Sum256(data)
+		witnesses = append(witnesses, BypassDrainCheckpointWitness{Role: role, SHA256: hex.EncodeToString(digest[:])})
+	}
+	return witnesses, nil
+}
+
+func verifyNoUnaccountedSelectedRows(snapshot map[netip.Prefix][]routing.SelectedKernelRow, entries []routing.SelectedRoute) error {
+	for prefix, rows := range snapshot {
+		for _, row := range rows {
+			if row.Kind != routing.SelectedKernelPark && !row.MayBeSelectedWriter {
+				continue
+			}
+			if prefix.Bits() == 0 && row.MayBeSelectedWriter {
+				return fmt.Errorf("an ambiguous selected-writer catch-all row remains at %s: %s", prefix, row.Description)
+			}
+			matched := false
+			for _, entry := range entries {
+				if entry.Prefix != prefix || !checkpointEntryAllowsSelectedRow(entry, row) {
+					continue
+				}
+				if entry.Zone == config.BypassList {
+					return fmt.Errorf("selected row %s still matches synthetic bypass ownership for role %q", prefix, entry.Role)
+				}
+				matched = true
+				break
+			}
+			if !matched {
+				return fmt.Errorf("unaccounted possible selected-writer %s row remains at %s: %s", row.Kind, prefix, row.Description)
+			}
+		}
+	}
+	return nil
+}
+
+func checkpointEntryAllowsSelectedRow(entry routing.SelectedRoute, row routing.SelectedKernelRow) bool {
+	if row.Kind == routing.SelectedKernelRoute {
+		if entry.Owned != nil && row.Route == *entry.Owned {
+			return true
+		}
+		switch entry.State {
+		case routing.SelectedApplying:
+			return row.Route == entry.Desired
+		case routing.SelectedRetiring:
+			return entry.RetireDesired && row.Route == entry.Desired
+		default:
+			return false
+		}
+	}
+	if row.Kind != routing.SelectedKernelPark || entry.Park == nil {
+		return false
+	}
+	park := entry.Park
+	if park.Owned != nil && row.Park.Equal(*park.Owned) {
+		return true
+	}
+	switch park.State {
+	case routing.SelectedParkApplying:
+		return row.Park.Equal(park.Desired)
+	case routing.SelectedParkRetiring:
+		return park.RetireDesired && row.Park.Equal(park.Desired)
+	default:
+		return false
+	}
+}
+
+// RemoveEmptyCheckpoint retires the durable ownership record only after the
+// in-memory registry proves no selected routes remain for the role.
+func (m *SelectedRouteManager) RemoveEmptyCheckpoint(role string) error {
+	if entries := m.registry.Snapshot(role); len(entries) != 0 {
+		return fmt.Errorf("role %q still has %d selected-route checkpoint entries", role, len(entries))
+	}
+	if m.stateDir == nil {
+		return nil
+	}
+	dir, ok := m.stateDir(role)
+	if !ok || dir == "" {
+		return nil
+	}
+	path := filepath.Join(dir, "selected-routes.json")
+	if err := fsutil.RemoveDurable(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove the empty selected-route checkpoint for %q: %w", role, err)
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("selected-route checkpoint for %q remains after removal", role)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("verify selected-route checkpoint removal for %q: %w", role, err)
+	}
+	return nil
 }
 
 // activationFenceFor resolves the active fence through the provider; a nil
@@ -937,6 +1859,11 @@ func (m *Manager) newSelectedRouteManager(specs []core.RoleSpec) *SelectedRouteM
 		return m.managedSelected(role)
 	})
 	manager.owner = m
+	manager.SetHandoverJournalStateDir(func() string {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.stateDir
+	})
 	// The synthetic catch-all zone follows the live global default route; a
 	// direct mode (or a role that is no longer loaded) denies the intent, and
 	// an in-flight owner switch fences every external bypass mutation
@@ -945,7 +1872,10 @@ func (m *Manager) newSelectedRouteManager(specs []core.RoleSpec) *SelectedRouteM
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		role, ok := m.bypassOwnerLocked()
-		return BypassOwnerDecision{Role: role, Available: ok, Transition: m.bypassTransition.Active}
+		return BypassOwnerDecision{
+			Role: role, Available: ok, Transition: m.bypassTransition.Active,
+			Epoch: m.bypassTransitionEpoch,
+		}
 	})
 	return manager
 }
@@ -1339,6 +2269,7 @@ func (m *Manager) restoreManagedCheckpoints(marker *managedModeMarker) error {
 	m.mu.Lock()
 	managed := make(map[string]bool, len(m.managedSelectedRoles))
 	zones := make(map[string]string, len(m.roles))
+	coreStateDir := m.stateDir
 	for name, on := range m.managedSelectedRoles {
 		managed[name] = on
 	}
@@ -1365,6 +2296,44 @@ func (m *Manager) restoreManagedCheckpoints(marker *managedModeMarker) error {
 		}
 	}
 	m.mu.Unlock()
+	if coreStateDir != "" {
+		stateDir, err := m.selectedRoutes.handoverJournalDir()
+		if err != nil {
+			return err
+		}
+		journal, exists, err := ReadProfileSwitchJournal(stateDir)
+		if err != nil {
+			return fmt.Errorf("load the durable bypass handover for startup recovery: %w", err)
+		}
+		if exists && journal.BypassHandover != nil {
+			if err := m.selectedRoutes.ArmBypassHandoverFences(journal); err != nil {
+				return fmt.Errorf("restore native selected-route handover fences before startup writers: %w", err)
+			}
+		}
+		if exists && journal.BypassHandover != nil &&
+			(journal.Operation == BypassModeOperation || !journal.BypassHandover.Complete() ||
+				journal.BypassHandover.Outcome == BypassHandoverOutcomeDrainedAllOff) {
+			targetRole := journal.BypassHandover.TargetRole
+			if journal.BypassHandover.TargetKind == routing.HandoverTargetDirect {
+				targetRole = config.BypassDirect
+			} else if journal.BypassHandover.TargetKind == routing.HandoverTargetRestoreCommittedOwner {
+				targetRole = journal.BypassHandover.SourceRole
+			}
+			m.mu.Lock()
+			if !m.bypassTransition.Active {
+				m.beginBypassTransitionLocked(journal.BypassHandover.SourceRole, targetRole)
+			}
+			if m.bypassTransition.From != journal.BypassHandover.SourceRole || m.bypassTransition.To != targetRole {
+				m.mu.Unlock()
+				return fmt.Errorf("durable bypass handover does not match the startup owner transition")
+			}
+			m.bypassTransition.OperationID = journal.ID
+			m.bypassTransition.ActivationID = journal.BypassHandover.ActivationID
+			m.registerBypassHandoverBlockerLocked(journal.BypassHandover.SourceRole,
+				journal.ID, journal.BypassHandover.ActivationID, "durable handover journal is incomplete")
+			m.mu.Unlock()
+		}
+	}
 	for name, on := range managed {
 		if !on {
 			continue
@@ -1417,6 +2386,12 @@ func (m *Manager) restoreManagedCheckpoints(marker *managedModeMarker) error {
 		if len(checkpoint.Entries) > 0 {
 			state.frozen = true
 			state.restorePending = true
+			state.startupFence = selectedActivationFence{
+				ActivationID:   checkpoint.ActivationID,
+				ModeGeneration: checkpoint.ModeGeneration,
+			}
+			state.startupRouteGeneration = state.routeGeneration
+			state.startupFenceSet = true
 		}
 		// No verification token is restored (§0.2/§5.2).
 		state.verification = nil
@@ -1438,12 +2413,15 @@ func (m *Manager) restoreManagedCheckpoints(marker *managedModeMarker) error {
 		}
 		if pendingHandover {
 			m.mu.Lock()
-			if m.bypassRecoveryOwners == nil {
-				m.bypassRecoveryOwners = make(map[string]bool)
+			if !m.bypassTransition.Active {
+				targetRole := bypassOwner
+				if targetRole == "" {
+					targetRole = config.BypassDirect
+				}
+				m.beginBypassTransitionLocked(name, targetRole)
 			}
-			m.bypassRecoveryOwners[name] = true
-			m.bypassTransition = bypassTransition{Active: true, To: bypassOwner}
-			m.quarantinePolicyAuthorityLocked("default-route handover recovery pending")
+			m.registerBypassHandoverBlockerLocked(name, m.bypassTransition.OperationID,
+				marker.ActivationID, "selected-route checkpoint has an unresolved bypass entry")
 			m.mu.Unlock()
 		}
 	}
@@ -1462,7 +2440,15 @@ func (m *SelectedRouteManager) CompleteStartupRestore(role string) bool {
 	if !ok {
 		return false
 	}
+	if state.integrityQuarantined || state.recoveryProofRequired || state.recoveryOwner != nil {
+		return false
+	}
 	generation := state.routeGeneration
+	if !state.startupFenceSet || state.startupFence.ActivationID == "" ||
+		state.startupFence.ModeGeneration == 0 || state.startupRouteGeneration == 0 ||
+		generation != state.startupRouteGeneration {
+		return false
+	}
 	for _, entry := range m.registry.Snapshot(role) {
 		if entry.State == routing.SelectedRetiring {
 			return false
@@ -1482,6 +2468,9 @@ func (m *SelectedRouteManager) CompleteStartupRestore(role string) bool {
 	}
 	state.frozen = false
 	state.restorePending = false
+	state.startupFence = selectedActivationFence{}
+	state.startupRouteGeneration = 0
+	state.startupFenceSet = false
 	m.cond.Broadcast()
 	return true
 }
@@ -1496,8 +2485,15 @@ func (m *SelectedRouteManager) CompleteStartupDrain(role string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	state := m.roleState(role)
+	if state.integrityQuarantined || state.recoveryProofRequired || state.recoveryOwner != nil {
+		return
+	}
 	state.frozen = false
 	state.restorePending = false
+	state.startupFence = selectedActivationFence{}
+	state.startupRouteGeneration = 0
+	state.startupFenceSet = false
+	state.verification = nil
 	state.routeGeneration++
 	m.cond.Broadcast()
 }
@@ -1512,11 +2508,14 @@ func writeAtomicJSON(path string, value any) error {
 
 // managedSocketForGeneration returns the activated socket when the install
 // is in managed mode.
-// routeAuthorityReadyLocked reports the §31.11 gate AND the PC8A §1.9 policy
-// quarantine: the authority is Ready only when the selected-route reconciler
-// proved it and no live-policy rollback is unproved. Callers hold m.mu.
+// routeAuthorityReadyLocked reports the selected-route gate and every policy
+// blocker. Callers hold m.mu.
 func (m *Manager) routeAuthorityReadyLocked() bool {
-	if m.policyAuthorityError != "" {
+	if len(m.policyAuthorityBlockers) > 0 || len(m.bypassHandoverBlockers) > 0 ||
+		m.bypassTransition.Active || m.compositionTransition.Active ||
+		m.profileCompositionNeedsRestart ||
+		!m.desiredDefaultPolicyProven ||
+		m.desiredDefaultPolicyProofState != m.desiredDefaultPolicyProofStateLocked() {
 		return false
 	}
 	if m.selectedRoutes == nil {
@@ -1528,8 +2527,37 @@ func (m *Manager) routeAuthorityReadyLocked() bool {
 // routeAuthorityErrorLocked reports the quarantine reason first, then the
 // reconciler gate error. Callers hold m.mu.
 func (m *Manager) routeAuthorityErrorLocked() string {
-	if m.policyAuthorityError != "" {
+	if len(m.policyAuthorityBlockers) > 0 {
 		return m.policyAuthorityError
+	}
+	if len(m.bypassHandoverBlockers) > 0 {
+		keys := make([]bypassHandoverBlockerKey, 0, len(m.bypassHandoverBlockers))
+		for key := range m.bypassHandoverBlockers {
+			keys = append(keys, key)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			left, right := keys[i], keys[j]
+			if left.SourceRole != right.SourceRole {
+				return left.SourceRole < right.SourceRole
+			}
+			if left.OperationID != right.OperationID {
+				return left.OperationID < right.OperationID
+			}
+			return left.ActivationID < right.ActivationID
+		})
+		key := keys[0]
+		return fmt.Sprintf("default-route handover recovery pending for %q (operation %s, activation %s): %s",
+			key.SourceRole, key.OperationID, key.ActivationID, m.bypassHandoverBlockers[key])
+	}
+	if m.bypassTransition.Active {
+		return "default-route handover transition is active"
+	}
+	if m.compositionTransition.Active || m.profileCompositionNeedsRestart {
+		return "profile composition is transitioning or requires recovery"
+	}
+	if !m.desiredDefaultPolicyProven ||
+		m.desiredDefaultPolicyProofState != m.desiredDefaultPolicyProofStateLocked() {
+		return "desired/default routing policy has not been proven"
 	}
 	if m.selectedRoutes == nil || m.selectedRoutes.reconciler == nil {
 		return ""
@@ -1537,22 +2565,42 @@ func (m *Manager) routeAuthorityErrorLocked() string {
 	return m.selectedRoutes.reconciler.authorityErrorText()
 }
 
-// quarantinePolicyAuthorityLocked marks the policy authority unproved
-// (PC8A §1.9). Callers hold m.mu. Idempotent: the first stable reason wins.
-func (m *Manager) quarantinePolicyAuthorityLocked(reason string) {
-	if m.policyAuthorityError == "" {
-		m.policyAuthorityError = reason
-		m.bumpLocked()
+// registerBypassHandoverBlockerLocked arms recovery ownership before a
+// handover mutates selected routes. Callers hold m.mu.
+func (m *Manager) registerBypassHandoverBlockerLocked(
+	sourceRole, operationID, activationID, reason string,
+) {
+	if sourceRole == "" {
+		return
 	}
-}
-
-// clearPolicyAuthorityAfterProofLocked clears the quarantine after the full
-// proof chain succeeded. Callers hold m.mu.
-func (m *Manager) clearPolicyAuthorityAfterProofLocked() {
-	if m.policyAuthorityError != "" {
-		m.policyAuthorityError = ""
-		m.bumpLocked()
+	if operationID == "" {
+		operationID = m.bypassTransition.OperationID
 	}
+	if operationID == "" {
+		operationID = fmt.Sprintf("bypass-%d", m.bypassTransitionEpoch)
+	}
+	if activationID == "" {
+		activationID = m.bypassTransition.ActivationID
+	}
+	if activationID == "" {
+		activationID = m.managedActivationID
+	}
+	if m.bypassRecoveryOwners == nil {
+		m.bypassRecoveryOwners = make(map[string]bool)
+	}
+	if m.bypassHandoverBlockers == nil {
+		m.bypassHandoverBlockers = make(map[bypassHandoverBlockerKey]string)
+	}
+	m.bypassRecoveryOwners[sourceRole] = true
+	key := bypassHandoverBlockerKey{SourceRole: sourceRole, OperationID: operationID, ActivationID: activationID}
+	m.bypassHandoverBlockers[key] = reason
+	if m.bypassRecoveryWake != nil {
+		select {
+		case m.bypassRecoveryWake <- struct{}{}:
+		default:
+		}
+	}
+	m.bumpLocked()
 }
 
 // ReprovePolicyAuthority re-establishes the policy authority after a
@@ -1563,6 +2611,28 @@ func (m *Manager) clearPolicyAuthorityAfterProofLocked() {
 func (m *Manager) ReprovePolicyAuthority(ctx context.Context) error {
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
+	return m.reprovePolicyAuthorityLocked(ctx)
+}
+
+// reprovePolicyAuthorityLocked refreshes source-policy ownership while the
+// caller holds policyMu, so a managed lifecycle operation can verify source
+// policy and desired/default state before releasing its durable fence.
+func (m *Manager) reprovePolicyAuthorityLocked(ctx context.Context) error {
+	m.mu.Lock()
+	profileCommitUnresolved := m.profileCompositionNeedsRestart
+	m.mu.Unlock()
+	if profileCommitUnresolved {
+		return fmt.Errorf("reprove policy authority requires restart after an ambiguous profile composition commit")
+	}
+	if m.stateDir != "" {
+		undo, err := config.ReadProfileCompositionUndo(m.stateDir)
+		if err != nil {
+			return fmt.Errorf("reprove policy authority while profile composition recovery is unreadable: %w", err)
+		}
+		if undo != nil {
+			return fmt.Errorf("reprove policy authority requires restart recovery of the profile composition journal")
+		}
+	}
 	if err := m.loadRuntimePolicySources(); err != nil {
 		return fmt.Errorf("reprove policy authority: %w", err)
 	}
@@ -1573,18 +2643,26 @@ func (m *Manager) ReprovePolicyAuthority(ctx context.Context) error {
 		return fmt.Errorf("reprove policy authority: %w", err)
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	// R8B §2.4 (2026-11-17 residual audit): an armed bypass transition with
-	// pending handover owners means the protected default-route transfer is
-	// incomplete — a config/reload proof must NOT reopen the authority over
-	// half-transferred prefixes. The quarantine clears only when the last
-	// pending handover completes (finishBypassHandover) or a restart
-	// reconverges from bypass.conf + checkpoints.
-	if m.bypassTransition.Active || len(m.bypassRecoveryOwners) > 0 {
-		m.policyAuthorityError = "default-route handover recovery pending"
-		return nil
+	owners := make([]string, 0, len(m.bypassRecoveryOwners))
+	for owner := range m.bypassRecoveryOwners {
+		owners = append(owners, owner)
 	}
-	m.clearPolicyAuthorityAfterProofLocked()
+	m.mu.Unlock()
+	sort.Strings(owners)
+	for _, owner := range owners {
+		if err := m.resumeBypassHandoverPolicyLocked(ctx, owner); err != nil {
+			return fmt.Errorf("reprove policy authority while resuming bypass handover for %q: %w", owner, err)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.bypassRecoveryOwners) > 0 || len(m.bypassHandoverBlockers) > 0 {
+		return fmt.Errorf("default-route handover recovery is still pending")
+	}
+	// This proof rereads and reapplies source policy, so it may clear only
+	// source-policy blockers. Profile composition, lifecycle and other proof
+	// domains require their own recovery or a startup reconstruction.
+	m.clearPolicyAuthorityDomainAfterProofLocked(policyAuthoritySourcePolicy)
 	return nil
 }
 

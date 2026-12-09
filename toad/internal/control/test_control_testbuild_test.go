@@ -4,6 +4,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -291,4 +292,36 @@ func fetchSnapshot(socket string) (*Snapshot, error) {
 		return nil, err
 	}
 	return response.Snapshot, nil
+}
+
+func TestTestCaptureSelectedRouteSnapshotWritesLiveState(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("KK_TEST_SELECTED_ROUTE_DIAGNOSTICS_DIR", dir)
+	manager, _ := r3TriggerFixture(t, dir)
+	defer manager.Close()
+
+	response := manager.Handle(context.Background(), Request{
+		Version: APIVersion,
+		Method:  testControlSelectedRouteSnapshotMethod,
+		Role:    "primary",
+		Profile: "row12-unfreeze-selected",
+	})
+	if !response.OK {
+		t.Fatalf("the tagged snapshot request failed: %s", response.Error)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "row12-unfreeze-selected.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot testSelectedRouteSnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		t.Fatalf("decode selected-route snapshot: %v", err)
+	}
+	if snapshot.Role != "primary" {
+		t.Fatalf("snapshot role = %q, want primary", snapshot.Role)
+	}
+	if snapshot.RouteGenerationBefore != snapshot.RouteGenerationAfter {
+		t.Fatalf("route generation changed during snapshot: %d -> %d", snapshot.RouteGenerationBefore, snapshot.RouteGenerationAfter)
+	}
 }

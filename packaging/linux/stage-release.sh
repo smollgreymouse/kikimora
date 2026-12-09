@@ -168,22 +168,50 @@ install -m 0644 "$ROOT/VERSION" \
 install -m 0644 "$ROOT/linux/files/90-kikimora-unmanaged.conf" \
     "$STAGE/etc/NetworkManager/conf.d/90-kikimora-unmanaged.conf"
 
-# 09G-W0.2: deterministic artifact provenance (the installed desktop journey
-# validates version/source_sha before installing the candidate). The key
-# order is fixed so the package stays reproducible; the values come from
-# build-release.sh's exported KIKIMORA_SOURCE_SHA/KIKIMORA_LESHY_SHA.
-if [[ ! "$KIKIMORA_SOURCE_SHA" =~ ^[0-9a-f]{40}$ || ! "$KIKIMORA_LESHY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "FAIL: KIKIMORA_SOURCE_SHA/KIKIMORA_LESHY_SHA must be 40-hex for the build-info provenance" >&2
-    exit 1
-fi
-cat > "$STAGE/usr/share/kikimora/build-info.json" <<JSON
+# 09G-W0.2: deterministic artifact provenance. Release artifacts identify the
+# exact clean commit. Diagnostic artifacts identify the full source snapshot
+# and its base commit; they deliberately omit source_sha so candidate checks
+# cannot mistake a dirty snapshot for a release source.
+case "${KIKIMORA_BUILD_TYPE:-release}" in
+    release)
+        if [[ ! "${KIKIMORA_SOURCE_SHA:-}" =~ ^[0-9a-f]{40}$ ||
+              ! "${KIKIMORA_LESHY_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FAIL: release build-info requires 40-hex source and Leshy SHAs" >&2
+            exit 1
+        fi
+        cat > "$STAGE/usr/share/kikimora/build-info.json" <<JSON
 {
   "schema": 1,
   "version": "$KIKIMORA_VERSION",
+  "build_type": "release",
   "source_sha": "$KIKIMORA_SOURCE_SHA",
   "leshy_sha": "$KIKIMORA_LESHY_SHA"
 }
 JSON
+        ;;
+    diagnostic)
+        if [[ ! "${KIKIMORA_SOURCE_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ||
+              ! "${KIKIMORA_SOURCE_SNAPSHOT_SHA256:-}" =~ ^[0-9a-f]{64}$ ||
+              ! "${KIKIMORA_LESHY_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FAIL: diagnostic build-info requires base Git SHA, source snapshot SHA-256, and Leshy SHA" >&2
+            exit 1
+        fi
+        cat > "$STAGE/usr/share/kikimora/build-info.json" <<JSON
+{
+  "schema": 1,
+  "version": "$KIKIMORA_VERSION",
+  "build_type": "diagnostic",
+  "source_snapshot_sha256": "$KIKIMORA_SOURCE_SNAPSHOT_SHA256",
+  "source_base_sha": "$KIKIMORA_SOURCE_BASE_SHA",
+  "leshy_sha": "$KIKIMORA_LESHY_SHA"
+}
+JSON
+        ;;
+    *)
+        echo "FAIL: KIKIMORA_BUILD_TYPE must be release or diagnostic" >&2
+        exit 1
+        ;;
+esac
 chmod 0644 "$STAGE/usr/share/kikimora/build-info.json"
 
 # ---- Shell completion ----
@@ -430,18 +458,13 @@ case "${1:-}" in
         rmdir /run/kikimora-package 2>/dev/null || true
         ;;
     purge)
-        # Purge package-owned runtime state only. Admin-created Toad configs,
-        # secrets and the shared ownership guard are deliberately preserved so
-        # package removal cannot destroy migration/rollback material. The
-        # GENERATED router configuration dies with the package: a reinstall
-        # must regenerate it from the surviving role lists instead of
-        # silently reusing a config the previous install produced.
-        rm -rf /var/lib/kikimora/core
-        rm -rf /var/lib/kikimora/leshy
-        rm -f /etc/kikimora/leshy/config.toml
-        rmdir /var/lib/kikimora 2>/dev/null || true
-        rmdir /etc/kikimora/toads 2>/dev/null || true
-        rmdir /etc/kikimora/secrets 2>/dev/null || true
+        # Purge all Kikimora-owned state, including operator configs, VPN
+        # profiles, secrets, and the generated router configuration. A plain
+        # remove preserves /etc/kikimora; an explicit purge requests a clean
+        # reinstall with no retained Kikimora data.
+        rm -rf /var/lib/kikimora
+        rm -rf /etc/kikimora
+        rm -rf /run/kikimora
         rm -f /run/kikimora-package/restart-after-upgrade 2>/dev/null || true
         rmdir /run/kikimora-package 2>/dev/null || true
         ;;

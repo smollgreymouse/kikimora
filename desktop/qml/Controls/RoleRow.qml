@@ -16,6 +16,9 @@ Button {
 
     signal openRequested()
 
+    Accessible.role: Accessible.Button
+    Accessible.name: root.label
+
     implicitHeight: 70
     hoverEnabled: true
     leftPadding: 14

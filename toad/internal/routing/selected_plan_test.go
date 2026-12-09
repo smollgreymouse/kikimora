@@ -218,6 +218,51 @@ func TestPlanParkRowRecognition(t *testing.T) {
 	}
 }
 
+func TestPlanTransferredSelectedRouteRequiresExactSourceAbsenceAndPark(t *testing.T) {
+	prefix := testPrefix(t, "203.0.113.10/32")
+	source := testIdentity(5)
+	target := testIdentity(9)
+	park := SelectedParkIdentity{
+		Kind: SelectedParkUnreachable, Table: ManagedSelectedRouteTable,
+		Protocol: 4, Metric: ManagedParkMetric,
+	}
+	record := selectedRecord(prefix, 9, SelectedApplying)
+	record.Role = "secondary"
+	record.Zone = "bypass"
+	auth := HandoverParkAuthorization{
+		OperationID:  "0123456789abcdef0123456789abcdef",
+		ActivationID: "abcdef0123456789abcdef0123456789",
+		Zone:         "bypass", Prefix: prefix, SourceRole: "primary", TargetRole: "secondary",
+		SourceIdentity: source, ParkIdentity: park, TargetIdentity: target,
+		SourceRouteAbsent: true,
+	}
+
+	action, err := PlanTransferredSelectedRoute([]SelectedKernelRow{parkRow(park)}, record, auth)
+	if err != nil || action != SelectedActionAdd {
+		t.Fatalf("exact park and source absence authorize target add: %v %v", action, err)
+	}
+	action, err = PlanTransferredSelectedRoute([]SelectedKernelRow{parkRow(park), routeRow(target)}, record, auth)
+	if err != nil || action != SelectedActionNone {
+		t.Fatalf("replay with exact target and park is a no-op: %v %v", action, err)
+	}
+
+	for name, rows := range map[string][]SelectedKernelRow{
+		"source route returned": {parkRow(park), routeRow(source)},
+		"park missing":          nil,
+		"park replaced":         {parkRow(SelectedParkIdentity{Kind: SelectedParkUnreachable, Table: ManagedSelectedRouteTable, Protocol: 4, Metric: ManagedParkMetric + 1})},
+		"foreign route":         {parkRow(park), foreignRow("foreign")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := PlanTransferredSelectedRoute(rows, record, auth); err == nil {
+				t.Fatal("unsafe handover snapshot must fail closed")
+			}
+		})
+	}
+	if _, err := PlanSelectedRoute([]SelectedKernelRow{parkRow(park)}, record); err == nil {
+		t.Fatal("ordinary selected-route planner must continue rejecting the journal park")
+	}
+}
+
 func TestPlanRetiringRecordIsNotReconciled(t *testing.T) {
 	prefix := testPrefix(t, "203.0.113.10/32")
 	record := selectedRecord(prefix, 5, SelectedRetiring)

@@ -57,6 +57,7 @@ required=(
   usr/lib/tmpfiles.d/kikimora-core.conf
   usr/lib/sysusers.d/kikimora-core.conf
   usr/share/kikimora/VERSION
+  usr/share/kikimora/build-info.json
   usr/share/kikimora/orchestration-ownership.conf
   usr/share/kikimora/leshy/routing.conf
   usr/share/kikimora/leshy/domains/bypass.txt
@@ -73,6 +74,37 @@ for path in "${required[@]}"; do
     exit 1
   }
 done
+
+expected_leshy_sha="$(grep -E '^LESHY_SHA=' "$ROOT/.github/managed-routing-companion.env" | cut -d= -f2 | tr -d '[:space:]')"
+python3 - "$TMP/root/usr/share/kikimora/build-info.json" "${KIKIMORA_BUILD_TYPE:-release}" \
+  "$ROOT" "$VERSION" "$expected_leshy_sha" \
+  "${KIKIMORA_SOURCE_BASE_SHA:-}" "${KIKIMORA_SOURCE_SNAPSHOT_SHA256:-}" <<'PY'
+import json
+import subprocess
+import sys
+
+path, build_type, root, version, leshy_sha, base_sha, snapshot_sha = sys.argv[1:]
+with open(path, encoding="utf-8") as source:
+    info = json.load(source)
+
+assert info.get("schema") == 1, f"unexpected build-info schema: {info}"
+assert info.get("version") == version, f"unexpected build-info version: {info}"
+assert info.get("build_type") == build_type, f"unexpected build type: {info}"
+assert info.get("leshy_sha") == leshy_sha, f"build-info Leshy SHA differs from companion pin: {info}"
+
+if build_type == "release":
+    source_sha = subprocess.check_output(
+        ["git", "-C", root, "rev-parse", "HEAD"], text=True
+    ).strip()
+    assert info.get("source_sha") == source_sha, f"release source SHA mismatch: {info}"
+    assert "source_snapshot_sha256" not in info and "source_base_sha" not in info, info
+elif build_type == "diagnostic":
+    assert info.get("source_base_sha") == base_sha, f"diagnostic base SHA mismatch: {info}"
+    assert info.get("source_snapshot_sha256") == snapshot_sha, f"diagnostic snapshot SHA mismatch: {info}"
+    assert "source_sha" not in info, f"diagnostic package must not claim a commit source SHA: {info}"
+else:
+    raise AssertionError(f"unsupported build type in package test: {build_type}")
+PY
 
 # The static per-role domain seeds died with aac0bdf: the routing directory
 # holds one live <role>.txt list per role, seeded by the core. The package
@@ -140,7 +172,7 @@ grep -Fq 'ConditionPathExists=/etc/kikimora/leshy/config.toml' "$leshy_unit"
 # complete, and the readiness barrier runs before ExecStart.
 grep -Fq 'Requires=kikimora-core.service' "$leshy_unit"
 grep -Fq 'After=kikimora-core.service' "$leshy_unit"
-grep -Fq 'ExecStartPre=/usr/local/bin/kikimora-core wait-startup --socket /run/kikimora/core.sock --timeout 30s' "$leshy_unit"
+grep -Fq 'ExecStartPre=/usr/local/bin/kikimora-core wait-leshy-startup --socket /run/kikimora/leshy-startup.sock --timeout 45s' "$leshy_unit"
 dns_hooks="$TMP/root/usr/lib/systemd/system/leshy.service.d/kikimora-dns-hooks.conf"
 # The DNS integration must not run from an ExecStartPost of leshy.service: the
 # unit is still "activating" there, so leshy-dns refuses to enable the resolver
@@ -197,7 +229,8 @@ grep -Fq 'systemctl disable kikimora-core.service' "$TMP/control/prerm"
 grep -Fq 'restart-after-upgrade' "$TMP/control/postinst"
 grep -Fq 'systemctl start kikimora-core.service' "$TMP/control/postinst"
 grep -Fq 'purge)' "$TMP/control/postrm"
-grep -Fq 'rm -rf /var/lib/kikimora/core' "$TMP/control/postrm"
+grep -Fq 'rm -rf /var/lib/kikimora' "$TMP/control/postrm"
+grep -Fq 'rm -rf /run/kikimora' "$TMP/control/postrm"
 upgrade_postrm="$(awk '/^[[:space:]]*upgrade\)/,/^[[:space:]]*failed-upgrade\|abort-upgrade\)/' "$TMP/control/postrm")"
 grep -Fq 'Keep the marker' <<<"$upgrade_postrm"
 if grep -Fq 'rm -f /run/kikimora-package/restart-after-upgrade' <<<"$upgrade_postrm"; then
@@ -205,10 +238,7 @@ if grep -Fq 'rm -f /run/kikimora-package/restart-after-upgrade' <<<"$upgrade_pos
   exit 1
 fi
 grep -Fq 'systemctl restart kikimora-core.service' "$TMP/control/postrm"
-if grep -Eq 'rm -rf[[:space:]]+/etc/kikimora([/[:space:]]|$)' "$TMP/control/postrm"; then
-  echo "FAIL: purge must preserve admin-created /etc/kikimora config/secrets" >&2
-  exit 1
-fi
+grep -Fq 'rm -rf /etc/kikimora' "$TMP/control/postrm"
 
 # No real profiles, bearer links, or credential files may be in the artifact.
 if find "$TMP/root" -type f \( -name '*.secret' -o -name 'real-vps-*' -o -name '*password.secret' -o -name '*token.secret' \) | grep -q .; then

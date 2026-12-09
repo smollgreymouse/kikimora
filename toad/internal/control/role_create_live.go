@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/smollgreymouse/kikimora/toad/internal/config"
 	"github.com/smollgreymouse/kikimora/toad/internal/core"
@@ -24,6 +25,12 @@ import (
 func (m *Manager) ImportTunnel(ctx context.Context, req ImportTunnelRequest) (string, error) {
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
+	if err := m.rejectPolicyMutationLocked("import a tunnel", ""); err != nil {
+		return "", err
+	}
+	if err := m.preflightRoleCreateName(req.Name); err != nil {
+		return "", err
+	}
 	cfg, err := m.buildImportedConfig(req)
 	if err != nil {
 		return "", err
@@ -37,6 +44,12 @@ func (m *Manager) ImportTunnel(ctx context.Context, req ImportTunnelRequest) (st
 func (m *Manager) CreateOpenConnectTunnel(ctx context.Context, req OpenConnectTunnelRequest) (string, error) {
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
+	if err := m.rejectPolicyMutationLocked("create an OpenConnect tunnel", ""); err != nil {
+		return "", err
+	}
+	if err := m.preflightRoleCreateName(req.Name); err != nil {
+		return "", err
+	}
 	cfg, cleanup, err := m.buildOpenConnectConfig(req)
 	if err != nil {
 		return "", err
@@ -51,13 +64,49 @@ func (m *Manager) CreateTunnelLive(ctx context.Context, spec *config.TunnelSpec)
 	if spec == nil {
 		return "", fmt.Errorf("tunnel spec is required")
 	}
+	if m.configDir == "" {
+		return "", fmt.Errorf("the core has no configuration directory")
+	}
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
+	if err := m.rejectPolicyMutationLocked("create a tunnel", ""); err != nil {
+		return "", err
+	}
+	if err := m.preflightRoleCreateName(spec.Name); err != nil {
+		return "", err
+	}
 	cfg, err := spec.ToLiveConfig(m.configDir)
 	if err != nil {
 		return "", err
 	}
 	return m.addRoleConfigLive(ctx, cfg, nil)
+}
+
+func (m *Manager) preflightRoleCreateName(name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" || !config.ValidateInstanceName(name) {
+		return nil // the canonical builder returns the field-specific validation error
+	}
+	if err := m.rejectManagedRoleLifecycleConflict(name); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	_, loaded := m.roles[name]
+	configDir := m.configDir
+	m.mu.Unlock()
+	if loaded {
+		return fmt.Errorf("role %q is already loaded", name)
+	}
+	if configDir == "" {
+		return nil // addRoleConfigLive reports the missing directory
+	}
+	destination := filepath.Join(configDir, name+".toml")
+	if _, err := os.Stat(destination); err == nil {
+		return fmt.Errorf("tunnel %q already exists", name)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspect %s: %w", destination, err)
+	}
+	return nil
 }
 
 // addRoleConfigLive is the single create transaction: preflight, durable
@@ -81,6 +130,13 @@ func (m *Manager) addRoleConfigLive(ctx context.Context, cfg *config.Config, cle
 	m.mu.Unlock()
 	if loaded {
 		return "", fmt.Errorf("role %q is already loaded", name)
+	}
+	if policy := cfg.EffectiveEndpointPolicy(); policy.Zone != "" && policy.Priority == 0 {
+		priority, err := m.allocateEndpointRulePriority(ctx)
+		if err != nil {
+			return "", fmt.Errorf("allocate endpoint rule priority for %q: %w", name, err)
+		}
+		cfg.EndpointPolicy.RulePriority = priority
 	}
 	destination := filepath.Join(m.configDir, name+".toml")
 	if _, err := os.Stat(destination); err == nil {
@@ -109,6 +165,9 @@ func (m *Manager) addRoleConfigLive(ctx context.Context, cfg *config.Config, cle
 	zone := cfg.EffectiveEndpointPolicy().Zone
 	if committed.Managed && committed.Marker != nil && zone == "" {
 		return "", fmt.Errorf("a managed core requires a nonempty Leshy zone for %q", name)
+	}
+	if committed.Managed && committed.Marker != nil {
+		return m.stageManagedRoleAddLocked(cfg, cleanupSecret)
 	}
 
 	// ---- 1. durable publication: the create linearization point ----
@@ -176,7 +235,7 @@ func (m *Manager) addRoleConfigLive(ctx context.Context, cfg *config.Config, cle
 		if rollbackErr != nil {
 			// The rollback cannot be proven: quarantine policy authority.
 			m.mu.Lock()
-			m.quarantinePolicyAuthorityLocked(fmt.Sprintf("live role create rollback is unproved: %v (original failure: %v)", rollbackErr, primary))
+			m.quarantinePolicyAuthorityLocked(policyAuthorityLiveRoleCreate, name, fmt.Sprintf("live role create rollback is unproved: %v (original failure: %v)", rollbackErr, primary))
 			m.mu.Unlock()
 		}
 		return primary
@@ -237,6 +296,12 @@ func (m *Manager) addRoleConfigLive(ctx context.Context, cfg *config.Config, cle
 	}
 	if err := m.reloadLeshy(ctx); err != nil {
 		return "", rollback(fmt.Errorf("reload the Leshy policy: %w", err))
+	}
+	// Adding a role changes the desired-state proof input set even though the
+	// new role is deliberately disabled. Re-establish the proof before this
+	// transaction returns, or every later policy mutation remains fail-closed.
+	if err := m.publishDesiredDefaultPolicyProofLocked(ctx); err != nil {
+		return "", rollback(fmt.Errorf("prove the live role create desired/default policy: %w", err))
 	}
 
 	// ---- 8. the role is live: visible and stopped ----

@@ -25,6 +25,18 @@ type Route struct {
 	Gateway netip.Addr
 	IfIndex int
 	Metric  uint32
+	Lookup  *SocketLookup
+}
+
+// SocketLookup describes the selectors of the transport socket whose first
+// packet must follow this endpoint route. Linux uses UID and mark for a real
+// kernel lookup; Network and Port let it fail closed when earlier L4 rules
+// cannot be represented by the available route-get API.
+type SocketLookup struct {
+	UID     uint32
+	Mark    uint32
+	Network string
+	Port    uint16
 }
 type EndpointSpec struct {
 	Network  string

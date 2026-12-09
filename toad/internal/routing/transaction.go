@@ -10,6 +10,7 @@ type Operation struct {
 	Priority int
 	IfIndex  int
 	Metric   uint32
+	Scope    int
 	Gateway  string
 	Source   string
 	Protocol int

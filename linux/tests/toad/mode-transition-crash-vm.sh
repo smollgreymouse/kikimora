@@ -3,6 +3,7 @@
 #
 # mode-transition-crash-vm.sh — the versioned native D10 harness for
 # ubuntu2604 (08D1 post-Phase-D audit §4 P0-D3/P0-D4/P1-D5, D10R-2).
+# The --core binary must be built with -tags kikimora_test_failpoints.
 #
 # Runs the REAL failpoint-tagged core binary through all nine enable and nine
 # disable crash boundaries, then executes all eight §10.5 negative cases as
@@ -63,6 +64,15 @@ SOCKET=$WORK/core.sock
 STATE=$WORK/state
 CONFIGS=$WORK/configs
 LESHY_HOME=$WORK/leshy
+LESHY_CONFIG=$LESHY_HOME/core-config.toml
+ROUTING_DIR=$LESHY_HOME/domains
+BYPASS_CONFIG=$LESHY_HOME/bypass.conf
+PUBLICATION_DIR=$WORK/publication
+ROLE_STATE_DIR=$WORK/role-state
+SECRETS_DIR=$WORK/secrets
+OWNERSHIP_CONFIG=$WORK/ownership.toml
+ENDPOINT_PROVIDER_DIR=$WORK/endpoint-providers
+STARTUP_GATE=$WORK/leshy-startup.sock
 AUTH_KEY=$STATE/control-route-auth.key
 WRITER_LOCK=/run/kikimora/leshy-writer.lock
 JOURNAL=$STATE/leshy-mode-transition.json
@@ -77,6 +87,8 @@ BOUNDARIES=(
 PASS=0
 FAIL=0
 CORE_PID=""
+LESHY_WAS_ACTIVE=0
+DNS_WAS_ACTIVE=0
 
 note() { echo "== $*"; }
 pass() { echo "PASS: $*"; PASS=$((PASS+1)); }
@@ -87,7 +99,12 @@ cleanup() {
     if [[ "$KEEP" -eq 0 ]]; then
         rm -rf "$WORK"
     fi
-    systemctl start leshy.service >/dev/null 2>&1 || true
+    if [[ "$LESHY_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl start leshy.service >/dev/null 2>&1 || true
+    fi
+    if [[ "$DNS_WAS_ACTIVE" -eq 1 ]]; then
+        systemctl start kikimora-leshy-dns.service >/dev/null 2>&1 || true
+    fi
 }
 trap cleanup EXIT
 
@@ -102,15 +119,22 @@ stop_core() {
 }
 
 start_core() { # start_core [failpoint]
-    rm -f "$SOCKET"
+    rm -f "$SOCKET" "$STARTUP_GATE"
     : > "$CORE_LOG"
+    local -a args=(serve --socket "$SOCKET" --state-dir "$STATE"
+        --config-dir "$CONFIGS" --toad-binary /bin/true
+        --ownership-config "$OWNERSHIP_CONFIG"
+        --endpoint-provider-dir "$ENDPOINT_PROVIDER_DIR"
+        --leshy-publication-dir "$PUBLICATION_DIR"
+        --role-state-dir "$ROLE_STATE_DIR" --secrets-dir "$SECRETS_DIR"
+        --leshy-config "$LESHY_CONFIG" --routing-dir "$ROUTING_DIR"
+        --bypass-config "$BYPASS_CONFIG"
+        --leshy-startup-gate-socket "$STARTUP_GATE"
+        --leshy-reload=false --diagnostics-host-sources=false)
     if [[ $# -gt 0 && -n "$1" ]]; then
-        env "KK_MODE_FAILPOINT=$1" "$CORE" serve --socket "$SOCKET" \
-            --state-dir "$STATE" --config-dir "$CONFIGS" \
-            --toad-binary /bin/true >>"$CORE_LOG" 2>&1 &
+        env "KK_MODE_FAILPOINT=$1" "$CORE" "${args[@]}" >>"$CORE_LOG" 2>&1 &
     else
-        "$CORE" serve --socket "$SOCKET" --state-dir "$STATE" \
-            --config-dir "$CONFIGS" --toad-binary /bin/true >>"$CORE_LOG" 2>&1 &
+        "$CORE" "${args[@]}" >>"$CORE_LOG" 2>&1 &
     fi
     CORE_PID=$!
 }
@@ -138,8 +162,13 @@ wait_exit_86() {
 
 reset_state() {
     stop_core
-    rm -rf "$STATE" "$CONFIGS" "$LESHY_HOME" "$SOCKET"
-    mkdir -p "$STATE" "$CONFIGS" "$LESHY_HOME/domains"
+    rm -rf "$STATE" "$CONFIGS" "$LESHY_HOME" "$SOCKET" "$STARTUP_GATE" \
+        "$PUBLICATION_DIR" "$ROLE_STATE_DIR" "$SECRETS_DIR" \
+        "$ENDPOINT_PROVIDER_DIR" "$OWNERSHIP_CONFIG"
+    mkdir -p "$STATE" "$CONFIGS" "$LESHY_HOME/domains" "$PUBLICATION_DIR" \
+        "$ROLE_STATE_DIR" "$SECRETS_DIR" "$ENDPOINT_PROVIDER_DIR"
+    printf 'direct\n' > "$BYPASS_CONFIG"
+    printf 'routing_owner = "go"\ntunnel_owner = "go"\nendpoint_owner = "go"\n' > "$OWNERSHIP_CONFIG"
 }
 
 enable_cli() { # the REAL CLI preflight, never an injected capability array
@@ -213,7 +242,15 @@ note "writer lock path: $WRITER_LOCK"
 # The system Leshy holds the shared writer lock for its process lifetime.
 # The route baseline is captured AFTER it stops: the removal of its routes
 # is the harness's own setup step, not foreign drift.
-systemctl stop leshy.service >/dev/null 2>&1 || true
+if systemctl is-active --quiet leshy.service; then
+    LESHY_WAS_ACTIVE=1
+fi
+if systemctl is-active --quiet kikimora-leshy-dns.service; then
+    DNS_WAS_ACTIVE=1
+fi
+if [[ "$LESHY_WAS_ACTIVE" -eq 1 ]]; then
+    systemctl stop leshy.service >/dev/null 2>&1 || true
+fi
 for _ in $(seq 1 30); do
     flock -n "$WRITER_LOCK" -c true && break
     sleep 0.5
@@ -250,6 +287,7 @@ for boundary in "${BOUNDARIES[@]}"; do
     start_core ""
     if ! wait_ready; then
         fail "$label: the restart never became ready"
+        tail -30 "$CORE_LOG" >&2
         stop_core
         continue
     fi
@@ -308,6 +346,7 @@ for boundary in "${BOUNDARIES[@]}"; do
     start_core ""
     if ! wait_ready; then
         fail "$label: the restart never became ready"
+        tail -30 "$CORE_LOG" >&2
         stop_core
         continue
     fi
@@ -526,21 +565,24 @@ generation=$(mode_field generation)
 stop_core
 # A committed journal whose digest cannot match the bytes on disk puts the
 # restart on the verify-and-clean path: recovery must fail closed.
-python3 - "$STATE" "$generation" <<'PY'
+python3 - "$STATE" "$generation" "$SOCKET" "$MARKER" <<'PY'
 import json, sys
-state, generation = sys.argv[1], int(sys.argv[2])
+state, generation, socket, marker_path = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+with open(marker_path) as handle:
+    marker = json.load(handle)
 journal = {
-    "schema": 1,
+    "schema": 2,
     "id": "0123456789abcdef0123456789abcdef",
     "from": "local",
     "to": "managed",
     "phase": "marker_written",
-    "socket": "/run/kikimora/core.sock",
+    "socket": socket,
     "from_activation_id": "",
-    "to_activation_id": "0123456789abcdef0123456789abcdef",
+    "to_activation_id": marker["activation_id"],
     "from_generation": generation - 1,
     "to_generation": generation,
-    "zones": [],
+    "zones": marker["managed_zones"],
+    "config_digest_version": 2,
     "config_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 }
 with open(state + "/leshy-mode-transition.json", "w") as handle:
@@ -560,6 +602,7 @@ if [[ "$startup_failed" -eq 1 ]]; then
         pass "N7: a config digest mismatch failed startup"
     else
         fail "N7: the core died but not on the digest mismatch"
+        tail -30 "$CORE_LOG" >&2
     fi
 else
     fail "N7: the core must refuse to start on a digest mismatch"
@@ -572,7 +615,8 @@ reset_state
 start_core ""
 wait_ready >/dev/null 2>&1 || fail "N8 pre-stage: the core never became ready"
 "$CORE" serve --socket "$WORK/second.sock" --state-dir "$STATE" \
-    --config-dir "$CONFIGS" --toad-binary /bin/true >"$WORK/second.log" 2>&1
+    --config-dir "$CONFIGS" --toad-binary /bin/true \
+    --leshy-startup-gate-socket "$WORK/second-leshy-startup.sock" >"$WORK/second.log" 2>&1
 second_rc=$?
 if [[ "$second_rc" -ne 0 ]] && grep -q "another core already owns this state directory" "$WORK/second.log"; then
     if wait_ready; then

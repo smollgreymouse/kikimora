@@ -7,17 +7,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 // Environment protocol of the tagged recovery barrier (R2 §4.2). A test
-// stages exactly one step boundary: when the driver finishes that step the
-// core creates the .waiting marker and blocks until the test drops the
-// .continue file. Release binaries never contain this protocol.
+// stages one or more comma-separated step boundaries: when the driver finishes
+// a selected step the core creates its .waiting marker and blocks until the
+// test drops the matching .continue file. Release binaries never contain this
+// protocol.
 const (
 	recoveryBarrierStepEnv = "KK_RECOVERY_BARRIER_STEP"
 	recoveryBarrierRoleEnv = "KK_RECOVERY_BARRIER_ROLE"
 	recoveryBarrierDirEnv  = "KK_RECOVERY_BARRIER_DIR"
+	recoveryBarrierArmEnv  = "KK_RECOVERY_BARRIER_ARM_FILE"
 )
 
 const (
@@ -28,7 +31,7 @@ const (
 // processRecoveryBarrier runs after a successful RecoveryStep and before the
 // next step advances. Rules:
 //
-//   - an empty/non-matching KK_RECOVERY_BARRIER_STEP or a non-matching
+//   - an empty/non-matching KK_RECOVERY_BARRIER_STEP list or a non-matching
 //     KK_RECOVERY_BARRIER_ROLE returns immediately;
 //   - a matching step requires KK_RECOVERY_BARRIER_DIR (missing is an error);
 //   - the .waiting marker is created with O_CREATE|O_EXCL so a pre-existing
@@ -38,12 +41,27 @@ const (
 //     place for diagnostics;
 //   - the hook performs zero route/state mutation beyond its own markers.
 func processRecoveryBarrier(ctx context.Context, role string, step RecoveryStep) error {
-	wantStep := os.Getenv(recoveryBarrierStepEnv)
-	if wantStep == "" || wantStep != string(step) {
+	wantSteps := strings.Split(os.Getenv(recoveryBarrierStepEnv), ",")
+	matchesStep := false
+	for _, wantStep := range wantSteps {
+		if strings.TrimSpace(wantStep) == string(step) {
+			matchesStep = true
+			break
+		}
+	}
+	if !matchesStep {
 		return nil
 	}
 	if wantRole := os.Getenv(recoveryBarrierRoleEnv); wantRole != "" && wantRole != role {
 		return nil
+	}
+	if armFile := os.Getenv(recoveryBarrierArmEnv); armFile != "" {
+		if _, err := os.Stat(armFile); err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("recovery barrier arm-file probe: %w", err)
+		}
 	}
 	dir := os.Getenv(recoveryBarrierDirEnv)
 	if dir == "" {

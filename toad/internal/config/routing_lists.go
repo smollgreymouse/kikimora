@@ -44,8 +44,51 @@ func BuildLeshyZones(dir, vpnDir, bypassMode string) ([]LeshyZoneSpec, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Standalone generation has no loaded Manager role map. Preserve its
+	// historical role-name mapping; the production Manager renderer uses the
+	// explicit validated RoleZones map below.
+	roleZones := make(map[string]string, len(names)+1)
+	for _, name := range names {
+		roleZones[name] = name
+	}
+	if bypassMode != "" && bypassMode != BypassDirect && ValidRoutingList(bypassMode) {
+		roleZones[bypassMode] = bypassMode
+	}
+	return BuildLeshyZonesForRoles(dir, vpnDir, bypassMode, roleZones)
+}
+
+// BuildLeshyZonesForRoles renders routing-list files through the authoritative
+// role -> stable-zone identity supplied by the loaded core. List filenames
+// identify roles; they do not name Leshy zones. The role's publication target
+// remains keyed by role so the renderer and route resolver share one identity.
+func BuildLeshyZonesForRoles(dir, vpnDir, bypassMode string, roleZones map[string]string) ([]LeshyZoneSpec, error) {
+	zoneRoles := make(map[string]string, len(roleZones))
+	for role, zone := range roleZones {
+		if strings.TrimSpace(role) == "" {
+			return nil, fmt.Errorf("the role-zone map contains an empty role")
+		}
+		if zone == "" {
+			continue
+		}
+		if previous, exists := zoneRoles[zone]; exists {
+			return nil, fmt.Errorf("leshy zone %q is claimed by roles %q and %q", zone, previous, role)
+		}
+		zoneRoles[zone] = role
+	}
+
+	names, err := ListRoutingFiles(dir)
+	if err != nil {
+		return nil, err
+	}
 	zones := make([]LeshyZoneSpec, 0, len(names)+1)
 	for _, name := range names {
+		zone, known := roleZones[name]
+		if !known {
+			return nil, fmt.Errorf("routing list %q has no loaded role", name)
+		}
+		if zone == "" {
+			return nil, fmt.Errorf("routing list %q has no configured Leshy zone", name)
+		}
 		content, err := ReadRoutingList(dir, name)
 		if err != nil {
 			return nil, err
@@ -55,7 +98,7 @@ func BuildLeshyZones(dir, vpnDir, bypassMode string) ([]LeshyZoneSpec, error) {
 			return nil, fmt.Errorf("%s list: %w", name, err)
 		}
 		zones = append(zones, LeshyZoneSpec{
-			Name:        name,
+			Name:        zone,
 			RouteTarget: RoleZoneTarget(vpnDir, name),
 			Domains:     entries,
 		})
@@ -64,6 +107,9 @@ func BuildLeshyZones(dir, vpnDir, bypassMode string) ([]LeshyZoneSpec, error) {
 	// one role's tunnel as the default. Leshy matches patterns as regular expressions, so the
 	// catch-all is ".*", not "*".
 	if bypassMode != "" && bypassMode != BypassDirect && ValidRoutingList(bypassMode) {
+		if _, known := roleZones[bypassMode]; !known {
+			return nil, fmt.Errorf("global default-route role %q is not loaded", bypassMode)
+		}
 		zones = append(zones, LeshyZoneSpec{
 			Name:        BypassList,
 			RouteTarget: RoleZoneTarget(vpnDir, bypassMode),
@@ -138,6 +184,26 @@ func WriteRoleIPv6Setting(dir, role string, enabled bool) (map[string]bool, erro
 		return nil, err
 	}
 	settings[role] = enabled
+	if err := fsutil.WriteAtomicJSON(roleIPv6SettingsPath(dir), roleIPv6Settings{
+		Schema: roleIPv6SettingsSchema,
+		Roles:  settings,
+	}, 0o600); err != nil {
+		return nil, err
+	}
+	return settings, nil
+}
+
+// RemoveRoleIPv6Setting removes one retired role's explicit IPv6 policy while
+// preserving every other role's setting. A missing entry is an idempotent no-op.
+func RemoveRoleIPv6Setting(dir, role string) (map[string]bool, error) {
+	settings, err := ReadRoleIPv6SettingsStrict(dir)
+	if err != nil {
+		return nil, err
+	}
+	if _, exists := settings[role]; !exists {
+		return settings, nil
+	}
+	delete(settings, role)
 	if err := fsutil.WriteAtomicJSON(roleIPv6SettingsPath(dir), roleIPv6Settings{
 		Schema: roleIPv6SettingsSchema,
 		Roles:  settings,

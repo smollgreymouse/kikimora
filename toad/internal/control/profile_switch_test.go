@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,9 @@ import (
 	"time"
 
 	"github.com/smollgreymouse/kikimora/toad/internal/config"
+	"github.com/smollgreymouse/kikimora/toad/internal/core"
+	"github.com/smollgreymouse/kikimora/toad/internal/leshy"
+	"github.com/smollgreymouse/kikimora/toad/internal/routing"
 )
 
 // 09G-W4.4 gates: the profile-switch journal is the durable record of one A->B
@@ -116,6 +120,113 @@ func TestProfileSwitchJournalRoundTripsAndRejectsMalformedRecords(t *testing.T) 
 		mutate(&broken)
 		if err := WriteProfileSwitchJournal(t.TempDir(), broken); err == nil {
 			t.Fatalf("%s: a malformed journal must be rejected", name)
+		}
+	}
+}
+
+func newBypassDrainReceiptJournal(t *testing.T) ProfileSwitchJournal {
+	t.Helper()
+	journal := newProfileSwitchTestJournal(t, ProfileSwitchPrepared)
+	journal.Operation = ProfileSwitchOperation
+	journal.Intent = ProfileSwitchIntentDisconnectAll
+	journal.FromProfile = "home"
+	journal.ToProfile = "home"
+	journal.FromDefault = "one"
+	journal.ToDefault = config.BypassDirect
+	journal.ConfiguredDefault = "one"
+	journal.PreviousDesired = profileSwitchTestDesired("home", map[string]bool{"one": true})
+	journal.TargetDesired = profileSwitchTestDesired("home", map[string]bool{"one": false})
+	journal.StopRequest = &ProfileSwitchStopRequest{
+		ID: strings.Repeat("b", 32), SwitchID: journal.ID,
+		ActivationID: "activation", ModeGeneration: 1, Intent: "all_off",
+	}
+	prefix := netip.MustParsePrefix("203.0.113.11/32")
+	source := routing.SelectedRouteIdentity{
+		Table: routing.ManagedSelectedRouteTable, IfIndex: 4, Protocol: 4, Metric: 0, Scope: routing.ScopeLink,
+	}
+	park := routing.SelectedParkIdentity{
+		Kind: routing.SelectedParkUnreachable, Table: routing.ManagedSelectedRouteTable,
+		Protocol: 4, Metric: routing.ManagedParkMetric,
+	}
+	journal.BypassHandover = &BypassHandoverJournal{
+		SourceRole: "one", TargetKind: routing.HandoverTargetDirect,
+		ActivationID: "activation", ModeGeneration: 1, Zone: config.BypassList,
+		SourceZone: "one", PermitRevision: 1, Outcome: BypassHandoverOutcomeDrainedAllOff,
+		Entries: []BypassHandoverJournalEntry{{
+			Prefix: prefix, Source: routing.SelectedDNS, SourceIdentity: source, ExpectedPark: park,
+		}},
+	}
+	journal.DrainReceipt = &BypassDrainReceipt{
+		Version: 1,
+		Hold: routing.SelectedRouteHandoverHold{
+			OperationID: journal.ID, OriginOperationID: journal.ID, StopRequestID: journal.StopRequest.ID,
+			Revision: 2, ActivationID: "activation", ModeGeneration: 1,
+			Zone: config.BypassList, SourceZone: "one", SourceRole: "one",
+			TargetKind: routing.HandoverTargetDirect,
+			Entries: []routing.SelectedRouteHandoverHoldEntry{{
+				Prefix: prefix, Source: routing.SelectedDNS, SourceIdentity: source,
+				ParkIdentity: park,
+			}},
+		},
+		CheckpointWitnesses: []BypassDrainCheckpointWitness{{Role: "one", SHA256: strings.Repeat("a", 64)}},
+	}
+	return journal
+}
+
+func TestRebindBypassDrainReceiptHoldUsesCurrentPredecessor(t *testing.T) {
+	journal := newBypassDrainReceiptJournal(t)
+	previous := *journal.DrainReceipt
+	previous.Hold.OperationID = strings.Repeat("c", 32)
+	next := previous
+	next.Hold.OperationID = strings.Repeat("d", 32)
+	routes := newSelectedRoutesFake()
+	manager := &SelectedRouteManager{routes: routes}
+
+	if err := manager.rebindBypassDrainReceiptHold(context.Background(), previous, next); err != nil {
+		t.Fatalf("rebind the hold from its current predecessor: %v", err)
+	}
+
+	routes.mu.Lock()
+	got := routes.lastHoldPrevious
+	routes.mu.Unlock()
+	if got == nil || got.OperationID != previous.Hold.OperationID || got.OperationID == previous.Hold.OriginOperationID {
+		t.Fatalf("rebind predecessor = %#v; want current receipt operation %q, distinct from origin %q", got, previous.Hold.OperationID, previous.Hold.OriginOperationID)
+	}
+}
+
+func TestBypassDrainReceiptCarriesExactProofAcrossSuccessorJournal(t *testing.T) {
+	journal := newBypassDrainReceiptJournal(t)
+	if err := WriteProfileSwitchJournal(t.TempDir(), journal); err != nil {
+		t.Fatalf("write origin drain receipt: %v", err)
+	}
+
+	successor := journal
+	successor.ID, _ = NewProfileSwitchID()
+	successor.BypassHandover = nil
+	successor.StopRequest = &ProfileSwitchStopRequest{}
+	*successor.StopRequest = *journal.StopRequest
+	successor.StopRequest.SwitchID = successor.ID
+	receipt := *journal.DrainReceipt
+	receipt.Hold.OperationID = successor.ID
+	successor.DrainReceipt = &receipt
+	if err := WriteProfileSwitchJournal(t.TempDir(), successor); err != nil {
+		t.Fatalf("write successor with the retained drain receipt: %v", err)
+	}
+
+	for name, mutate := range map[string]func(*ProfileSwitchJournal){
+		"missing inventory witness": func(j *ProfileSwitchJournal) { j.DrainReceipt.CheckpointWitnesses = nil },
+		"narrowed native keys":      func(j *ProfileSwitchJournal) { j.DrainReceipt.Hold.Entries = nil },
+		"wrong stop identity":       func(j *ProfileSwitchJournal) { j.DrainReceipt.Hold.StopRequestID = strings.Repeat("c", 32) },
+		"wrong owner id":            func(j *ProfileSwitchJournal) { j.DrainReceipt.Hold.OperationID = strings.Repeat("d", 32) },
+	} {
+		broken := successor
+		copyReceipt := *successor.DrainReceipt
+		copyReceipt.Hold.Entries = append([]routing.SelectedRouteHandoverHoldEntry(nil), successor.DrainReceipt.Hold.Entries...)
+		copyReceipt.CheckpointWitnesses = append([]BypassDrainCheckpointWitness(nil), successor.DrainReceipt.CheckpointWitnesses...)
+		broken.DrainReceipt = &copyReceipt
+		mutate(&broken)
+		if err := WriteProfileSwitchJournal(t.TempDir(), broken); err == nil {
+			t.Errorf("%s: malformed drain receipt was accepted", name)
 		}
 	}
 }
@@ -283,6 +394,448 @@ func TestProfileSwitchRecoveryRejectsImpossibleIdentity(t *testing.T) {
 	}
 }
 
+func TestRuntimeOnlyAggregateRecoveryUsesDurableDesiredIntent(t *testing.T) {
+	configDir, _, bypassPath := writeProfileSwitchFixture(t)
+	if err := config.WriteBypassMode(bypassPath, "two"); err != nil {
+		t.Fatal(err)
+	}
+	previous := profileSwitchTestDesired("work", map[string]bool{"one": false, "two": true})
+	target := profileSwitchTestDesired("work", map[string]bool{"one": false, "two": false})
+	for _, test := range []struct {
+		name    string
+		persist PersistedDesiredState
+		want    PersistedDesiredState
+	}{
+		{name: "before durable all-off commit", persist: previous, want: previous},
+		{name: "after durable all-off commit", persist: target, want: target},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testStateDir := t.TempDir()
+			store := FileDesiredStateStore{Path: filepath.Join(testStateDir, "desired.json")}
+			if err := store.Save(context.Background(), test.persist); err != nil {
+				t.Fatal(err)
+			}
+			id, err := NewProfileSwitchID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			requestID, err := NewProfileSwitchID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			journal := ProfileSwitchJournal{
+				Schema:            ProfileSwitchJournalSchema,
+				Operation:         ProfileSwitchOperation,
+				Intent:            ProfileSwitchIntentDisconnectAll,
+				Phase:             ProfileSwitchBypassInProgress,
+				ID:                id,
+				FromProfile:       "work",
+				ToProfile:         "work",
+				FromDefault:       "two",
+				ToDefault:         config.BypassDirect,
+				ConfiguredDefault: "two",
+				PreviousDesired:   previous,
+				TargetDesired:     target,
+				StopRequest:       &ProfileSwitchStopRequest{ID: requestID, SwitchID: id, Intent: "all_off"},
+			}
+			if err := WriteProfileSwitchJournal(testStateDir, journal); err != nil {
+				t.Fatal(err)
+			}
+			if err := RecoverProfileSwitchJournal(context.Background(), testStateDir, configDir, bypassPath, store); err != nil {
+				t.Fatalf("recover: %v", err)
+			}
+			got, err := store.Load(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !persistedDesiredStatesEqual(got, test.want) {
+				t.Fatalf("recovered desired state = %+v, want %+v", got, test.want)
+			}
+			configured, err := config.ReadBypassModeStrict(bypassPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if configured != "two" {
+				t.Fatalf("recovery changed configured bypass.conf: %q", configured)
+			}
+			if _, exists, err := ReadProfileSwitchJournal(testStateDir); err != nil || !exists {
+				t.Fatalf("route-bearing disconnect journal was not preserved: exists=%v err=%v", exists, err)
+			}
+		})
+	}
+}
+
+func TestDirectOwnerConnectRoleRecoveryKeepsJournalForScopedStartupProof(t *testing.T) {
+	for _, targetSide := range []bool{true, false} {
+		name := "previous-desired"
+		if targetSide {
+			name = "target-desired"
+		}
+		t.Run(name, func(t *testing.T) {
+			configDir, stateDir, bypassPath := writeProfileSwitchFixture(t)
+			if err := config.WriteProfileDefaults(configDir, config.ProfileDefaults{
+				Profiles: map[string]string{"work": "two"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := config.WriteBypassMode(bypassPath, "two"); err != nil {
+				t.Fatal(err)
+			}
+			journal := newProfileSwitchTestJournal(t, ProfileSwitchBypassInProgress)
+			journal.Operation = ProfileSwitchOperation
+			journal.Intent = ProfileSwitchIntentConnectRole
+			journal.FromProfile, journal.ToProfile = "work", "work"
+			journal.FromDefault, journal.ToDefault = config.BypassDirect, "two"
+			journal.ConfiguredDefault = "two"
+			journal.PreviousDesired = profileSwitchTestDesired("work", map[string]bool{"one": false, "two": false})
+			journal.TargetDesired = profileSwitchTestDesired("work", map[string]bool{"one": false, "two": true})
+			if err := WriteProfileSwitchJournal(stateDir, journal); err != nil {
+				t.Fatal(err)
+			}
+			store := FileDesiredStateStore{Path: filepath.Join(stateDir, "desired.json")}
+			wantDesired := journal.PreviousDesired
+			if targetSide {
+				wantDesired = journal.TargetDesired
+			}
+			if err := store.Save(context.Background(), wantDesired); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := RecoverProfileSwitchJournal(context.Background(), stateDir, configDir, bypassPath, store); err != nil {
+				t.Fatal(err)
+			}
+			got, exists, err := ReadProfileSwitchJournal(stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !exists || got.ID != journal.ID || got.BypassHandover != nil {
+				t.Fatalf("recovery journal = (%+v, exists=%t), want original direct-to-owner journal %s retained without BypassHandover", got, exists, journal.ID)
+			}
+			if !persistedDesiredStatesEqual(wantDesired, func() PersistedDesiredState {
+				loaded, loadErr := store.Load(context.Background())
+				if loadErr != nil {
+					t.Fatal(loadErr)
+				}
+				return loaded
+			}()) {
+				t.Fatal("recovery changed the exact durable desired side")
+			}
+		})
+	}
+}
+
+func TestDirectOwnerConnectRoleStartupRetainsJournalWhenFenceChanges(t *testing.T) {
+	manager := newProfileTestManager(t, &fakeLauncher{}, "one", "two")
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	bypassPath := filepath.Join(root, "bypass.conf")
+	if err := config.WriteBypassMode(bypassPath, "two"); err != nil {
+		t.Fatal(err)
+	}
+	journal := newProfileSwitchTestJournal(t, ProfileSwitchBypassInProgress)
+	journal.Operation = ProfileSwitchOperation
+	journal.Intent = ProfileSwitchIntentConnectRole
+	journal.FromProfile, journal.ToProfile = "work", "work"
+	journal.FromDefault, journal.ToDefault = config.BypassDirect, "two"
+	journal.ConfiguredDefault = "two"
+	journal.PreviousDesired = profileSwitchTestDesired("work", map[string]bool{"one": false, "two": false})
+	journal.TargetDesired = profileSwitchTestDesired("work", map[string]bool{"one": false, "two": true})
+	if err := WriteProfileSwitchJournal(stateDir, journal); err != nil {
+		t.Fatal(err)
+	}
+	store := FileDesiredStateStore{Path: filepath.Join(stateDir, "desired.json")}
+	if err := store.Save(context.Background(), journal.TargetDesired); err != nil {
+		t.Fatal(err)
+	}
+	manager.stateDir = stateDir
+	manager.bypassConfigPath = bypassPath
+	manager.SetDesiredStateStore(store)
+	const activationID = "0123456789abcdef0123456789abcdef"
+	manager.mu.Lock()
+	manager.startupConnectRoleJournalID = journal.ID
+	manager.managedActivationID = activationID
+	manager.configuredBypassOwner = "two"
+	manager.bypassMode = "two"
+	manager.bypassModeLoaded = true
+	manager.compositionTransition = compositionTransition{
+		Active: true, ID: journal.ID, Kind: journal.Intent, Intent: journal.Intent,
+		From: journal.FromProfile, To: journal.ToProfile,
+		FromDefault: journal.FromDefault, ToDefault: journal.ToDefault,
+		PreviousDesired: clonePersistedDesiredState(journal.PreviousDesired),
+		TargetDesired:   clonePersistedDesiredState(journal.TargetDesired),
+	}
+	manager.bypassTransition = bypassTransition{
+		Active: true, To: journal.ToDefault, OperationID: journal.ID, ActivationID: activationID,
+	}
+	manager.mu.Unlock()
+	manager.reloadHook = func(context.Context) error {
+		manager.mu.Lock()
+		manager.bypassTransition.To = config.BypassDirect
+		manager.mu.Unlock()
+		return nil
+	}
+
+	if _, err := manager.CompleteStartupDirectOwnerConnectRole(context.Background()); err == nil {
+		t.Fatal("startup completion accepted a changed bypass fence")
+	}
+	if got, exists, err := ReadProfileSwitchJournal(stateDir); err != nil || !exists || got.ID != journal.ID {
+		t.Fatalf("startup removed or changed the unproven journal: got=(%+v, exists=%t), err=%v", got, exists, err)
+	}
+}
+
+func TestDirectOwnerConnectAllPromotionUsesOneFenceIdentity(t *testing.T) {
+	journal := newProfileSwitchTestJournal(t, ProfileSwitchBypassCommitted)
+	journal.Operation = ProfileSwitchOperation
+	journal.Intent = ProfileSwitchIntentConnectAll
+	journal.FromProfile, journal.ToProfile = "work", "work"
+	journal.FromDefault, journal.ToDefault = config.BypassDirect, "two"
+	journal.ConfiguredDefault = "two"
+	journal.PreviousDesired = profileSwitchTestDesired("work", map[string]bool{"one": false, "two": false})
+	journal.TargetDesired = profileSwitchTestDesired("work", map[string]bool{"one": true, "two": true})
+	composition := compositionTransition{
+		Active: true, ID: journal.ID, Kind: journal.Intent, Intent: journal.Intent,
+		From: journal.FromProfile, To: journal.ToProfile,
+		FromDefault: journal.FromDefault, ToDefault: journal.ToDefault,
+		PreviousDesired: clonePersistedDesiredState(journal.PreviousDesired),
+		TargetDesired:   clonePersistedDesiredState(journal.TargetDesired),
+	}
+
+	manager := newProfileTestManager(t, &fakeLauncher{}, "one", "two")
+	const activationID = "0123456789abcdef0123456789abcdef"
+	manager.mu.Lock()
+	manager.managedActivationID = activationID
+	manager.beginBypassTransitionLocked("", journal.ToDefault)
+	transition := manager.bypassTransition
+	transitionEpoch := manager.bypassTransitionEpoch
+	manager.mu.Unlock()
+
+	if !directOwnerConnectRoleFenceMatches(journal, composition, transition, transitionEpoch, activationID, true, bypassTransitionIdentity{}) {
+		t.Fatal("the first reload rejected the active fence created by beginBypassTransitionLocked")
+	}
+	identity := directOwnerConnectRoleFenceIdentity(transition, transitionEpoch)
+	if !directOwnerConnectRoleFenceMatches(journal, composition, transition, transitionEpoch, activationID, true, identity) {
+		t.Fatal("ConnectAll promotion rejected the same first-reload fence identity")
+	}
+
+	tests := []struct {
+		name        string
+		journal     ProfileSwitchJournal
+		composition compositionTransition
+		transition  bypassTransition
+		epoch       uint64
+		expected    bypassTransitionIdentity
+	}{
+		{name: "internal direct spelling", journal: journal, composition: composition, transition: func() bypassTransition { v := transition; v.From = config.BypassDirect; return v }(), epoch: transitionEpoch},
+		{name: "foreign journal id", journal: journal, composition: func() compositionTransition { v := composition; v.ID = "ffffffffffffffffffffffffffffffff"; return v }(), transition: transition, epoch: transitionEpoch},
+		{name: "foreign target", journal: journal, composition: composition, transition: func() bypassTransition { v := transition; v.To = "one"; return v }(), epoch: transitionEpoch},
+		{name: "foreign source owner", journal: func() ProfileSwitchJournal { v := journal; v.FromDefault = "one"; return v }(), composition: composition, transition: transition, epoch: transitionEpoch},
+		{name: "foreign transition token", journal: journal, composition: composition, transition: transition, epoch: transitionEpoch, expected: bypassTransitionIdentity{OperationID: transition.OperationID + "-other"}},
+		{name: "foreign generation", journal: journal, composition: composition, transition: transition, epoch: transitionEpoch, expected: bypassTransitionIdentity{Epoch: transitionEpoch + 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if directOwnerConnectRoleFenceMatches(tt.journal, tt.composition, tt.transition, tt.epoch, activationID, true, tt.expected) {
+				t.Fatal("accepted a fence that does not match the durable ConnectAll identity")
+			}
+		})
+	}
+}
+
+func TestConnectAllPromotionPublicationIdentityBindsRuntimeGeneration(t *testing.T) {
+	identity := connectAllPromotionPublicationIdentity{
+		Role: "fra-amnwg", Zone: "fra-amnwg", Interface: "amneziawg2",
+		PublicationGeneration: 19, ToadGeneration: 23,
+	}
+	runtime := core.RoleRuntime{
+		ToadGeneration: identity.ToadGeneration,
+		Publication: leshy.PublicationState{
+			Published: true, Zone: identity.Zone, Interface: identity.Interface,
+			Generation: identity.PublicationGeneration,
+		},
+	}
+	if !connectAllPromotionPublicationMatches(identity.Role, runtime, identity) {
+		t.Fatal("the exact prepared publication identity was rejected")
+	}
+
+	tests := []struct {
+		name     string
+		runtime  core.RoleRuntime
+		identity connectAllPromotionPublicationIdentity
+	}{
+		{
+			name: "changed Toad generation with same interface and publication generation",
+			runtime: func() core.RoleRuntime {
+				changed := runtime
+				changed.ToadGeneration++
+				return changed
+			}(),
+			identity: identity,
+		},
+		{
+			name:    "changed publication generation",
+			runtime: runtime,
+			identity: func() connectAllPromotionPublicationIdentity {
+				changed := identity
+				changed.PublicationGeneration++
+				return changed
+			}(),
+		},
+		{
+			name:    "changed interface",
+			runtime: runtime,
+			identity: func() connectAllPromotionPublicationIdentity {
+				changed := identity
+				changed.Interface = "other0"
+				return changed
+			}(),
+		},
+		{
+			name: "withdrawn publication",
+			runtime: func() core.RoleRuntime {
+				changed := runtime
+				changed.Publication.Published = false
+				return changed
+			}(),
+			identity: identity,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if connectAllPromotionPublicationMatches(identity.Role, tt.runtime, tt.identity) {
+				t.Fatal("accepted a changed prepared publication identity")
+			}
+		})
+	}
+}
+
+func TestConnectAllPromotionConfigSnapshotMatchesRenderedRoutingLists(t *testing.T) {
+	const role, zone = "two", "two"
+	publicationDir := filepath.Join(t.TempDir(), "vpn")
+	roleZones := map[string]string{role: zone}
+	var populatedZones []config.LeshyZoneSpec
+	var populatedConfig []byte
+
+	for _, tc := range []struct {
+		name         string
+		list         *string
+		wantRoleZone bool
+	}{
+		{name: "absent list"},
+		{name: "empty list", list: func() *string { value := "# intentionally empty\n"; return &value }()},
+		{name: "non-empty list", list: func() *string { value := "example.org\n"; return &value }(), wantRoleZone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routingDir := t.TempDir()
+			if tc.list != nil {
+				if err := config.WriteRoutingList(routingDir, role, *tc.list); err != nil {
+					t.Fatal(err)
+				}
+			}
+			zones, err := config.BuildLeshyZonesForRoles(routingDir, publicationDir, role, roleZones)
+			if err != nil {
+				t.Fatal(err)
+			}
+			generated, err := config.RenderLeshyConfig(config.LeshyServer{}, zones)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateConnectAllPromotionConfigSnapshot(generated, generated, zones, role, zone, publicationDir); err != nil {
+				t.Fatalf("valid rendered snapshot rejected: %v", err)
+			}
+			roleZoneCount := 0
+			for _, candidate := range zones {
+				if candidate.Name == zone && len(candidate.Domains)+len(candidate.Patterns)+len(candidate.StaticRoutes) > 0 {
+					roleZoneCount++
+				}
+			}
+			if got := roleZoneCount == 1; got != tc.wantRoleZone {
+				t.Fatalf("rendered role zone present = %v, want %v", got, tc.wantRoleZone)
+			}
+			if tc.wantRoleZone {
+				populatedZones = zones
+				populatedConfig = generated
+			}
+		})
+	}
+
+	if len(populatedZones) == 0 || len(populatedConfig) == 0 {
+		t.Fatal("the non-empty routing-list case did not produce its target zone")
+	}
+
+	// An installed file that omits the role zone required by the current
+	// non-empty list is stale even if its bypass target is otherwise correct.
+	emptyDir := t.TempDir()
+	emptyZones, err := config.BuildLeshyZonesForRoles(emptyDir, publicationDir, role, roleZones)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleConfig, err := config.RenderLeshyConfig(config.LeshyServer{}, emptyZones)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateConnectAllPromotionConfigSnapshot(staleConfig, populatedConfig, populatedZones, role, zone, publicationDir); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("stale render without the required role zone error = %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		mutate    func([]config.LeshyZoneSpec) []config.LeshyZoneSpec
+		wantError string
+	}{
+		{
+			name: "missing bypass",
+			mutate: func(zones []config.LeshyZoneSpec) []config.LeshyZoneSpec {
+				out := make([]config.LeshyZoneSpec, 0, len(zones))
+				for _, candidate := range zones {
+					if candidate.Name != config.BypassList {
+						out = append(out, candidate)
+					}
+				}
+				return out
+			},
+			wantError: "contains 0 bypass zones",
+		},
+		{
+			name: "duplicate bypass",
+			mutate: func(zones []config.LeshyZoneSpec) []config.LeshyZoneSpec {
+				out := append([]config.LeshyZoneSpec(nil), zones...)
+				for _, candidate := range zones {
+					if candidate.Name == config.BypassList {
+						out = append(out, candidate)
+						break
+					}
+				}
+				return out
+			},
+			wantError: "contains 2 bypass zones",
+		},
+		{
+			name: "wrong bypass target",
+			mutate: func(zones []config.LeshyZoneSpec) []config.LeshyZoneSpec {
+				out := append([]config.LeshyZoneSpec(nil), zones...)
+				for i := range out {
+					if out[i].Name == config.BypassList {
+						out[i].RouteTarget = "/run/kikimora/leshy/vpn/foreign.dev"
+					}
+				}
+				return out
+			},
+			wantError: "generated bypass zone targets",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			zones := tc.mutate(populatedZones)
+			generated, err := config.RenderLeshyConfig(config.LeshyServer{}, zones)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateConnectAllPromotionConfigSnapshot(generated, generated, zones, role, zone, publicationDir); err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("invalid render error = %v, want substring %q", err, tc.wantError)
+			}
+		})
+	}
+}
+
 // TestProfileSwitchStagesAndRollsBackUnreadyTarget: the switch stages the
 // target default, waits for it to become healthy, and — when it never does —
 // rolls the whole thing back to the previous composition with the journal
@@ -386,9 +939,8 @@ func TestProfileSwitchRejectsConcurrentPolicyMutations(t *testing.T) {
 	if err := manager.SetBypassMode("two"); !isSwitchInProgress(err) {
 		t.Fatalf("SetBypassMode during a switch = %v, want the designed rejection", err)
 	}
-	if err := manager.DisconnectAll(); !isSwitchInProgress(err) {
-		t.Fatalf("DisconnectAll during a switch = %v, want the designed rejection", err)
-	}
+	// DisconnectAll has R8B interruption semantics and is tested separately; it
+	// is the one policy operation that supersedes this transition token.
 	if err := manager.DisconnectRole("one"); !isSwitchInProgress(err) {
 		t.Fatalf("DisconnectRole during a switch = %v, want the designed rejection", err)
 	}

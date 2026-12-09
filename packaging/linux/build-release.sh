@@ -10,6 +10,7 @@
 # Environment:
 #   KIKIMORA_ARCH     target architecture (default: host arch)
 #   KIKIMORA_OUT_DIR  output directory (default: ROOT/dist)
+#   KIKIMORA_BUILD_TYPE=diagnostic requires source snapshot SHA-256 and base Git SHA.
 
 set -euo pipefail
 
@@ -19,15 +20,35 @@ source "$ROOT/packaging/common/version.sh"
 
 ARCH="${KIKIMORA_ARCH:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
 OUT_DIR="${KIKIMORA_OUT_DIR:-$ROOT/dist}"
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+KIKIMORA_BUILD_TYPE="${KIKIMORA_BUILD_TYPE:-release}"
 
-mkdir -p "$OUT_DIR"
+# 09G-W0.2: release metadata identifies an exact clean Git commit. A diagnostic
+# build from a dirty/source archive has a different identity and must not claim
+# that commit as its source SHA.
+KIKIMORA_SOURCE_SHA=""
+KIKIMORA_SOURCE_BASE_SHA="${KIKIMORA_SOURCE_BASE_SHA:-}"
+KIKIMORA_SOURCE_SNAPSHOT_SHA256="${KIKIMORA_SOURCE_SNAPSHOT_SHA256:-}"
+case "$KIKIMORA_BUILD_TYPE" in
+    release)
+        if [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=normal)" ]]; then
+            echo "FAIL: release build requires a clean Git worktree; use diagnostic mode for a source snapshot" >&2
+            exit 1
+        fi
+        KIKIMORA_SOURCE_SHA="$(git -C "$ROOT" rev-parse HEAD)"
+        ;;
+    diagnostic)
+        if [[ ! "$KIKIMORA_SOURCE_BASE_SHA" =~ ^[0-9a-f]{40}$ ||
+              ! "$KIKIMORA_SOURCE_SNAPSHOT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "FAIL: diagnostic build requires 40-hex KIKIMORA_SOURCE_BASE_SHA and 64-hex KIKIMORA_SOURCE_SNAPSHOT_SHA256" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "FAIL: KIKIMORA_BUILD_TYPE must be release or diagnostic" >&2
+        exit 1
+        ;;
+esac
 
-# 09G-W0.2: artifact provenance. The integrated release must carry the exact
-# source SHA and the pinned Leshy SHA in build-info.json (the installed
-# desktop journey validates them before installing the candidate).
-KIKIMORA_SOURCE_SHA="$(git -C "$ROOT" rev-parse HEAD)"
 KIKIMORA_LESHY_SRC="${KIKIMORA_LESHY_SRC:-$ROOT/../leshy}"
 # A Leshy git checkout is authoritative: HEAD is the revision the staged
 # binary must be built from. Without one, the caller supplies the pinned
@@ -37,18 +58,28 @@ KIKIMORA_LESHY_SHA="${KIKIMORA_LESHY_SHA:-}"
 if [[ -d "$KIKIMORA_LESHY_SRC/.git" ]]; then
     KIKIMORA_LESHY_SHA="$(git -C "$KIKIMORA_LESHY_SRC" rev-parse HEAD)"
 fi
-export KIKIMORA_SOURCE_SHA KIKIMORA_LESHY_SHA
-for sha in "$KIKIMORA_SOURCE_SHA" "$KIKIMORA_LESHY_SHA"; do
+export KIKIMORA_BUILD_TYPE KIKIMORA_SOURCE_SHA KIKIMORA_SOURCE_BASE_SHA
+export KIKIMORA_SOURCE_SNAPSHOT_SHA256 KIKIMORA_LESHY_SHA
+for sha in "$KIKIMORA_LESHY_SHA"; do
     if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-        echo "FAIL: integrated release provenance requires a 40-hex SHA (got '$sha');" >&2
+        echo "FAIL: build provenance requires a 40-hex Leshy SHA (got '$sha');" >&2
         echo "      set KIKIMORA_LESHY_SRC to a git checkout or KIKIMORA_LESHY_SHA to the pinned revision" >&2
         exit 1
     fi
 done
+if [[ "$KIKIMORA_BUILD_TYPE" == release && ! "$KIKIMORA_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "FAIL: release build provenance requires a 40-hex Git source SHA" >&2
+    exit 1
+fi
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+mkdir -p "$OUT_DIR"
 
 echo "==> Kikimora Linux release build"
 echo "    Version: $KIKIMORA_VERSION"
 echo "    Architecture: $ARCH"
+echo "    Build type: $KIKIMORA_BUILD_TYPE"
 echo "    Output: $OUT_DIR"
 
 # ---- Stage all files ----

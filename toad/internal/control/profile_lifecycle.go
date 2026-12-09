@@ -38,6 +38,9 @@ func (m *Manager) RenameProfile(ctx context.Context, from, to string) error {
 	if err := m.rejectSwitchLocked("renaming a profile"); err != nil {
 		return err
 	}
+	if err := m.rejectPolicyMutationLocked("rename a profile", ""); err != nil {
+		return err
+	}
 
 	m.mu.Lock()
 	if _, ok := m.profileToRoles[from]; !ok {
@@ -89,6 +92,13 @@ func (m *Manager) RenameProfile(ctx context.Context, from, to string) error {
 		defaults[profile] = mode
 	}
 	activeRenamed := m.activeProfile == from
+	var previousDesired PersistedDesiredState
+	var targetDesired PersistedDesiredState
+	if activeRenamed {
+		previousDesired = m.previousDesiredLocked()
+		targetDesired = previousDesired
+		targetDesired.ActiveProfile = to
+	}
 	m.mu.Unlock()
 
 	plan := config.ProfileCompositionPlan{DeclaredProfiles: &declared, ProfileDefaults: &defaults}
@@ -104,10 +114,21 @@ func (m *Manager) RenameProfile(ctx context.Context, from, to string) error {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
-		return m.failProfileComposition(tx, undoActive, err)
+		return m.failProfileCompositionTransaction(ctx, tx, undoActive, previousDesired, false, err)
+	}
+	desiredWriteAttempted := false
+	desiredPersisted := false
+	if activeRenamed {
+		desiredWriteAttempted, err = m.persistProfileDesiredCandidate(ctx, targetDesired)
+		if err != nil {
+			return m.failProfileCompositionTransaction(ctx, tx, undoActive, previousDesired, desiredWriteAttempted, err)
+		}
+		desiredPersisted = desiredWriteAttempted
+	}
+	if err := m.commitProfileComposition(tx, undoActive, ctx, previousDesired, desiredWriteAttempted); err != nil {
+		return err
 	}
 
-	var previousActive string
 	m.mu.Lock()
 	for _, change := range changes {
 		if r, ok := m.roles[change.role]; ok {
@@ -127,42 +148,16 @@ func (m *Manager) RenameProfile(ctx context.Context, from, to string) error {
 	})
 	m.profileDefaults = defaults
 	if activeRenamed {
-		previousActive = m.activeProfile
 		m.activeProfile = to
+	}
+	if desiredPersisted {
+		m.desiredStateStatus = "persisted"
 	}
 	m.rebuildProfileMapLocked()
 	m.bumpLocked()
 	m.mu.Unlock()
-
-	if activeRenamed {
-		// The composition itself did not change, only its name: persist the
-		// renamed active profile as the durable intent. A failure here leaves
-		// the renamed files on disk, so the switch is rolled back.
-		m.mu.Lock()
-		desired := m.previousDesiredLocked()
-		m.mu.Unlock()
-		if err := m.saveDesiredSnapshot(ctx, desired); err != nil {
-			m.mu.Lock()
-			for _, change := range changes {
-				if r, ok := m.roles[change.role]; ok {
-					r.cfg.Profiles = change.old
-				}
-			}
-			m.declaredProfiles = slices.DeleteFunc(slices.Clone(m.declaredProfiles), func(p string) bool { return p == to })
-			if !slices.Contains(m.declaredProfiles, from) {
-				m.declaredProfiles = append(m.declaredProfiles, from)
-			}
-			m.activeProfile = previousActive
-			m.rebuildProfileMapLocked()
-			m.bumpLocked()
-			m.mu.Unlock()
-			return m.failProfileComposition(tx, undoActive, err)
-		}
-	}
 	if undoActive {
-		if err := config.MarkProfileCompositionCommitted(m.stateDir); err != nil {
-			return fmt.Errorf("mark the profile composition committed: %w", err)
-		}
+		m.cleanupProfileCompositionJournal()
 	}
 	return nil
 }
@@ -213,6 +208,9 @@ func (m *Manager) RemoveProfile(ctx context.Context, name, fallback string) erro
 	if err := m.rejectSwitchLocked("removing a profile"); err != nil {
 		return err
 	}
+	if err := m.rejectPolicyMutationLocked("remove a profile", ""); err != nil {
+		return err
+	}
 
 	m.mu.Lock()
 	if _, ok := m.profileToRoles[name]; !ok {
@@ -246,6 +244,7 @@ func (m *Manager) RemoveProfile(ctx context.Context, name, fallback string) erro
 		}
 		defaults[profile] = mode
 	}
+	previousDesired := m.previousDesiredLocked()
 	m.mu.Unlock()
 
 	plan := config.ProfileCompositionPlan{DeclaredProfiles: &declared, ProfileDefaults: &defaults}
@@ -261,12 +260,17 @@ func (m *Manager) RemoveProfile(ctx context.Context, name, fallback string) erro
 		return err
 	}
 	if err := tx.Commit(); err != nil {
-		return m.failProfileComposition(tx, undoActive, err)
+		return m.failProfileCompositionTransaction(ctx, tx, undoActive, previousDesired, false, err)
+	}
+	desiredWriteAttempted, err := m.persistProfileDesiredCandidate(ctx, previousDesired)
+	if err != nil {
+		return m.failProfileCompositionTransaction(ctx, tx, undoActive, previousDesired, desiredWriteAttempted, err)
+	}
+	if err := m.commitProfileComposition(tx, undoActive, ctx, previousDesired, desiredWriteAttempted); err != nil {
+		return err
 	}
 
 	m.mu.Lock()
-	previousDeclared := slices.Clone(m.declaredProfiles)
-	previousDefaults := m.profileDefaults
 	for _, change := range changes {
 		if r, ok := m.roles[change.role]; ok {
 			r.cfg.Profiles = change.profiles
@@ -277,30 +281,13 @@ func (m *Manager) RemoveProfile(ctx context.Context, name, fallback string) erro
 	m.rebuildProfileMapLocked()
 	m.bumpLocked()
 	m.mu.Unlock()
-
-	// The profile being removed is inactive, so the running composition does
-	// not change; the durable intent only loses a non-member profile name.
-	m.mu.Lock()
-	desired := m.previousDesiredLocked()
-	m.mu.Unlock()
-	if err := m.saveDesiredSnapshot(ctx, desired); err != nil {
+	if desiredWriteAttempted {
 		m.mu.Lock()
-		for _, change := range changes {
-			if r, ok := m.roles[change.role]; ok {
-				r.cfg.Profiles = change.old
-			}
-		}
-		m.declaredProfiles = previousDeclared
-		m.profileDefaults = previousDefaults
-		m.rebuildProfileMapLocked()
-		m.bumpLocked()
+		m.desiredStateStatus = "persisted"
 		m.mu.Unlock()
-		return m.failProfileComposition(tx, undoActive, err)
 	}
 	if undoActive {
-		if err := config.MarkProfileCompositionCommitted(m.stateDir); err != nil {
-			return fmt.Errorf("mark the profile composition committed: %w", err)
-		}
+		m.cleanupProfileCompositionJournal()
 	}
 	return nil
 }

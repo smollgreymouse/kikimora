@@ -303,6 +303,8 @@ func TestManagedSelectedRoutesNetns(t *testing.T) {
 		Schema:          routing.SelectedRoutesCheckpointSchema,
 		Role:            "primary",
 		RouteGeneration: 5,
+		ActivationID:    "0123456789abcdef0123456789abcdef",
+		ModeGeneration:  1,
 		Entries:         registry.Snapshot("primary"),
 		Platform:        routing.RuntimeCheckpointPlatform(),
 	}); err != nil {

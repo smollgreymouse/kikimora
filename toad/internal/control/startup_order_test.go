@@ -23,9 +23,14 @@ func TestConstructorDoesNotRegenerateBeforeModeRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager.monitorCancel()
-	manager.leshyConfigPath = configPath
-	manager.routingDir = filepath.Join(dir, "leshy", "domains")
-	manager.bypassConfigPath = filepath.Join(dir, "leshy", "bypass.json")
+	if err := manager.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:      configPath,
+		RoutingDir:       filepath.Join(dir, "leshy", "domains"),
+		BypassConfig:     filepath.Join(dir, "leshy", "bypass.conf"),
+		LeshyPublication: filepath.Join(dir, "leshy", "publication"),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	enableManagedForTest(t, manager, dir, "/run/kk-mode-restore.sock")
 	markerPath := filepath.Join(dir, "leshy-managed.json")
 	if _, err := os.Stat(markerPath); err != nil {
@@ -40,9 +45,14 @@ func TestConstructorDoesNotRegenerateBeforeModeRestore(t *testing.T) {
 	restarted.monitorCancel()
 	restarted.SetStateDir(dir)
 	defer restarted.Close()
-	restarted.leshyConfigPath = configPath
-	restarted.routingDir = filepath.Join(dir, "leshy", "domains")
-	restarted.bypassConfigPath = filepath.Join(dir, "leshy", "bypass.json")
+	if err := restarted.SetRuntimePaths(RuntimePaths{
+		LeshyConfig:      configPath,
+		RoutingDir:       filepath.Join(dir, "leshy", "domains"),
+		BypassConfig:     filepath.Join(dir, "leshy", "bypass.conf"),
+		LeshyPublication: filepath.Join(dir, "leshy", "publication"),
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	if !restarted.ManagedModeActive() {
 		t.Fatal("the committed managed mode must be restored by the constructor")

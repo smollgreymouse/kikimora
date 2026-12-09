@@ -47,6 +47,16 @@ func (m *Manager) LoadCommittedManagedState() (committedManagedState, error) {
 			return committedManagedState{}, fmt.Errorf(
 				"a mode transition journal still exists; the committed mode loads only after transition recovery")
 		}
+	}
+	return m.loadCommittedManagedStateDescriptor()
+}
+
+// loadCommittedManagedStateDescriptor reads the generation/marker pair without
+// deciding whether a transition journal permits publication. Startup recovery
+// uses it only to identify the currently durable side of a retained journal;
+// the public LoadCommittedManagedState keeps its strict journal refusal.
+func (m *Manager) loadCommittedManagedStateDescriptor() (committedManagedState, error) {
+	if m.stateDir != "" {
 		generation, err := ReadCommittedModeGeneration(m.stateDir)
 		if err != nil {
 			return committedManagedState{}, err
@@ -96,23 +106,40 @@ func (m *Manager) LoadCommittedManagedState() (committedManagedState, error) {
 // readiness. With an empty stateDir (development core) the sequence skips the
 // persistent authority and the config gate stays best-effort at the caller.
 func (m *Manager) StartupManagedAuthority(stateDir string) (committedManagedState, error) {
+	// Public API mutations stay closed from the start of production startup
+	// until RestoreDesiredState publishes a consistency proof.
+	m.mu.Lock()
+	m.desiredDefaultPolicyRequired = true
+	m.mu.Unlock()
 	m.SetStateDir(stateDir)
-	// The runtime paths must be final from here on: transition recovery and
-	// the committed-state restore below read/write the generated Leshy config.
+	// The runtime paths must be final from here on: deferred mode recovery and
+	// the committed-state restore below use the generated Leshy config path.
 	m.closeRuntimePaths()
-	// PC8A §1.3: the strict policy load sits BEFORE transition recovery —
-	// recovery itself renders the generated config and must never render from
-	// permissive fallback policy. A corrupt bypass.conf or role-ipv6.json
-	// fails startup closed.
+	// PC8A §1.3: strict policy sources load before any deferred recovery. A
+	// corrupt bypass.conf or role-ipv6.json fails startup closed.
 	if err := m.loadRuntimePolicySources(); err != nil {
 		return committedManagedState{}, fmt.Errorf("load the committed policy sources: %w", err)
 	}
-	if _, err := m.RecoverManagedModeTransition(); err != nil {
-		return committedManagedState{}, err
-	}
-	state, err := m.LoadCommittedManagedState()
+	state, hasModeTransition, err := m.beginStartupModeTransitionRecovery()
 	if err != nil {
 		return committedManagedState{}, err
+	}
+	if !hasModeTransition {
+		state, err = m.LoadCommittedManagedState()
+		if err != nil {
+			return committedManagedState{}, err
+		}
+	}
+	if stateDir != "" {
+		// A direct-to-owner ConnectRole has no source-route handover journal,
+		// so its durable profile journal is the startup admission fence. Restore
+		// that exact identity before checkpoints or route recovery are applied.
+		if err := m.restorePendingDirectOwnerConnectRole(state); err != nil {
+			return state, fmt.Errorf("restore pending direct-to-owner ConnectRole fence: %w", err)
+		}
+		if err := m.restorePendingProfileDefault(state); err != nil {
+			return state, fmt.Errorf("restore pending set-profile-default fence: %w", err)
+		}
 	}
 	if stateDir != "" {
 		key, err := EnsurePrivilegedAuthKey(stateDir, state.Managed)
@@ -124,28 +151,94 @@ func (m *Manager) StartupManagedAuthority(stateDir string) (committedManagedStat
 	if err := m.RestoreCommittedManagedState(state); err != nil {
 		return state, fmt.Errorf("restore committed managed state: %w", err)
 	}
-	// R8A §1.7 (2026-11-17 residual audit): extend the committed marker for
-	// roles created since the marker was captured — add-only within one
-	// activation, same activation ID and generation.
-	if state.Managed && state.Marker != nil {
-		state, err = m.extendManagedMarkerForCurrentRoles(state)
+	lifecycle := managedRoleLifecycleRecord{Schema: managedRoleLifecycleSchema}
+	if stateDir != "" {
+		lifecycle, err = readManagedRoleLifecycle(stateDir)
 		if err != nil {
-			return state, fmt.Errorf("extend the managed marker: %w", err)
+			return state, fmt.Errorf("read managed role lifecycle: %w", err)
 		}
 	}
-	// R8B §2.8: the post-recovery descriptor is retained so the all-off
-	// startup drain's config re-render can re-verify the exact marker
-	// identity (CompleteStartupBypassDrain).
-	m.mu.Lock()
-	m.startupCommitted = state
-	m.mu.Unlock()
+	if len(lifecycle.Adds) > 0 && (!state.Managed || state.Marker == nil) {
+		return state, fmt.Errorf("staged role additions exist without a committed managed marker")
+	}
+	// A mode journal keeps startupCommitted unpublished until its target config
+	// has been proven and the journal has been durably removed. Without one, this
+	// is the current committed descriptor used by the post-replay config gate.
+	if !hasModeTransition {
+		m.mu.Lock()
+		m.startupCommitted = state
+		m.mu.Unlock()
+	}
 	if stateDir == "" {
 		return state, nil
 	}
-	if err := m.RegenerateAndVerifyLeshyConfig(state); err != nil {
-		return state, err
-	}
+	// Staged additions are enrolled only after ResumeManagedRoleRetirements has
+	// replayed with the route writer and RecoveryDriver installed. The early
+	// PrepareManagedRoleLifecycleStartup pass has already checked the staged
+	// record and exact TOML identity; changing the marker here would publish
+	// registration before retirement replay has completed.
 	return state, nil
+}
+
+// VerifyStartupLeshyConfig is the strict generated-config gate after lifecycle
+// replay and desired-intent preparation. All-off startup defers this call until
+// CompleteStartupBypassDrain has proved route/checkpoint cleanup.
+func (m *Manager) VerifyStartupLeshyConfig() error {
+	m.mu.Lock()
+	state := m.startupCommitted
+	pendingModeTransition := m.startupModeRecovery != nil
+	m.mu.Unlock()
+	if pendingModeTransition {
+		return fmt.Errorf("the mode transition config gate must finish through startup recovery")
+	}
+	return m.RegenerateAndVerifyLeshyConfig(state)
+}
+
+func (m *Manager) protectStartupBypassDrainCheckpoints(state committedManagedState) error {
+	m.mu.Lock()
+	stateDir := m.stateDir
+	selectedRoutes := m.selectedRoutes
+	roles := make([]string, 0, len(m.managedSelectedRoles))
+	for role, managed := range m.managedSelectedRoles {
+		if managed {
+			roles = append(roles, role)
+		}
+	}
+	m.mu.Unlock()
+	if stateDir == "" {
+		return nil
+	}
+	journal, exists, err := ReadProfileSwitchJournal(stateDir)
+	if err != nil {
+		return fmt.Errorf("read the all-off drain receipt before checkpoint restore: %w", err)
+	}
+	if !exists || journal.DrainReceipt == nil {
+		return nil
+	}
+	if !state.Managed || state.Marker == nil {
+		return fmt.Errorf("an all-off drain receipt exists without a committed managed marker")
+	}
+	if selectedRoutes == nil {
+		return fmt.Errorf("an all-off drain receipt exists without a selected-route checkpoint writer")
+	}
+	sort.Strings(roles)
+	if len(roles) == 0 {
+		return fmt.Errorf("an all-off drain receipt exists without marker-managed roles")
+	}
+	if journal.Phase == ProfileSwitchCheckpointCleanupPending {
+		if err := selectedRoutes.restoreBypassDrainCheckpointCleanupPlan(
+			context.Background(), journal, roles, state.Marker.ActivationID, state.Marker.ModeGeneration, true,
+		); err != nil {
+			return fmt.Errorf("restore the receipt-bound checkpoint cleanup plan before checkpoint restore: %w", err)
+		}
+		return nil
+	}
+	if err := selectedRoutes.protectBypassDrainReceiptCheckpoints(
+		journal, roles, state.Marker.ActivationID, state.Marker.ModeGeneration,
+	); err != nil {
+		return fmt.Errorf("protect the durable all-off checkpoint witnesses before restore: %w", err)
+	}
+	return nil
 }
 
 // RegenerateAndVerifyLeshyConfig is the fatal startup consistency gate
@@ -158,8 +251,33 @@ func (m *Manager) StartupManagedAuthority(stateDir string) (committedManagedStat
 // marker identity; for a local install every managed-only field must be
 // absent.
 func (m *Manager) RegenerateAndVerifyLeshyConfig(state committedManagedState) error {
-	if err := m.RegenerateLeshyConfig(); err != nil {
-		return err
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	return m.regenerateAndVerifyLeshyConfigPolicyLocked(state)
+}
+
+// regenerateAndVerifyLeshyConfigPolicyLocked keeps generation and read-back
+// verification in one policy transaction. Callers that already hold policyMu
+// use this method directly instead of recursively entering the public wrapper.
+func (m *Manager) regenerateAndVerifyLeshyConfigPolicyLocked(state committedManagedState) error {
+	return m.regenerateAndVerifyLeshyConfigWithDesiredSnapshotPolicyLocked(state, nil)
+}
+
+func (m *Manager) regenerateAndVerifyLeshyConfigWithDesiredSnapshotPolicyLocked(
+	state committedManagedState,
+	desiredOverride *PersistedDesiredState,
+) error {
+	var renderErr error
+	if desiredOverride == nil {
+		renderErr = m.regenerateLeshyConfigPolicyLocked()
+	} else {
+		if !desiredStateAllOff(*desiredOverride) {
+			return fmt.Errorf("graceful-stop Leshy render requires an all-off desired snapshot")
+		}
+		renderErr = m.regenerateLeshyConfigWithDesiredSnapshotPolicyLocked(*desiredOverride)
+	}
+	if renderErr != nil {
+		return renderErr
 	}
 	server, err := config.ReadLeshyServerStrict(m.leshyConfigFile())
 	if err != nil {
@@ -198,6 +316,63 @@ func (m *Manager) RegenerateAndVerifyLeshyConfig(state committedManagedState) er
 	if server.WriterLock != config.LeshyWriterLockPath() {
 		return fmt.Errorf("generated Leshy config writer lock %q does not match the platform writer lock %q",
 			server.WriterLock, config.LeshyWriterLockPath())
+	}
+	if desiredOverride != nil {
+		zones, err := config.ReadLeshyZones(m.leshyConfigFile())
+		if err != nil {
+			return fmt.Errorf("read back the generated Leshy zones: %w", err)
+		}
+		for _, zone := range zones {
+			if zone.Name == "bypass" {
+				return fmt.Errorf("the graceful-stop Leshy config still contains the synthetic bypass zone")
+			}
+		}
+	}
+	return nil
+}
+
+// regenerateLeshyConfigForGracefulStop keeps the current desired/default state
+// durable while rendering an all-off, direct-only Leshy config for an ordinary
+// service stop. Restart-marker shutdown deliberately uses ShutdownProduct and
+// does not enter this path.
+func (m *Manager) regenerateLeshyConfigForGracefulStop() error {
+	m.mu.Lock()
+	managedInMemory := m.managedSocket != ""
+	m.mu.Unlock()
+	if !managedInMemory {
+		return nil
+	}
+
+	state, err := m.LoadCommittedManagedState()
+	if err != nil {
+		return fmt.Errorf("load committed mode before graceful-stop Leshy render: %w", err)
+	}
+	if !state.Managed || state.Marker == nil {
+		return fmt.Errorf("in-memory managed mode has no committed managed descriptor during graceful stop")
+	}
+
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	m.mu.Lock()
+	var desired PersistedDesiredState
+	if m.desiredRenderSnapshot != nil {
+		desired = clonePersistedDesiredState(*m.desiredRenderSnapshot)
+	} else {
+		desired = m.previousDesiredLocked()
+	}
+	if desired.Roles == nil {
+		desired.Roles = make(map[string]bool, len(m.roles))
+	}
+	for role := range m.roles {
+		desired.Roles[role] = false
+	}
+	for role := range desired.Roles {
+		desired.Roles[role] = false
+	}
+	m.mu.Unlock()
+
+	if err := m.regenerateAndVerifyLeshyConfigWithDesiredSnapshotPolicyLocked(state, &desired); err != nil {
+		return fmt.Errorf("render and verify all-off Leshy config for graceful stop: %w", err)
 	}
 	return nil
 }
@@ -261,6 +436,15 @@ func (m *Manager) ValidateStartupDesiredPolicy(desired PersistedDesiredState) er
 		if _, ok := m.roles[bypass]; !ok {
 			return fmt.Errorf("the committed bypass owner %q is not a loaded role", bypass)
 		}
+		// R8A §1.3: the persisted owner must carry the same stable managed
+		// route identity required by a live SetBypassMode request. Validate it
+		// before all-off dormancy handling as startup still renders the committed
+		// bypass policy before the effective runtime mode can be drained.
+		if m.managedSocket != "" {
+			if err := m.validateManagedRouteIdentityLocked(bypass); err != nil {
+				return fmt.Errorf("the committed bypass owner %q has invalid managed route identity: %w", bypass, err)
+			}
+		}
 		if !allOff {
 			if !memberSet[bypass] {
 				return fmt.Errorf(
@@ -303,27 +487,102 @@ func (m *Manager) PrepareStartupRoutingIntent(desired PersistedDesiredState) err
 	m.policyMu.Lock()
 	defer m.policyMu.Unlock()
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	snapshot := clonePersistedDesiredState(desired)
+	m.desiredRenderSnapshot = &snapshot
 
-	allOff := true
-	for _, on := range desired.Roles {
-		if on {
-			allOff = false
-			break
+	allOff := desiredStateAllOff(desired)
+	if !allOff {
+		m.mu.Unlock()
+		return nil
+	}
+	strictOwner := m.bypassMode
+	if strictOwner == "" {
+		strictOwner = config.BypassDirect
+	}
+	profile := desired.ActiveProfile
+	if profile == "" {
+		profile = "default"
+	}
+	defaults := make(map[string]string, len(m.profileDefaults)+1)
+	for name, mode := range m.profileDefaults {
+		defaults[name] = mode
+	}
+	owner := defaults[profile]
+	configDir := m.configDir
+	m.mu.Unlock()
+
+	// Older installations may have only bypass.conf as their default-route
+	// preference. Migrate that value before all-off startup makes the effective
+	// runtime owner direct; an existing profile preference always wins.
+	if owner == "" && strictOwner != config.BypassDirect {
+		if configDir == "" {
+			return fmt.Errorf("cannot preserve legacy default-route owner %q without a configuration directory", strictOwner)
+		}
+		owner = strictOwner
+		defaults[profile] = owner
+		if err := config.WriteProfileDefaults(configDir, config.ProfileDefaults{
+			Schema: config.ProfileDefaultsSchema, Profiles: defaults,
+		}); err != nil {
+			return fmt.Errorf("persist the legacy default-route preference for profile %q: %w", profile, err)
 		}
 	}
-	if !allOff {
-		return nil
+	if owner == "" {
+		owner = config.BypassDirect
 	}
-	owner := m.bypassMode
-	if owner == "" || owner == config.BypassDirect {
-		return nil
-	}
+
+	m.mu.Lock()
+	m.profileDefaults = defaults
 	m.configuredBypassOwner = owner
+	m.startupBypassDrainOwner = ""
 	m.bypassMode = config.BypassDirect
-	m.startupBypassDrainOwner = owner
-	m.desiredStateStatus = fmt.Sprintf(
-		"all-off; the configured default-route owner %q stays dormant (bypass.conf unchanged)", owner)
+	// The effective decision was derived from this validated desired snapshot.
+	// Keep it loaded so captureLeshyRenderPolicyLocked cannot replace it by
+	// rereading the dormant configured owner from bypass.conf.
+	m.bypassModeLoaded = true
+	if strictOwner != config.BypassDirect {
+		m.startupBypassDrainOwner = strictOwner
+	}
+	if owner != config.BypassDirect {
+		m.desiredStateStatus = fmt.Sprintf(
+			"all-off; the configured default-route owner %q stays dormant (bypass.conf unchanged)", owner)
+	} else {
+		m.desiredStateStatus = "all-off; the effective default route is direct"
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) rebindStartupDrainReceiptTransition(
+	journal ProfileSwitchJournal,
+	owner string,
+	activationID string,
+	modeGeneration uint64,
+) error {
+	if err := validateDisconnectAllDrainReceiptBinding(journal, owner, activationID, modeGeneration); err != nil {
+		return err
+	}
+	hold := journal.DrainReceipt.Hold
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.managedActivationID != activationID || m.modeGeneration != modeGeneration {
+		return fmt.Errorf("the managed activation changed before rebinding the all-off deny-only hold")
+	}
+	current := m.bypassTransition
+	if current.Active {
+		if current.OperationID != hold.OperationID && current.OperationID != hold.OriginOperationID {
+			return fmt.Errorf("the live all-off transition is unrelated to the checked drain receipt")
+		}
+		if (current.From != "" && current.From != hold.SourceRole) ||
+			(current.To != "" && current.To != config.BypassDirect) ||
+			(current.ActivationID != "" && current.ActivationID != activationID) {
+			return fmt.Errorf("the live all-off transition identity conflicts with the checked drain receipt")
+		}
+	}
+	m.bypassTransition = bypassTransition{
+		Active: true, From: hold.SourceRole, To: config.BypassDirect,
+		OperationID: journal.ID, ActivationID: activationID,
+	}
+	m.bumpLocked()
 	return nil
 }
 
@@ -331,16 +590,23 @@ func (m *Manager) PrepareStartupRoutingIntent(desired PersistedDesiredState) err
 // bypass evidence before the route-authority reconciler starts (R8B §2.8:
 // "restored bypass row/park in all-off → drained before route-authority
 // Ready"). It needs only the selected-route writer — no process starts, no
-// role enables. Every managed role's bypass-zone evidence drains (a crash
-// can leave handover leftovers on any source role), the generated config is
-// re-rendered from the effective-direct policy, re-verified against the
-// committed marker and reloaded, and the pending-handover
-// classification/quarantine from the checkpoint restore is cleared: the
-// drain resolved it.
+// role enables. A retained handover journal supplies exact source/target/park
+// identities even when a checkpoint row disappeared. The drain proves fresh
+// kernel absence, rewrites and reads back checkpoints, durably records the
+// all-off outcome, then removes the journal. Only after the effective-direct
+// config is re-rendered and reloaded does startup clear the bypass fence.
 func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 	m.mu.Lock()
 	owner := m.startupBypassDrainOwner
-	committedManaged := m.startupCommitted.Managed
+	committed := m.startupCommitted
+	pendingMode := m.startupModeRecovery
+	allOff := m.desiredRenderSnapshot != nil && desiredStateAllOff(*m.desiredRenderSnapshot)
+	if pendingMode != nil {
+		committed = pendingMode.current
+	}
+	committedManaged := committed.Managed
+	activationID := m.managedActivationID
+	modeGeneration := m.modeGeneration
 	managed := make([]string, 0, len(m.managedSelectedRoles))
 	for name, on := range m.managedSelectedRoles {
 		if on {
@@ -349,7 +615,24 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 	if owner == "" {
-		return nil
+		if !allOff {
+			return nil
+		}
+		// With no dormant bypass owner there is no route drain to perform, but
+		// the all-off runtime policy still needs its post-intent config gate.
+		return m.CompleteStartupModeTransition()
+	}
+	keepDrainReceiptTransition := false
+	var retainedDrainReceipt *BypassDrainReceipt
+	retainedJournalID := ""
+	pendingStopJournalDir := ""
+	pendingStopJournalID := ""
+	pendingStopRequestID := ""
+	if !committedManaged {
+		return fmt.Errorf("local all-off startup remains fenced: the local Leshy bypass-route owner has no durable teardown proof")
+	}
+	if m.selectedRoutes == nil {
+		return fmt.Errorf("managed all-off startup has no selected-route manager")
 	}
 	sort.Strings(managed)
 
@@ -358,9 +641,66 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 	// generated config still carries the dormant owner's zone and must be
 	// re-rendered below.
 	if committedManaged && m.selectedRoutes != nil {
+		journalDir, err := m.selectedRoutes.handoverJournalDir()
+		if err != nil {
+			return fmt.Errorf("load the durable bypass handover for the all-off drain: %w", err)
+		}
+		journal, journalExists, err := ReadProfileSwitchJournal(journalDir)
+		if err != nil {
+			return fmt.Errorf("load the durable bypass handover for the all-off drain: %w", err)
+		}
+		if journalExists && isDirectOwnerConnectRoleJournal(journal) {
+			return m.completeStartupDirectOwnerConnectRoleRollback(
+				ctx, journal, managed, owner, activationID, modeGeneration,
+			)
+		}
+		hasDrainReceipt := journalExists && journal.DrainReceipt != nil
+		hasHandoverJournal := journalExists && (journal.BypassHandover != nil || hasDrainReceipt)
+		matchingStopRequest := false
+		if journalExists && !hasHandoverJournal {
+			if err := m.validateStartupAllOffStopRequestJournal(ctx, journal, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("all-off startup cannot resume the pending durable profile operation: %w", err)
+			}
+			matchingStopRequest = true
+			pendingStopJournalDir = journalDir
+			pendingStopJournalID = journal.ID
+			pendingStopRequestID = journal.StopRequest.ID
+		}
+		if !journalExists || matchingStopRequest {
+			if err := m.selectedRoutes.ensureStartupAllOffCheckpointInventory(ctx, managed, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("establish the complete all-off route checkpoint inventory: %w", err)
+			}
+			if err := m.selectedRoutes.verifyStartupAllOffBypassAbsence(ctx, managed, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("prove there is no unjournaled all-off bypass ownership before startup drain: %w", err)
+			}
+		}
+		if journalExists && journal.Phase == ProfileSwitchCheckpointCleanupPending {
+			return m.completeStartupBypassDrainCheckpointCleanup(ctx, journalDir, journal, managed, owner, activationID, modeGeneration)
+		}
+		if hasDrainReceipt {
+			if err := validateDisconnectAllDrainReceiptBinding(journal, owner, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("validate the durable all-off bypass drain receipt binding: %w", err)
+			}
+			if err := m.selectedRoutes.verifyBypassDrainReceipt(ctx, journal, managed, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("verify the durable all-off bypass drain receipt: %w", err)
+			}
+		} else if hasHandoverJournal && journal.BypassHandover.Outcome != BypassHandoverOutcomeDrainedAllOff {
+			drained, err := m.selectedRoutes.DrainBypassHandoverForAllOff(ctx)
+			if err != nil {
+				return fmt.Errorf("drain the exact source, target and park identities for all-off startup: %w", err)
+			}
+			if !drained {
+				return fmt.Errorf("the durable bypass handover disappeared during the all-off drain")
+			}
+		}
+
 		var errs []error
 		for _, name := range managed {
+			if hasDrainReceipt {
+				break
+			}
 			if len(m.selectedRoutes.RegistrySnapshot(name)) == 0 {
+				m.selectedRoutes.CompleteStartupDrain(name)
 				continue
 			}
 			if err := m.selectedRoutes.FlushBypassOwner(ctx, name); err != nil {
@@ -378,30 +718,290 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 		if err := errors.Join(errs...); err != nil {
 			return err
 		}
+		if !hasDrainReceipt {
+			for _, name := range managed {
+				if err := m.selectedRoutes.persistAllOffBypassCheckpoint(name); err != nil {
+					return fmt.Errorf("prove the all-off bypass checkpoint for %q: %w", name, err)
+				}
+			}
+		}
+		if hasHandoverJournal {
+			if err := m.selectedRoutes.ensureStartupAllOffCheckpointInventory(ctx, managed, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("establish the complete all-off route checkpoint inventory after handover drain: %w", err)
+			}
+			if hasDrainReceipt {
+				if err := validateDisconnectAllDrainReceiptBinding(journal, owner, activationID, modeGeneration); err != nil {
+					return fmt.Errorf("validate the all-off bypass drain receipt binding after inventory restore: %w", err)
+				}
+				if err := m.selectedRoutes.verifyBypassDrainReceipt(ctx, journal, managed, activationID, modeGeneration); err != nil {
+					return fmt.Errorf("re-prove the all-off bypass drain receipt: %w", err)
+				}
+			} else {
+				if err := m.selectedRoutes.verifyBypassHandoverDrained(ctx, *journal.BypassHandover); err != nil {
+					return fmt.Errorf("prove the exact all-off bypass rows absent: %w", err)
+				}
+				if err := m.selectedRoutes.verifyStartupAllOffBypassAbsence(ctx, managed, activationID, modeGeneration); err != nil {
+					return fmt.Errorf("prove full all-off route inventory before drain completion: %w", err)
+				}
+				if err := m.selectedRoutes.completeBypassHandoverAllOff(journalDir, journal.ID); err != nil {
+					return fmt.Errorf("durably record the all-off bypass drain: %w", err)
+				}
+				if journal.StopRequest != nil {
+					journal, err = m.selectedRoutes.persistBypassDrainReceipt(ctx, journalDir, journal.ID, managed, activationID, modeGeneration)
+					if err != nil {
+						return fmt.Errorf("preserve the durable all-off bypass drain receipt: %w", err)
+					}
+					hasDrainReceipt = true
+				}
+			}
+		}
+		if !hasHandoverJournal {
+			if err := m.selectedRoutes.verifyStartupAllOffBypassAbsence(ctx, managed, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("prove the unjournaled all-off bypass rows absent: %w", err)
+			}
+		}
+		keepDrainReceiptTransition = hasDrainReceipt && journal.StopRequest != nil
+		if keepDrainReceiptTransition {
+			fresh, freshExists, freshErr := ReadProfileSwitchJournal(journalDir)
+			if freshErr != nil {
+				return fmt.Errorf("re-read the all-off successor before rebinding its deny-only hold: %w", freshErr)
+			}
+			if !freshExists || fresh.ID != journal.ID || fresh.StopRequest == nil ||
+				fresh.StopRequest.ID != journal.StopRequest.ID || fresh.DrainReceipt == nil {
+				return fmt.Errorf("the all-off successor changed before its deny-only hold could be rebound")
+			}
+			if err := validateDisconnectAllDrainReceiptBinding(fresh, owner, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("validate the all-off successor before rebinding its deny-only hold: %w", err)
+			}
+			if err := m.selectedRoutes.verifyBypassDrainReceipt(ctx, fresh, managed, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("re-prove the all-off successor before rebinding its deny-only hold: %w", err)
+			}
+			if err := m.rebindStartupDrainReceiptTransition(fresh, owner, activationID, modeGeneration); err != nil {
+				return fmt.Errorf("rebind the all-off transition to the checked successor receipt: %w", err)
+			}
+			receipt := *fresh.DrainReceipt
+			retainedDrainReceipt = &receipt
+			retainedJournalID = fresh.ID
+		}
 	}
 
-	// Re-render the generated config from the effective-direct policy and
-	// re-verify the committed marker identity: a generated config that still
-	// carries the dormant owner's synthetic zone would resurrect the
-	// catch-all on the next Leshy reload. The reload applies the new file to
-	// a Leshy that may already run (transient restart).
-	if err := m.RegenerateAndVerifyLeshyConfig(m.startupCommitted); err != nil {
-		return fmt.Errorf("re-render the generated config after the all-off drain: %w", err)
+	// The mode recovery finalizer, when present, publishes only its already
+	// digest-checked config after these route/checkpoint proofs. Otherwise write
+	// the all-off effective-direct config now.
+	if err := m.CompleteStartupModeTransition(); err != nil {
+		return fmt.Errorf("verify the generated config after the all-off drain: %w", err)
 	}
-	if err := m.reloadLeshy(ctx); err != nil {
+	if err := m.reloadLeshyForStartupAllOff(ctx); err != nil {
 		return fmt.Errorf("reload the router after the all-off drain: %w", err)
 	}
+	if committedManaged && m.selectedRoutes != nil {
+		journalDir, err := m.selectedRoutes.handoverJournalDir()
+		if err != nil {
+			return fmt.Errorf("resolve the completed all-off bypass journal: %w", err)
+		}
+		journal, exists, err := ReadProfileSwitchJournal(journalDir)
+		if err != nil {
+			return fmt.Errorf("re-read the completed all-off bypass journal: %w", err)
+		}
+		if exists && journal.BypassHandover != nil && journal.StopRequest == nil {
+			if journal.BypassHandover.Outcome != BypassHandoverOutcomeDrainedAllOff {
+				return fmt.Errorf("the bypass handover has no durable all-off outcome")
+			}
+			if err := RemoveProfileSwitchJournal(journalDir); err != nil {
+				return fmt.Errorf("remove the completed all-off bypass journal: %w", err)
+			}
+			if err := m.selectedRoutes.ReleaseBypassHandoverFences(journal.ID); err != nil {
+				return fmt.Errorf("release the completed all-off route fences: %w", err)
+			}
+		}
+	}
+	if pendingStopJournalID != "" {
+		if err := m.completeStartupAllOffStopRequest(
+			ctx, pendingStopJournalDir, pendingStopJournalID, pendingStopRequestID,
+			managed, owner, activationID, modeGeneration,
+		); err != nil {
+			return fmt.Errorf("complete the original all-off DisconnectAll request: %w", err)
+		}
+	}
 
-	// The drain resolved every pending-handover classification the checkpoint
-	// restore made: clear the fence and the quarantine so the initial
-	// authority proof starts clean.
+	// The drain resolved the startup bypass classification and clears its
+	// admission fence. It must not clear unrelated policy rollback blockers;
+	// those have independent proof owners.
 	m.mu.Lock()
 	m.bypassRecoveryOwners = nil
-	m.bypassTransition = bypassTransition{}
+	if keepDrainReceiptTransition {
+		if retainedDrainReceipt == nil {
+			m.mu.Unlock()
+			return fmt.Errorf("the retained all-off bypass receipt disappeared before startup completion")
+		}
+		hold := retainedDrainReceipt.Hold
+		expected := bypassTransition{
+			Active: true, From: hold.SourceRole, To: config.BypassDirect,
+			OperationID: retainedJournalID, ActivationID: hold.ActivationID,
+		}
+		if m.bypassTransition != expected {
+			m.mu.Unlock()
+			return fmt.Errorf("the all-off transition changed after its receipt-authorized Leshy reload")
+		}
+	} else {
+		m.clearBypassTransitionLocked()
+	}
 	m.startupBypassDrainOwner = ""
-	m.clearPolicyAuthorityAfterProofLocked()
 	m.bumpLocked()
 	m.mu.Unlock()
+	return nil
+}
+
+// validateStartupAllOffStopRequestJournal recognizes only the durable
+// DisconnectAll transaction already restored by LoadPendingStopRequest. Its
+// early all-off route proof may proceed without a bypass handover only when the
+// journal identity is still the accepted request and the durable target is
+// exactly the all-off state. This does not consume or rewrite the journal; the
+// normal DisconnectAll handler completes the request after startup proof.
+func (m *Manager) validateStartupAllOffStopRequestJournal(
+	ctx context.Context,
+	journal ProfileSwitchJournal,
+	activationID string,
+	modeGeneration uint64,
+) error {
+	if journal.Operation != ProfileSwitchOperation || journal.Intent != ProfileSwitchIntentDisconnectAll ||
+		journal.Phase != ProfileSwitchBypassInProgress || journal.StopRequest == nil {
+		return fmt.Errorf("journal is not an in-progress DisconnectAll with a pending stop request")
+	}
+	request := journal.StopRequest
+	if request.Intent != "all_off" || request.SwitchID != journal.ID ||
+		request.ActivationID != activationID || request.ModeGeneration != modeGeneration {
+		return fmt.Errorf("stop request does not match the journal's switch, activation, mode generation, and all-off intent")
+	}
+	pending, _ := m.PendingStopRequestSnapshot()
+	if pending == nil || pending.ID != request.ID || pending.SwitchID != request.SwitchID ||
+		pending.ActivationID != request.ActivationID || pending.ModeGeneration != request.ModeGeneration ||
+		pending.Intent != request.Intent {
+		return fmt.Errorf("stop request is not the request restored by startup")
+	}
+	if !desiredStateAllOff(journal.TargetDesired) {
+		return fmt.Errorf("DisconnectAll target desired state enables a role")
+	}
+	m.mu.Lock()
+	store := m.desiredStore
+	m.mu.Unlock()
+	if store == nil {
+		return fmt.Errorf("DisconnectAll stop request has no durable desired-state store")
+	}
+	durable, err := store.Load(ctx)
+	if err != nil {
+		return fmt.Errorf("load the durable DisconnectAll target: %w", err)
+	}
+	if !persistedDesiredStatesEqual(durable, journal.TargetDesired) {
+		return fmt.Errorf("durable desired state does not match the DisconnectAll journal target")
+	}
+	return nil
+}
+
+// completeStartupAllOffStopRequest finishes the already accepted StopRequest
+// in its original journal. This path is valid only after the startup drain and
+// Leshy reload have independently proven all-off; it never manufactures a
+// route-handover receipt for an operation with no route handover.
+func (m *Manager) completeStartupAllOffStopRequest(
+	ctx context.Context,
+	journalDir string,
+	journalID string,
+	stopRequestID string,
+	managedRoles []string,
+	owner string,
+	activationID string,
+	modeGeneration uint64,
+) error {
+	if journalDir == "" || journalID == "" || stopRequestID == "" || m.selectedRoutes == nil {
+		return fmt.Errorf("the pending StopRequest finalizer lacks its durable journal or selected-route proof owner")
+	}
+	journal, exists, err := ReadProfileSwitchJournal(journalDir)
+	if err != nil {
+		return fmt.Errorf("re-read the pending StopRequest journal: %w", err)
+	}
+	if !exists || journal.ID != journalID || journal.StopRequest == nil || journal.StopRequest.ID != stopRequestID ||
+		journal.BypassHandover != nil || journal.DrainReceipt != nil {
+		return fmt.Errorf("the original StopRequest journal changed before its all-off proof completed")
+	}
+	if err := m.validateStartupAllOffStopRequestJournal(ctx, journal, activationID, modeGeneration); err != nil {
+		return fmt.Errorf("revalidate the original StopRequest and durable target: %w", err)
+	}
+	configuredOwner, err := config.ReadBypassModeStrict(m.bypassPath())
+	if err != nil || configuredOwner != owner {
+		return fmt.Errorf("the configured bypass owner changed during pending StopRequest recovery")
+	}
+	if err := m.selectedRoutes.ensureStartupAllOffCheckpointInventory(ctx, managedRoles, activationID, modeGeneration); err != nil {
+		return fmt.Errorf("re-prove the complete all-off checkpoint inventory: %w", err)
+	}
+	if err := m.selectedRoutes.verifyStartupAllOffBypassAbsence(ctx, managedRoles, activationID, modeGeneration); err != nil {
+		return fmt.Errorf("re-prove all-off selected-route absence after Leshy reload: %w", err)
+	}
+
+	m.mu.Lock()
+	names := m.namesLocked()
+	request := m.pendingStopRequest
+	if request == nil || request.ID != stopRequestID || request.SwitchID != journalID ||
+		request.ActivationID != activationID || request.ModeGeneration != modeGeneration || request.Intent != "all_off" {
+		m.mu.Unlock()
+		return fmt.Errorf("the in-memory StopRequest no longer matches the durable journal")
+	}
+	if m.bypassTransition.Active && m.bypassTransition.OperationID != journalID {
+		m.mu.Unlock()
+		return fmt.Errorf("an unrelated bypass transition blocks StopRequest completion")
+	}
+	if m.compositionTransition.Active && m.compositionTransition.ID != journalID {
+		m.mu.Unlock()
+		return fmt.Errorf("an unrelated composition transition blocks StopRequest completion")
+	}
+	if len(m.bypassRecoveryOwners) != 0 || len(m.bypassHandoverBlockers) != 0 {
+		m.mu.Unlock()
+		return fmt.Errorf("another bypass recovery owner or handover blocker remains")
+	}
+	m.mu.Unlock()
+	if err := m.verifyRolesReleased(ctx, names); err != nil {
+		return fmt.Errorf("verify all role processes and owned endpoint/park resources are stopped: %w", err)
+	}
+	snapshot := m.Snapshot()
+	if len(snapshot.Roles) != len(names) {
+		return fmt.Errorf("the all-off role snapshot does not match the loaded role inventory")
+	}
+	for _, role := range snapshot.Roles {
+		if role.DesiredEnabled || role.State != "Stopped" || role.PID != 0 {
+			return fmt.Errorf("role %q is not proven stopped before StopRequest completion (state=%s pid=%d desired=%t)",
+				role.ID, role.State, role.PID, role.DesiredEnabled)
+		}
+	}
+
+	journal, exists, err = ReadProfileSwitchJournal(journalDir)
+	if err != nil {
+		return fmt.Errorf("final read of the original StopRequest journal: %w", err)
+	}
+	if !exists || journal.ID != journalID || journal.StopRequest == nil || journal.StopRequest.ID != stopRequestID ||
+		journal.BypassHandover != nil || journal.DrainReceipt != nil {
+		return fmt.Errorf("the original StopRequest journal changed during final all-off verification")
+	}
+	if err := m.validateStartupAllOffStopRequestJournal(ctx, journal, activationID, modeGeneration); err != nil {
+		return fmt.Errorf("final validation of the original StopRequest failed: %w", err)
+	}
+	if err := RemoveProfileSwitchJournal(journalDir); err != nil {
+		return fmt.Errorf("durably remove the completed original StopRequest journal: %w", err)
+	}
+	if err := m.selectedRoutes.ReleaseBypassHandoverFences(journalID); err != nil {
+		return fmt.Errorf("release only the original StopRequest route fence: %w", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pendingStopRequest == nil || m.pendingStopRequest.ID != stopRequestID || m.pendingStopRequest.SwitchID != journalID {
+		return fmt.Errorf("the in-memory StopRequest changed after its durable journal was removed")
+	}
+	m.clearPendingStopRequestLocked()
+	if m.bypassTransition.Active && m.bypassTransition.OperationID == journalID {
+		m.clearBypassTransitionLocked()
+	}
+	if m.compositionTransition.Active && m.compositionTransition.ID == journalID {
+		m.clearCompositionTransitionLocked(journalID)
+	}
 	return nil
 }
 
@@ -432,9 +1032,7 @@ func (m *Manager) extendManagedMarkerForCurrentRolesPolicyLocked(
 	state committedManagedState,
 ) (committedManagedState, error) {
 	m.mu.Lock()
-	// Collect the canonical zone set of current loaded roles that can own
-	// selected traffic.
-	currentZones := make(map[string]string, len(m.roles)) // zone → role
+	roleZones := make(map[string]string, len(m.roles))
 	for name, r := range m.roles {
 		if r.cfg == nil {
 			continue
@@ -443,29 +1041,55 @@ func (m *Manager) extendManagedMarkerForCurrentRolesPolicyLocked(
 		if zone == "" {
 			continue
 		}
-		currentZones[zone] = name
+		roleZones[name] = zone
 	}
 	m.mu.Unlock()
+	return m.extendManagedMarkerForRoleZonesPolicyLocked(state, roleZones)
+}
 
-	missing := make([]string, 0)
+func (m *Manager) extendManagedMarkerForRoleZones(
+	state committedManagedState,
+	roleZones map[string]string,
+) (committedManagedState, error) {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	return m.extendManagedMarkerForRoleZonesPolicyLocked(state, roleZones)
+}
+
+// extendManagedMarkerForRoleZonesPolicyLocked extends only the explicitly
+// authorized role-zone identities. The caller holds policyMu.
+func (m *Manager) extendManagedMarkerForRoleZonesPolicyLocked(
+	state committedManagedState,
+	roleZones map[string]string,
+) (committedManagedState, error) {
+	if !state.Managed || state.Marker == nil {
+		return state, fmt.Errorf("cannot extend a missing managed marker")
+	}
+	zoneOwners := make(map[string]string, len(roleZones))
+	for role, zone := range roleZones {
+		if role == "" || zone == "" {
+			return state, fmt.Errorf("role-zone extension contains an empty identity")
+		}
+		if previous := zoneOwners[zone]; previous != "" && previous != role {
+			return state, fmt.Errorf("managed zone %q is claimed by roles %q and %q", zone, previous, role)
+		}
+		zoneOwners[zone] = role
+	}
+
+	missing := make([]string, 0, len(roleZones))
 	markerZones := make(map[string]bool, len(state.Marker.ManagedZones))
 	for _, zone := range state.Marker.ManagedZones {
 		markerZones[zone] = true
 	}
-	for zone := range currentZones {
+	for _, zone := range roleZones {
 		if !markerZones[zone] {
 			missing = append(missing, zone)
 		}
 	}
 	if len(missing) == 0 {
-		return state, nil // no extension needed
+		return state, nil
 	}
 	sort.Strings(missing)
-
-	// Acquire the writer lock and re-read the marker: prove the activation
-	// and generation are unchanged, then durably write the union.
-	m.policyMu.Lock()
-	defer m.policyMu.Unlock()
 
 	m.mu.Lock()
 	if m.managedActivationID != state.Marker.ActivationID || m.modeGeneration != state.Marker.ModeGeneration {
@@ -489,6 +1113,14 @@ func (m *Manager) extendManagedMarkerForCurrentRolesPolicyLocked(
 	}
 	if reread.ModeGeneration != state.Marker.ModeGeneration || reread.ActivationID != state.Marker.ActivationID {
 		return state, fmt.Errorf("the extended marker does not match the committed activation/generation")
+	}
+	if len(reread.ManagedZones) != len(extended) {
+		return state, fmt.Errorf("the extended marker does not contain the requested canonical zone set")
+	}
+	for index, zone := range extended {
+		if reread.ManagedZones[index] != zone {
+			return state, fmt.Errorf("the extended marker does not contain the requested canonical zone set")
+		}
 	}
 
 	// Update the committed state to carry the extended zone list.

@@ -26,6 +26,9 @@ Item {
     property var connectedRoleIds: []
     // The confirmed preference: "direct" or the name of a role.
     property string mode: "direct"
+    // A per-profile drawer can render this same control beside the main active
+    // profile row, so its AT-SPI label must identify the selected profile.
+    property string comboAccessibleName: "Маршрут по умолчанию"
     property string comboObjectName: "defaultRouteCombo"
     property string reasonObjectName: "defaultRouteReason"
 
@@ -148,7 +151,7 @@ Item {
             KComboBox {
                 id: combo
                 objectName: root.comboObjectName
-                accessibleName: "Маршрут по умолчанию"
+                accessibleName: root.comboAccessibleName
                 Layout.preferredWidth: 132
                 model: root.options
                 enabled: root.mutationAllowed

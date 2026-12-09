@@ -58,6 +58,7 @@ func TestDesiredStateSurvivesProductShutdownAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, first, dir)
 	first.SetDesiredStateStore(store)
 	if err := first.ConnectRole(context.Background(), "one"); err != nil {
 		t.Fatal(err)
@@ -78,6 +79,7 @@ func TestDesiredStateSurvivesProductShutdownAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, second, dir)
 	second.SetDesiredStateStore(store)
 	if err := second.RestoreDesiredState(context.Background(), persisted); err != nil {
 		t.Fatal(err)
@@ -108,6 +110,7 @@ func TestDesiredStateSurvivesProductShutdownAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	isolateManagerRuntime(t, third, dir)
 	third.SetDesiredStateStore(store)
 	if err := third.RestoreDesiredState(context.Background(), disabled); err != nil {
 		t.Fatal(err)

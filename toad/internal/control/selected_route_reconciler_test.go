@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/smollgreymouse/kikimora/toad/internal/core"
+	"github.com/smollgreymouse/kikimora/toad/internal/leshy"
 	"github.com/smollgreymouse/kikimora/toad/internal/netstate"
 	"github.com/smollgreymouse/kikimora/toad/internal/platform"
 	"github.com/smollgreymouse/kikimora/toad/internal/routing"
@@ -410,6 +411,9 @@ func TestActiveDriftRepairsThroughPendingCheckpoint(t *testing.T) {
 // the conflict still present keeps the quarantine.
 func TestForeignRowQuarantinesFromAudit(t *testing.T) {
 	h := newReconcilerHarness(t, "primary")
+	h.sr.roleRuntime = func(string) (core.RoleRuntime, bool) {
+		return readyRuntime("primary", true, false), true
+	}
 	entry := seedActive(t, h, "203.0.113.10/32", 5)
 
 	// A foreign row occupies the prefix.
@@ -432,26 +436,26 @@ func TestForeignRowQuarantinesFromAudit(t *testing.T) {
 		t.Fatal("the quarantine must freeze the role")
 	}
 
-	// The conflict remains: the retry keeps the quarantine with zero
+	// The conflict remains: read-only retry proof refuses with zero
 	// destructive mutation.
-	if err := h.sr.retryQuarantinedRole(context.Background(), "primary"); err == nil {
+	if _, err := h.sr.retryQuarantinedRole(context.Background(), "primary"); err == nil {
 		t.Fatal("a retry while the conflict remains must be refused")
 	}
 	if !h.sr.roleState("primary").integrityQuarantined {
 		t.Fatal("the quarantine must persist while the conflict remains")
 	}
 
-	// The conflict is gone: the retry clears the quarantine (frozen) and
-	// requests the managed recovery.
+	// The conflict is gone: the retry returns an exact read-only proof but
+	// leaves quarantine/freeze for Manager's accepted managed recovery.
 	h.obs.setRows(entry.Prefix, []routing.SelectedKernelRow{{
 		Kind:  routing.SelectedKernelRoute,
 		Route: entry.Desired,
 	}})
-	if err := h.sr.retryQuarantinedRole(context.Background(), "primary"); err != nil {
-		t.Fatalf("the retry must clear a resolved quarantine: %v", err)
+	if _, err := h.sr.retryQuarantinedRole(context.Background(), "primary"); err != nil {
+		t.Fatalf("the retry must prove a resolved quarantine: %v", err)
 	}
-	if h.sr.roleState("primary").integrityQuarantined {
-		t.Fatal("the quarantine must clear after the conflict is gone")
+	if !h.sr.roleState("primary").integrityQuarantined {
+		t.Fatal("the read-only proof must leave quarantine until recovery is accepted")
 	}
 	if !h.sr.roleState("primary").frozen {
 		t.Fatal("the role must stay frozen until the recovery owns the Unfreeze")
@@ -707,4 +711,563 @@ func TestObserverLossClosesAuthority(t *testing.T) {
 	if !h.sr.authorityReady.Load() {
 		t.Fatal("a successful re-proof must reopen the gate")
 	}
+}
+
+func startupRestoreRuntime(entry routing.SelectedRoute) core.RoleRuntime {
+	runtime := readyRuntime(entry.Zone, true, false)
+	runtime.State = core.RoleReady
+	runtime.ValidatedEpoch = 1
+	runtime.ToadGeneration = entry.ToadGeneration
+	runtime.Toad = toadctl.Snapshot{
+		Generation:    entry.ToadGeneration,
+		State:         "ready",
+		InterfaceName: entry.Interface,
+		IfIndex:       entry.Desired.IfIndex,
+		RouteReady:    true,
+	}
+	runtime.Publication = leshy.PublicationState{
+		Published:  true,
+		Zone:       entry.Zone,
+		Interface:  entry.Interface,
+		Generation: 2,
+		Families:   runtime.Validation.Families,
+	}
+	return runtime
+}
+
+func prepareStartupRestoreForTest(t *testing.T, h *reconcilerHarness, checkpointRouteGeneration uint64) {
+	t.Helper()
+	fence, ok := h.sr.activationFenceFor("primary")
+	if !ok {
+		t.Fatal("the test role must have a committed activation fence")
+	}
+	h.sr.mu.Lock()
+	state := h.sr.roleState("primary")
+	state.routeGeneration = checkpointRouteGeneration + 1
+	state.frozen = true
+	state.restorePending = true
+	state.startupFence = fence
+	state.startupRouteGeneration = state.routeGeneration
+	state.startupFenceSet = true
+	h.sr.mu.Unlock()
+}
+
+func TestFullInvalidationReverifiesRestoredRoutesBeforeOpeningStartupGate(t *testing.T) {
+	h := newReconcilerHarness(t, "primary")
+	entry := seedActive(t, h, "203.0.113.10/32", 5)
+	runtime := startupRestoreRuntime(entry)
+	h.sr.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+		return runtime, role == "primary"
+	}
+	prepareStartupRestoreForTest(t, h, entry.RouteGeneration)
+	h.sr.SetRouteAuthorityReady()
+
+	intent := LeshyRouteIntent{Zone: entry.Zone, Prefix: entry.Prefix.String(), Source: LeshyRouteDNS}
+	if _, err := h.sr.Ensure(context.Background(), intent); err == nil {
+		t.Fatal("Ensure must remain denied before a fresh startup snapshot")
+	}
+	mutationsBefore := h.fake.reconcileCount()
+	sequence := h.obs.advance()
+	if err := h.rec.processBatch(context.Background(), routing.SelectedRouteInvalidation{
+		Kind: routing.SelectedInvalidateFull, Sequence: sequence,
+	}); err != nil {
+		t.Fatalf("Full invalidation startup audit: %v", err)
+	}
+
+	h.sr.mu.Lock()
+	state := h.sr.roles["primary"]
+	opened := !state.frozen && !state.restorePending
+	token, hasToken := state.verification[entry.Prefix]
+	h.sr.mu.Unlock()
+	if !opened {
+		t.Fatal("an exact fresh snapshot must complete startup restore")
+	}
+	if !hasToken || token.RouteGeneration != entry.RouteGeneration+1 || token.Identity != entry.Desired {
+		t.Fatalf("startup proof missing or stale: present=%t routeGeneration=%d", hasToken, token.RouteGeneration)
+	}
+	if got := h.fake.reconcileCount(); got != mutationsBefore {
+		t.Fatalf("startup audit mutated the kernel: reconcile calls %d -> %d", mutationsBefore, got)
+	}
+	result, err := h.sr.Ensure(context.Background(), intent)
+	if err != nil || result.State != "already-applied" {
+		t.Fatalf("Ensure after exact startup proof = %#v, %v", result, err)
+	}
+	if got := h.fake.reconcileCount(); got != mutationsBefore {
+		t.Fatalf("the verified Ensure fast path mutated the kernel: %d -> %d", mutationsBefore, got)
+	}
+}
+
+func TestPrefixInvalidationCompletesStartupRestoreAfterRecoveryEvent(t *testing.T) {
+	h := newReconcilerHarness(t, "primary")
+	entry := seedActive(t, h, "203.0.113.10/32", 5)
+	runtime := startupRestoreRuntime(entry)
+	h.sr.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+		return runtime, role == "primary"
+	}
+	prepareStartupRestoreForTest(t, h, entry.RouteGeneration)
+	h.sr.SetRouteAuthorityReady()
+
+	intent := LeshyRouteIntent{Zone: entry.Zone, Prefix: entry.Prefix.String(), Source: LeshyRouteDNS}
+	if _, err := h.sr.Ensure(context.Background(), intent); err == nil {
+		t.Fatal("Ensure must remain denied until the recovery event triggers a fresh startup snapshot")
+	}
+	mutationsBefore := h.fake.reconcileCount()
+	sequence := h.obs.advance()
+	if err := h.rec.processBatch(context.Background(), routing.SelectedRouteInvalidation{
+		Kind: routing.SelectedInvalidatePrefix, Prefix: entry.Prefix, Sequence: sequence,
+	}); err != nil {
+		t.Fatalf("prefix invalidation startup audit: %v", err)
+	}
+
+	h.sr.mu.Lock()
+	state := h.sr.roles["primary"]
+	opened := !state.frozen && !state.restorePending
+	token, hasToken := state.verification[entry.Prefix]
+	h.sr.mu.Unlock()
+	if !opened {
+		t.Fatal("a prefix event after recovery must complete the read-only startup proof")
+	}
+	if !hasToken || token.RouteGeneration != entry.RouteGeneration+1 || token.Identity != entry.Desired {
+		t.Fatalf("startup proof missing or stale: present=%t routeGeneration=%d", hasToken, token.RouteGeneration)
+	}
+	if got := h.fake.reconcileCount(); got != mutationsBefore {
+		t.Fatalf("startup audit mutated the kernel: reconcile calls %d -> %d", mutationsBefore, got)
+	}
+	result, err := h.sr.Ensure(context.Background(), intent)
+	if err != nil || result.State != "already-applied" {
+		t.Fatalf("Ensure after the recovery-event proof = %#v, %v", result, err)
+	}
+}
+
+func TestManagedRestoreRunsFreshStartupProof(t *testing.T) {
+	h := newReconcilerHarness(t, "primary")
+	entry := seedActive(t, h, "203.0.113.10/32", 5)
+	runtime := startupRestoreRuntime(entry)
+	h.sr.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+		return runtime, role == "primary"
+	}
+	prepareStartupRestoreForTest(t, h, entry.RouteGeneration)
+	h.sr.ClearAllVerification()
+	h.sr.SetRouteAuthorityReady()
+
+	intent := LeshyRouteIntent{Zone: entry.Zone, Prefix: entry.Prefix.String(), Source: LeshyRouteDNS}
+	if _, err := h.sr.Ensure(context.Background(), intent); err == nil {
+		t.Fatal("Ensure must remain denied until managed restoration completes its fresh proof")
+	}
+
+	snapshotsBefore := h.obs.snapshotCount()
+	mutationsBefore := h.fake.reconcileCount()
+	driver := &recoveryDriver{manager: h.manager}
+	if err := driver.observeRegisteredRestoration(context.Background(), "primary"); err != nil {
+		t.Fatalf("observe managed restoration: %v", err)
+	}
+
+	h.sr.mu.Lock()
+	state := h.sr.roles["primary"]
+	opened := !state.frozen && !state.restorePending
+	token, hasToken := state.verification[entry.Prefix]
+	h.sr.mu.Unlock()
+	if !opened {
+		t.Fatal("successful managed restoration must trigger the full startup proof")
+	}
+	if !hasToken || token.RouteGeneration != entry.RouteGeneration+1 || token.Identity != entry.Desired {
+		t.Fatalf("startup proof missing or stale: present=%t routeGeneration=%d", hasToken, token.RouteGeneration)
+	}
+	if got := h.obs.snapshotCount(); got <= snapshotsBefore {
+		t.Fatalf("managed restoration did not take a fresh route snapshot: %d -> %d", snapshotsBefore, got)
+	}
+	if got := h.fake.reconcileCount(); got != mutationsBefore {
+		t.Fatalf("startup proof mutated the kernel: reconcile calls %d -> %d", mutationsBefore, got)
+	}
+	result, err := h.sr.Ensure(context.Background(), intent)
+	if err != nil || result.State != "already-applied" {
+		t.Fatalf("Ensure after managed restoration proof = %#v, %v", result, err)
+	}
+}
+
+func TestRestoreRebindsCheckpointToadGenerationBeforeStartupProof(t *testing.T) {
+	h := newReconcilerHarness(t, "primary")
+	entry := seedActive(t, h, "203.0.113.10/32", 5)
+	h.fake.mu.Lock()
+	h.fake.rows[keyFor(entry.Prefix)] = []routing.SelectedKernelRow{{
+		Kind:  routing.SelectedKernelRoute,
+		Route: entry.Desired,
+	}}
+	h.fake.mu.Unlock()
+	newToadGeneration := entry.ToadGeneration + 1
+	runtime := startupRestoreRuntime(entry)
+	runtime.ToadGeneration = newToadGeneration
+	runtime.Toad.Generation = newToadGeneration
+	h.sr.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+		return runtime, role == "primary"
+	}
+	prepareStartupRestoreForTest(t, h, entry.RouteGeneration)
+	h.sr.ClearAllVerification()
+	h.sr.SetRouteAuthorityReady()
+
+	intent := LeshyRouteIntent{Zone: entry.Zone, Prefix: entry.Prefix.String(), Source: LeshyRouteDNS}
+	if _, err := h.sr.Ensure(context.Background(), intent); err == nil {
+		t.Fatal("Ensure must remain denied until the restored checkpoint is rebound and audited")
+	}
+
+	mutationsBefore := h.fake.kernelMutationCount()
+	if err := h.sr.Restore(context.Background(), "primary", true, true); err != nil {
+		t.Fatalf("restore routes under the current Toad generation: %v", err)
+	}
+	entries := h.sr.RegistrySnapshot("primary")
+	if len(entries) != 1 || entries[0].State != routing.SelectedActive || entries[0].Park != nil ||
+		entries[0].ToadGeneration != newToadGeneration || entries[0].RouteGeneration != entry.RouteGeneration+1 ||
+		entries[0].Owned == nil || *entries[0].Owned != entries[0].Desired {
+		t.Fatalf("checkpoint was not rebound to the current Toad generation: %#v", entries)
+	}
+	if got := h.fake.kernelMutationCount(); got != mutationsBefore {
+		t.Fatalf("exact restored route was mutated during generation rebind: %d -> %d", mutationsBefore, got)
+	}
+	if _, err := h.sr.Ensure(context.Background(), intent); err == nil {
+		t.Fatal("rebinding alone must not open the startup gate before a fresh audit")
+	}
+	if err := h.rec.auditAfterStartupRestore(context.Background(), "primary"); err != nil {
+		t.Fatalf("prove rebound route after recovery: %v", err)
+	}
+	result, err := h.sr.Ensure(context.Background(), intent)
+	if err != nil || result.State != "already-applied" {
+		t.Fatalf("Ensure after the current-generation proof = %#v, %v", result, err)
+	}
+}
+
+func TestStartupRestoreAuditScopesRoleButRejectsSamePrefixForeignPark(t *testing.T) {
+	t.Run("another role's confirmed park does not block this restore", func(t *testing.T) {
+		h := newReconcilerHarness(t, "primary")
+		primary := seedActive(t, h, "203.0.113.10/32", 5)
+		runtime := startupRestoreRuntime(primary)
+		h.sr.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+			return runtime, role == "primary"
+		}
+		prepareStartupRestoreForTest(t, h, primary.RouteGeneration)
+
+		activateManagedRoleForTest(h.manager, "secondary")
+		secondaryPrefix := netip.MustParsePrefix("203.0.113.20/32")
+		secondaryIdentity, err := h.fake.NormalizeSelectedRoute(context.Background(), routing.SelectedRouteDesired{
+			Role: "secondary", Prefix: secondaryPrefix, IfIndex: 6,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.sr.registry.Reserve("secondary", "secondary", secondaryPrefix, routing.SelectedDNS, 1, 1, "kk1", secondaryIdentity); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.sr.registry.MarkApplying("secondary", secondaryPrefix); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.sr.registry.MarkActive("secondary", secondaryPrefix, secondaryIdentity); err != nil {
+			t.Fatal(err)
+		}
+		park := routing.SelectedParkIdentity{
+			Kind: routing.SelectedParkUnreachable, Table: routing.ManagedSelectedRouteTable,
+			Protocol: 4, Metric: routing.ManagedParkMetric,
+		}
+		if err := h.sr.registry.ReservePark("secondary", secondaryPrefix, park, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.sr.registry.MarkParkApplying("secondary", secondaryPrefix); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.sr.registry.MarkParkActive("secondary", secondaryPrefix, park); err != nil {
+			t.Fatal(err)
+		}
+		secondaryFence, ok := h.sr.activationFenceFor("secondary")
+		if !ok {
+			t.Fatal("secondary must have a committed activation fence")
+		}
+		h.sr.mu.Lock()
+		secondaryState := h.sr.roleState("secondary")
+		secondaryState.routeGeneration = 2
+		secondaryState.frozen = true
+		secondaryState.restorePending = true
+		secondaryState.startupFence = secondaryFence
+		secondaryState.startupRouteGeneration = 2
+		secondaryState.startupFenceSet = true
+		h.sr.mu.Unlock()
+		h.obs.setRows(secondaryPrefix, []routing.SelectedKernelRow{
+			{Kind: routing.SelectedKernelRoute, Route: secondaryIdentity},
+			{Kind: routing.SelectedKernelPark, Park: park},
+		})
+
+		if err := h.rec.auditAfterStartupRestore(context.Background(), "primary"); err != nil {
+			t.Fatalf("unrelated secondary park blocked primary restore: %v", err)
+		}
+		if h.rec.startupRestorePending("primary") {
+			t.Fatal("primary startup gate stayed closed after its exact route proof")
+		}
+		if !h.rec.startupRestorePending("secondary") {
+			t.Fatal("primary's audit completed the unrelated secondary restore")
+		}
+		secondary, ok := h.sr.registryEntry("secondary", secondaryPrefix)
+		if !ok || secondary.Park == nil || h.fake.kernelMutationCount() != 0 {
+			t.Fatalf("primary's proof mutated the secondary park: entry=%#v mutations=%d", secondary, h.fake.kernelMutationCount())
+		}
+	})
+
+	t.Run("global audit still checks other roles", func(t *testing.T) {
+		h := newReconcilerHarness(t, "primary")
+		seedActive(t, h, "203.0.113.10/32", 5)
+		activateManagedRoleForTest(h.manager, "secondary")
+		secondaryPrefix := netip.MustParsePrefix("203.0.113.20/32")
+		secondaryIdentity, err := h.fake.NormalizeSelectedRoute(context.Background(), routing.SelectedRouteDesired{
+			Role: "secondary", Prefix: secondaryPrefix, IfIndex: 6,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h.sr.registry.Reserve("secondary", "secondary", secondaryPrefix, routing.SelectedDNS, 1, 1, "kk1", secondaryIdentity); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.sr.registry.MarkApplying("secondary", secondaryPrefix); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.sr.registry.MarkActive("secondary", secondaryPrefix, secondaryIdentity); err != nil {
+			t.Fatal(err)
+		}
+		park := routing.SelectedParkIdentity{
+			Kind: routing.SelectedParkUnreachable, Table: routing.ManagedSelectedRouteTable,
+			Protocol: 4, Metric: routing.ManagedParkMetric,
+		}
+		h.obs.setRows(secondaryPrefix, []routing.SelectedKernelRow{
+			{Kind: routing.SelectedKernelRoute, Route: secondaryIdentity},
+			{Kind: routing.SelectedKernelPark, Park: park},
+		})
+
+		if err := h.rec.auditSnapshot(context.Background()); err == nil {
+			t.Fatal("global audit ignored an unauthorized secondary same-prefix park")
+		}
+	})
+
+	t.Run("same-prefix foreign park keeps the gate closed", func(t *testing.T) {
+		h := newReconcilerHarness(t, "primary")
+		primary := seedActive(t, h, "203.0.113.10/32", 5)
+		runtime := startupRestoreRuntime(primary)
+		h.sr.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+			return runtime, role == "primary"
+		}
+		prepareStartupRestoreForTest(t, h, primary.RouteGeneration)
+		park := routing.SelectedParkIdentity{
+			Kind: routing.SelectedParkUnreachable, Table: routing.ManagedSelectedRouteTable,
+			Protocol: 4, Metric: routing.ManagedParkMetric,
+		}
+		h.obs.setRows(primary.Prefix, []routing.SelectedKernelRow{
+			{Kind: routing.SelectedKernelRoute, Route: primary.Desired},
+			{Kind: routing.SelectedKernelPark, Park: park},
+		})
+
+		if err := h.rec.auditAfterStartupRestore(context.Background(), "primary"); err == nil {
+			t.Fatal("same-prefix foreign park was accepted by startup proof")
+		}
+		if !h.rec.startupRestorePending("primary") {
+			t.Fatal("same-prefix foreign park opened the primary startup gate")
+		}
+		if calls := h.fake.kernelMutationCount(); calls != 0 {
+			t.Fatalf("same-prefix foreign park was mutated during proof: %d kernel mutations", calls)
+		}
+	})
+}
+
+func TestStartupRestoreRejectsChangedActivationOrPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*reconcilerHarness, *core.RoleRuntime)
+	}{
+		{
+			name: "activation fence changed",
+			mutate: func(h *reconcilerHarness, _ *core.RoleRuntime) {
+				h.manager.mu.Lock()
+				h.manager.managedActivationID = "abcdef0123456789abcdef0123456789"
+				h.manager.mu.Unlock()
+			},
+		},
+		{
+			name: "published zone changed",
+			mutate: func(_ *reconcilerHarness, runtime *core.RoleRuntime) {
+				runtime.Publication.Zone = "other-zone"
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newReconcilerHarness(t, "primary")
+			entry := seedActive(t, h, "203.0.113.10/32", 5)
+			runtime := startupRestoreRuntime(entry)
+			prepareStartupRestoreForTest(t, h, entry.RouteGeneration)
+			tc.mutate(h, &runtime)
+			h.sr.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+				return runtime, role == "primary"
+			}
+			sequence := h.obs.advance()
+			if err := h.rec.processBatch(context.Background(), routing.SelectedRouteInvalidation{
+				Kind: routing.SelectedInvalidateFull, Sequence: sequence,
+			}); err != nil {
+				t.Fatalf("Full invalidation startup audit: %v", err)
+			}
+			h.sr.mu.Lock()
+			state := h.sr.roles["primary"]
+			frozen, pending := state.frozen, state.restorePending
+			tokens := len(state.verification)
+			h.sr.mu.Unlock()
+			if !frozen || !pending || tokens != 0 {
+				t.Fatalf("changed proof opened startup gate or minted tokens: frozen=%t pending=%t tokens=%d", frozen, pending, tokens)
+			}
+			if calls := h.fake.reconcileCount(); calls != 0 {
+				t.Fatalf("failed startup proof mutated the kernel: %d reconciles", calls)
+			}
+		})
+	}
+}
+
+type startupRestoreRecoveryStopper struct {
+	*managedSequenceDriver
+	entered     chan struct{}
+	enteredOnce sync.Once
+	release     chan struct{}
+}
+
+func (d *startupRestoreRecoveryStopper) stopRecoveryAtFirstStep() error {
+	d.enteredOnce.Do(func() { close(d.entered) })
+	<-d.release
+	return errors.New("stop test recovery before route mutation")
+}
+
+func (d *startupRestoreRecoveryStopper) FreezeSelected(context.Context, string) error {
+	return d.stopRecoveryAtFirstStep()
+}
+
+func (d *startupRestoreRecoveryStopper) Validate(context.Context, string) error {
+	return d.stopRecoveryAtFirstStep()
+}
+
+func (d *startupRestoreRecoveryStopper) ObserveRoutes(context.Context, string) error {
+	return d.stopRecoveryAtFirstStep()
+}
+
+func installStartupRestoreRecoveryStopper(t *testing.T, h *reconcilerHarness) *startupRestoreRecoveryStopper {
+	t.Helper()
+	driver := &startupRestoreRecoveryStopper{
+		managedSequenceDriver: &managedSequenceDriver{manager: h.manager},
+		entered:               make(chan struct{}),
+		release:               make(chan struct{}),
+	}
+	h.manager.SetRecoveryDriver(driver)
+	h.manager.mu.Lock()
+	current := h.manager.roles["primary"]
+	current.enabled = true
+	current.process = &fakeProcess{done: make(chan error, 1)}
+	h.manager.roles["primary"] = current
+	h.manager.mu.Unlock()
+	if err := h.manager.product.SetRoleDesired(context.Background(), "primary", true); err != nil {
+		t.Fatalf("set product role desired for recovery: %v", err)
+	}
+	h.manager.applyUnderlayChange(netstate.Change{
+		Snapshot: netstate.Snapshot{IPv4: &netstate.Path{Family: 4, IfIndex: 2, Interface: "eth0"}},
+		Reason:   netstate.ChangeInitial,
+	})
+	t.Cleanup(func() { h.manager.SetRecoveryDriver(nil) })
+	return driver
+}
+
+func releaseStartupRestoreRecoveryOnCleanup(t *testing.T, driver *startupRestoreRecoveryStopper) func() {
+	t.Helper()
+	var once sync.Once
+	release := func() { once.Do(func() { close(driver.release) }) }
+	t.Cleanup(release)
+	return release
+}
+
+func waitStartupRestoreRecoveryFinished(t *testing.T, h *reconcilerHarness) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		h.manager.mu.Lock()
+		inFlight := h.manager.roles["primary"].recoveryInFlight
+		h.manager.mu.Unlock()
+		if !inFlight {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the stopped startup recovery did not finish")
+}
+
+func TestStartupRestoreRequestsRecoveryWithoutMutatingOnIncompleteSnapshot(t *testing.T) {
+	h := newReconcilerHarness(t, "primary")
+	first := seedActive(t, h, "203.0.113.10/32", 5)
+	second := seedActive(t, h, "203.0.113.11/32", 5)
+	runtime := startupRestoreRuntime(first)
+	h.sr.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+		return runtime, role == "primary"
+	}
+	prepareStartupRestoreForTest(t, h, first.RouteGeneration)
+	h.obs.setRows(second.Prefix, nil)
+	driver := installStartupRestoreRecoveryStopper(t, h)
+	releaseRecovery := releaseStartupRestoreRecoveryOnCleanup(t, driver)
+	mutationsBefore := h.fake.reconcileCount()
+	sequence := h.obs.advance()
+	if err := h.rec.processBatch(context.Background(), routing.SelectedRouteInvalidation{
+		Kind: routing.SelectedInvalidateFull, Sequence: sequence,
+	}); err != nil {
+		t.Fatalf("Full invalidation startup audit: %v", err)
+	}
+	select {
+	case <-driver.entered:
+	case <-time.After(time.Second):
+		t.Fatal("an incomplete startup snapshot must request managed recovery")
+	}
+
+	h.sr.mu.Lock()
+	state := h.sr.roles["primary"]
+	frozen, pending := state.frozen, state.restorePending
+	_, firstVerified := state.verification[first.Prefix]
+	_, secondVerified := state.verification[second.Prefix]
+	h.sr.mu.Unlock()
+	if !frozen || !pending || !firstVerified || secondVerified {
+		t.Fatalf("partial startup proof state: frozen=%t pending=%t first=%t second=%t", frozen, pending, firstVerified, secondVerified)
+	}
+	if got := h.fake.reconcileCount(); got != mutationsBefore {
+		t.Fatalf("incomplete startup audit mutated the kernel: %d -> %d", mutationsBefore, got)
+	}
+	releaseRecovery()
+	waitStartupRestoreRecoveryFinished(t, h)
+}
+
+func TestStartupRestoreRequestsRecoveryWhenSnapshotIsUnstable(t *testing.T) {
+	h := newReconcilerHarness(t, "primary")
+	entry := seedActive(t, h, "203.0.113.10/32", 5)
+	runtime := startupRestoreRuntime(entry)
+	h.sr.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+		return runtime, role == "primary"
+	}
+	prepareStartupRestoreForTest(t, h, entry.RouteGeneration)
+	h.obs.snapErr = errors.New("snapshot unavailable")
+	driver := installStartupRestoreRecoveryStopper(t, h)
+	releaseRecovery := releaseStartupRestoreRecoveryOnCleanup(t, driver)
+	mutationsBefore := h.fake.reconcileCount()
+	sequence := h.obs.advance()
+	if err := h.rec.processBatch(context.Background(), routing.SelectedRouteInvalidation{
+		Kind: routing.SelectedInvalidateFull, Sequence: sequence,
+	}); err == nil {
+		t.Fatal("an unavailable route snapshot must fail the audit")
+	}
+	select {
+	case <-driver.entered:
+	case <-time.After(time.Second):
+		t.Fatal("an unstable startup snapshot must request managed recovery")
+	}
+	h.sr.mu.Lock()
+	state := h.sr.roles["primary"]
+	frozen, pending, tokens := state.frozen, state.restorePending, len(state.verification)
+	h.sr.mu.Unlock()
+	if !frozen || !pending || tokens != 0 {
+		t.Fatalf("unstable startup snapshot changed the gate: frozen=%t pending=%t tokens=%d", frozen, pending, tokens)
+	}
+	if got := h.fake.reconcileCount(); got != mutationsBefore {
+		t.Fatalf("unstable startup audit mutated the kernel: %d -> %d", mutationsBefore, got)
+	}
+	releaseRecovery()
+	waitStartupRestoreRecoveryFinished(t, h)
 }

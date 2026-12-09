@@ -2,6 +2,7 @@
 #include "support/LiveCoreFixture.h"
 
 #include <QElapsedTimer>
+#include <QSignalSpy>
 #include <QTest>
 
 // Layer C (U5): real kikimora-core process + real IPC + real temp filesystem
@@ -10,6 +11,18 @@
 // never a skip (docs/roadmap.md §12).
 
 namespace {
+int commandCompletionIndex(const QSignalSpy &spy, int from, const QString &method,
+                           const QString &requestId = {})
+{
+    for (int i = from; i < spy.size(); ++i) {
+        const QList<QVariant> arguments = spy.at(i);
+        if (arguments.size() >= 4 && arguments.at(1).toString() == method &&
+            (requestId.isEmpty() || arguments.at(0).toString() == requestId))
+            return i;
+    }
+    return -1;
+}
+
 // Ready readiness reads the display state: a schema-2 core reports the raw
 // transport state ("online"), the display mapping stays "Ready" either way.
 bool allRoles(RealCoreClient &client, const QString &displayState)
@@ -52,7 +65,27 @@ private slots:
         const qulonglong initialRevision = client.revision();
 
         // Role actions drive the real core through the fake Toad transports.
-        client.roleActionByName(QStringLiteral("alpha"), QStringLiteral("connect"));
+        QSignalSpy commandFinished(&client, &CoreBackend::commandFinished);
+        QVERIFY(commandFinished.isValid());
+        const int beforeAlphaConnect = commandFinished.size();
+        const QString alphaRequest = client.roleActionByName(QStringLiteral("alpha"),
+                                                              QStringLiteral("connect"));
+        QVERIFY(!alphaRequest.isEmpty());
+        QElapsedTimer commandTimer;
+        commandTimer.start();
+        int alphaCompletion = -1;
+        while ((alphaCompletion = commandCompletionIndex(commandFinished, beforeAlphaConnect,
+                                                          QStringLiteral("ConnectRole"), alphaRequest)) < 0 &&
+               commandTimer.elapsed() < 5000)
+            QTest::qWait(25);
+        QVERIFY2(alphaCompletion >= 0,
+                 qPrintable(QStringLiteral("ConnectRole produced no completion: %1; safe=%2 managed=%3 authority=%4")
+                                .arg(client.lastCommandError())
+                                .arg(client.safeToMutate())
+                                .arg(client.managedMode())
+                                .arg(client.routeAuthorityReady())));
+        const QList<QVariant> alphaResult = commandFinished.at(alphaCompletion);
+        QVERIFY2(alphaResult.at(2).toBool(), qPrintable(alphaResult.at(3).toString()));
         {
             QElapsedTimer readyTimer;
             readyTimer.start();
@@ -66,18 +99,44 @@ private slots:
                 QString states;
                 for (int row = 0; row < client.roles()->rowCount(); ++row) {
                     const RoleSnapshot role = client.roles()->roleAt(row);
-                    states += QStringLiteral("%1=%2/%3 connected=%4 error=%5; ")
+                    states += QStringLiteral("%1=%2/%3 desired=%4 connected=%5 generation=%6 operation=%7 routeReady=%8 validation=%9 error=%10; ")
                                   .arg(role.id, role.state, role.stateText)
+                                  .arg(role.desiredEnabled)
                                   .arg(role.sessionConnected)
+                                  .arg(role.generation)
+                                  .arg(role.operation)
+                                  .arg(role.routeReady)
+                                  .arg(role.validationReason)
                                   .arg(role.lastError);
                 }
                 qWarning("%s", qPrintable(QStringLiteral("role 0 never reached Ready within 15s: %1")
                                               .arg(states)));
+                qWarning("%s", qPrintable(QStringLiteral("client gate: safe=%1 managed=%2 authority=%3 last command=%4")
+                                              .arg(client.safeToMutate())
+                                              .arg(client.managedMode())
+                                              .arg(client.routeAuthorityReady())
+                                              .arg(client.lastCommandError())));
                 qWarning("%s", qPrintable(QStringLiteral("core output: %1").arg(fixture.output())));
             }
         }
         QCOMPARE(client.roles()->roleAt(0).stateText, QStringLiteral("Ready"));
-        client.connectAll();
+        const int beforeConnectAll = commandFinished.size();
+        const QString connectAllRequest = client.connectAll();
+        QVERIFY(!connectAllRequest.isEmpty());
+        commandTimer.restart();
+        int connectAllCompletion = -1;
+        while ((connectAllCompletion = commandCompletionIndex(commandFinished, beforeConnectAll,
+                                                               QStringLiteral("ConnectAll"), connectAllRequest)) < 0 &&
+               commandTimer.elapsed() < 5000)
+            QTest::qWait(25);
+        QVERIFY2(connectAllCompletion >= 0,
+                 qPrintable(QStringLiteral("ConnectAll produced no completion: %1; safe=%2 managed=%3 authority=%4")
+                                .arg(client.lastCommandError())
+                                .arg(client.safeToMutate())
+                                .arg(client.managedMode())
+                                .arg(client.routeAuthorityReady())));
+        const QList<QVariant> connectAllResult = commandFinished.at(connectAllCompletion);
+        QVERIFY2(connectAllResult.at(2).toBool(), qPrintable(connectAllResult.at(3).toString()));
         QElapsedTimer lifecycleTimer;
         lifecycleTimer.start();
         while (!allRoles(client, QStringLiteral("Ready")) && lifecycleTimer.elapsed() < 20000)
@@ -131,7 +190,26 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(client.commandChannelReady(), 10000);
         QCOMPARE(client.coreState(), QStringLiteral("Ready"));
         QVERIFY(client.revision() > 0);
-        client.connectAll();
+        QSignalSpy commandFinished(&client, &CoreBackend::commandFinished);
+        QVERIFY(commandFinished.isValid());
+        const int beforeConnectAll = commandFinished.size();
+        const QString connectAllRequest = client.connectAll();
+        QVERIFY(!connectAllRequest.isEmpty());
+        QElapsedTimer commandTimer;
+        commandTimer.start();
+        int connectAllCompletion = -1;
+        while ((connectAllCompletion = commandCompletionIndex(commandFinished, beforeConnectAll,
+                                                               QStringLiteral("ConnectAll"), connectAllRequest)) < 0 &&
+               commandTimer.elapsed() < 5000)
+            QTest::qWait(25);
+        QVERIFY2(connectAllCompletion >= 0,
+                 qPrintable(QStringLiteral("ConnectAll after restart produced no completion: %1; safe=%2 managed=%3 authority=%4")
+                                .arg(client.lastCommandError())
+                                .arg(client.safeToMutate())
+                                .arg(client.managedMode())
+                                .arg(client.routeAuthorityReady())));
+        const QList<QVariant> connectAllResult = commandFinished.at(connectAllCompletion);
+        QVERIFY2(connectAllResult.at(2).toBool(), qPrintable(connectAllResult.at(3).toString()));
         QTRY_VERIFY_WITH_TIMEOUT(client.aggregateState() == QStringLiteral("Ready"), 15000);
     }
 };

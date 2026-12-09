@@ -92,6 +92,7 @@ func hermeticServeOptions(t *testing.T) (serveOptions, string) {
 		leshyConfig:            filepath.Join(root, "leshy", "config.toml"),
 		routingDir:             filepath.Join(root, "leshy", "domains"),
 		bypassConfig:           filepath.Join(root, "leshy", "bypass.json"),
+		leshyStartupGateSocket: filepath.Join(root, "leshy-startup.sock"),
 		diagnosticsHostSources: &fa,
 	}
 	return opts, root
