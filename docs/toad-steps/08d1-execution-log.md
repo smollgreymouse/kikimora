@@ -12484,5 +12484,35 @@ Asa reviewed the exact implementation and confirmed the fixes for uniform DNS
 timeout results, DNS-label rather than dotted-string scope matching, and
 ownership checks for the same child process after each DNS query. She approved
 one stateful run on the existing Ubuntu `.51`, with normal preflight and no
-automatic retry. That run proves the installed systemd/Leshy path with controlled
-test DNS only; live production DNS remains open and must be accepted separately.
+automatic retry. Its intended scope was the installed systemd/Leshy path with
+controlled test DNS only; live production DNS remains a separate gate. The later
+attempt outcome is recorded below.
+
+## Test config decision and consumed stateful attempt — 2026-12-09
+
+The user directed the work toward setting test config and ports to the intended
+shape rather than investigating the historical origin of the upstream. Asa's
+decision is to create a root-only temporary Leshy config under `/run`, changing
+only listener `127.0.0.1:15353` and upstream `127.0.0.1:15354`. A unique scoped
+fixture owns the upstream port, DNS assertions query Leshy directly, and system
+DNS stays disabled. Core and Leshy must use the same test config; runtime unit
+overrides may redirect both paths while preserving the package dependencies,
+Core startup barrier, Leshy `ExecStartPre` and packaged DNS hooks.
+
+After the measured retirement replay succeeds, the harness must verify the
+original tombstone and all lifecycle/jobs are clear; stop Core and Leshy; remove
+only the test path overrides; start Core through the packaged unit; verify
+package config paths, readiness and baseline state; then restore restart policy,
+stop the fixture and remove the temporary file. The recovery start is allowed
+only after the retirement proof succeeds. An ambiguous replay preserves its
+journal/operation identity and stops without retry.
+
+The single Asa-approved stateful run was consumed. The scoped DNS preflight passed,
+then `CreateOpenConnectTunnel` returned `ok` but the synthetic role was absent from
+the Core snapshot. The run stopped before `RemoveTunnel`, systemd restart or
+retirement replay. Core/Leshy were not restarted; the fixture was stopped and UDP
+`15354` freed. A staged synthetic add remains in the lifecycle journal. Do not
+retry until the staged add is resolved and a new review authorizes a run. The
+current harness still requires the pre-existing topology and does not stage the
+temporary config; that implementation remains open. Live production DNS, R8A and
+Ubuntu production readiness remain open.

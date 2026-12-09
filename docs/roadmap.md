@@ -750,18 +750,12 @@ Asa review and stop point (2026-12-08 21:14 UTC; Ubuntu VM `.51`):
   original `OperationID` and phase separately from the latest tombstone
   observation. The updated exact file passed VM-side `py_compile`; this is not
   stateful acceptance.
-- DNS timeout blocks this harness's current preflight but does not explain the
-  persisted `127.0.0.1:15354` setting or prove anything about retirement replay.
-  Whether to split the DNS health assertion from independent systemd acceptance
-  is an unresolved acceptance-contract question; do not change the gate until
-  Asa/user resolves it. Read-only inspection found the protected pre-upgrade
-  archive already had `default_upstream = ["127.0.0.1:15354"]` at 2026-12-08
-  16:15 UTC; the current config was rewritten at 2026-12-09 02:40 UTC. Leshy's
-  03:03 UTC journal records a timeout and SERVFAIL from that upstream. This rules
-  out the package upgrade as the origin of the value but not the earlier writer
-  or intent. No DNS, profile, service or package mutation was made.
-- No stateful retirement test ran. VM `.51` remains at the diagnostic package;
-  R8A and Ubuntu production readiness remain open.
+- Historical stop-point note: the DNS timeout and saved archive did not identify
+  the earlier writer of `127.0.0.1:15354`. The user later directed the work away
+  from origin tracing and Asa resolved the fixture-based test boundary in the
+  newer section below. The earlier statement that no stateful retirement test
+  had run was accurate at this stop point; the later single attempt is recorded
+  below and consumed its authorization.
 
 ### Final Asa review of the installed-systemd harness — 2026-12-09
 
@@ -776,9 +770,9 @@ Asa review and stop point (2026-12-08 21:14 UTC; Ubuntu VM `.51`):
   absent. Asa confirms this is adequate and absence is not treated as success.
 - The exact host and Ubuntu `.51` syntax-check copies match at SHA-256
   `18bbe7f3d9f6573c65d6903afa8f02430dd88740f39e59cc4c534c6a5c0b41df`;
-  VM-side `py_compile` passed. No stateful acceptance was run. The DNS preflight
-  gate is still unresolved, so the installed-systemd scenario remains unrun and
-  R8A/Ubuntu production readiness remain open. This is the review stop point.
+  VM-side `py_compile` passed. At this review stop point, the DNS preflight gate
+  had not been resolved and the stateful scenario had not run. Later decision and
+  run outcome are recorded below.
 
 ### Scoped DNS fixture in the systemd acceptance harness — 2026-12-09
 
@@ -800,8 +794,42 @@ Asa review and stop point (2026-12-08 21:14 UTC; Ubuntu VM `.51`):
   DNS-label-boundary matching (including a literal-dot-in-label regression),
   and ownership checks for the same live fixture process after each probe. She
   approved one stateful run on `.51`, with normal preflight and no automatic
-  retry. Its scope is installed systemd/Leshy using the test upstream; live
-  production DNS remains an independent open gate. The stateful run is next.
+  retry. That authorization has since been consumed; the outcome and remaining
+  harness work are recorded in the later section below. Live production DNS
+  remains an independent open gate.
+
+### Test DNS config decision and consumed stateful attempt — 2026-12-09
+
+- User direction: prepare a semantically correct test config and ports; do not
+  spend acceptance time tracing who last wrote the persistent upstream value.
+  The test topology is Leshy `127.0.0.1:15353` -> owned scoped fixture
+  `127.0.0.1:15354`; queries go directly to Leshy and system DNS stays disabled.
+- Asa's decision: the tracked harness must create a root-only temporary Leshy
+  config under `/run`, changing only listener and upstream while preserving
+  managed-mode identity, auth paths, generation and all other render inputs.
+  Core and Leshy must generate/read that same file. Temporary runtime unit
+  overrides may redirect both paths but must preserve packaged dependencies,
+  Core startup barrier and Leshy `ExecStartPre`. On success, prove the retirement
+  tombstone and all jobs/lifecycle state are clear; stop both services; remove only
+  the test path overrides; start Core through the packaged unit; verify standard
+  paths, readiness and baseline state; then stop the fixture and remove the temp
+  config. An ambiguous replay preserves its journal/operation identity and stops
+  without retry. Live production DNS remains a separate open gate.
+- Source confirms Core `serve` accepts `--leshy-config`; packaged Core and Leshy
+  units otherwise use the fixed `/etc/kikimora/leshy/config.toml` path. The live
+  Leshy unit also has its packaged `kikimora-dns-hooks.conf` drop-in, which must
+  remain intact. The harness does not yet stage the temporary config or restore
+  standard paths; this implementation is still required before another run.
+- The single Asa-approved stateful run is consumed. Its scoped DNS preflight
+  passed, then `CreateOpenConnectTunnel` returned `ok` but the synthetic role was
+  absent from the returned Core snapshot. The run stopped before `RemoveTunnel`,
+  systemd restart or retirement replay. Core/Leshy were not restarted; the fixture
+  was stopped and UDP `15354` freed. A staged synthetic add remains in the
+  lifecycle journal. Do not retry until that state is separately resolved and a
+  new review authorizes a run.
+- R8A remains the cursor. The test DNS path, staged-add resolution, remaining
+  R8A rows, exact-candidate acceptance, purge/cleanup, Qt CTest and live
+  production DNS are still open; Ubuntu is not production-ready.
 
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
