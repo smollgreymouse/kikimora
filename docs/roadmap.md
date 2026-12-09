@@ -780,6 +780,29 @@ Asa review and stop point (2026-12-08 21:14 UTC; Ubuntu VM `.51`):
   gate is still unresolved, so the installed-systemd scenario remains unrun and
   R8A/Ubuntu production readiness remain open. This is the review stop point.
 
+### Scoped DNS fixture in the systemd acceptance harness — 2026-12-09
+
+- The tracked test topology confirms Leshy listener `127.0.0.1:15353` and DNS
+  fixture upstream `127.0.0.1:15354`. The installed harness now starts the
+  tracked fixture only for its run, verifies the existing generated config,
+  requires system DNS disabled and a free stub port, and never rewrites VM DNS
+  settings. A unique `.test` suffix receives deterministic A `203.0.113.10`;
+  other names receive `REFUSED`. Before/after Leshy probes use distinct names and
+  require that exact answer. The harness stops only its child process.
+- The fixture regression suite passed 10/10 on Ubuntu `.51`, and VM-side
+  `py_compile` passed. Its first invocation lacked `dnsq.py` in the temporary
+  staging directory; after uploading that tracked helper, the complete suite
+  passed. The host/VM hashes match: stub
+  `bf3d286f7fc6341a6ff05922a1ef80be0394704e46cb8821dbf78161ad7aefa7`, fixture
+  tests `1507c629f81da68cc7cb479980e1a64727dce5d93c5365c196dc96967dabe3b0`,
+  harness `a4dd321d3c1c71f2acb43bc3e844616baf0166297301fb114d087c76bfef1513`.
+- Asa reviewed the final changes and closed three issues: timeout result shape,
+  DNS-label-boundary matching (including a literal-dot-in-label regression),
+  and ownership checks for the same live fixture process after each probe. She
+  approved one stateful run on `.51`, with normal preflight and no automatic
+  retry. Its scope is installed systemd/Leshy using the test upstream; live
+  production DNS remains an independent open gate. The stateful run is next.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 

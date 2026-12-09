@@ -12457,3 +12457,32 @@ The host file and `.51` syntax-check copy match at SHA-256
 `python3 -m py_compile` passed on the Ubuntu VM. The stateful installed-systemd
 scenario did not run. The DNS preflight contract remains unresolved, so R8A and
 Ubuntu production readiness remain open. This is the requested review stop point.
+
+## Scoped DNS fixture and final Asa review — 2026-12-09
+
+The existing test topology uses Leshy listener `127.0.0.1:15353` and deterministic
+upstream stub `127.0.0.1:15354`. The installed-systemd harness now accepts the
+tracked `dns-stub.py` path, verifies that exact generated topology, requires
+system DNS mode disabled and UDP `15354` free, then owns a scoped stub only for
+the test window. The fixture answers names below a unique `.test` suffix with
+`203.0.113.10` and returns REFUSED outside the suffix. Distinct before/after
+names are queried through Leshy and must return the exact fixture address. The
+harness checks that its own stub process is still alive after readiness and each
+Leshy query, and stops only that process. It does not write DNS config or VPN
+profile data on the VM.
+
+The first VM fixture-test invocation failed because its temporary staging
+directory lacked `dnsq.py`; that was a staging omission. After uploading the
+tracked helper, the complete fixture regression suite passed 10/10, and
+`py_compile` passed. Host/VM hashes match for stub
+`bf3d286f7fc6341a6ff05922a1ef80be0394704e46cb8821dbf78161ad7aefa7`,
+tests `1507c629f81da68cc7cb479980e1a64727dce5d93c5365c196dc96967dabe3b0`, and
+the installed harness
+`a4dd321d3c1c71f2acb43bc3e844616baf0166297301fb114d087c76bfef1513`.
+
+Asa reviewed the exact implementation and confirmed the fixes for uniform DNS
+timeout results, DNS-label rather than dotted-string scope matching, and
+ownership checks for the same child process after each DNS query. She approved
+one stateful run on the existing Ubuntu `.51`, with normal preflight and no
+automatic retry. That run proves the installed systemd/Leshy path with controlled
+test DNS only; live production DNS remains open and must be accepted separately.

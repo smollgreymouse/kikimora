@@ -49,9 +49,12 @@ class DnsFixtureTest(unittest.TestCase):
         probe.bind(("127.0.0.1", 0))
         cls.port = probe.getsockname()[1]
         probe.close()
+        legacy_env = os.environ.copy()
+        legacy_env.pop("DNS_STUB_ALLOWED_SUFFIX", None)
+        legacy_env["DNS_STUB_PORT"] = str(cls.port)
         cls.stub = subprocess.Popen(
             [sys.executable, STUB],
-            env={**os.environ, "DNS_STUB_PORT": str(cls.port)},
+            env=legacy_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -119,6 +122,14 @@ class DnsFixtureTest(unittest.TestCase):
         self.assertEqual(answers[0][0], 1)  # TYPE A
         self.assertEqual(socket.inet_ntop(socket.AF_INET, answers[0][1]), FIXTURE_A)
 
+    def test_default_mode_keeps_the_legacy_unscoped_answer(self):
+        reply = self.exchange(build_query("example.com", 1))
+        self.assertIsNotNone(reply)
+        rcode, ancount, answers = self.parse_reply(reply)
+        self.assertEqual(rcode, 0)
+        self.assertEqual(ancount, 1)
+        self.assertEqual(socket.inet_ntop(socket.AF_INET, answers[0][1]), FIXTURE_A)
+
     def test_aaaa_answer_carries_the_canonical_ipv6(self):
         reply = self.exchange(build_query("g1.test", 28))
         self.assertIsNotNone(reply)
@@ -162,6 +173,88 @@ class DnsFixtureTest(unittest.TestCase):
         )
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.strip(), "rcode=0 answers=1")
+
+
+class ScopedDnsFixtureTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        cls.port = probe.getsockname()[1]
+        probe.close()
+        cls.suffix = "r8a-acceptance.test"
+        cls.stub = subprocess.Popen(
+            [sys.executable, STUB],
+            env={
+                **os.environ,
+                "DNS_STUB_PORT": str(cls.port),
+                "DNS_STUB_ALLOWED_SUFFIX": cls.suffix,
+            },
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        cls.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cls.sock.settimeout(0.25)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if cls.stub.poll() is not None:
+                raise RuntimeError("scoped dns-stub.py exited during startup")
+            reply = cls.exchange(build_query(f"ready.{cls.suffix}", 1))
+            if reply is not None:
+                break
+            time.sleep(0.1)
+        else:
+            cls.stop_stub()
+            raise RuntimeError("scoped dns-stub.py never answered")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.sock.close()
+        cls.stop_stub()
+
+    @classmethod
+    def stop_stub(cls):
+        if cls.stub.poll() is None:
+            cls.stub.terminate()
+        cls.stub.wait(timeout=5)
+
+    @classmethod
+    def exchange(cls, query: bytes) -> bytes | None:
+        cls.sock.sendto(query, ("127.0.0.1", cls.port))
+        try:
+            data, _ = cls.sock.recvfrom(4096)
+        except socket.timeout:
+            return None
+        return data
+
+    def test_scoped_name_gets_the_fixture_address(self):
+        reply = self.exchange(build_query(f"before.{self.suffix}", 1))
+        self.assertIsNotNone(reply)
+        rcode, ancount, answers = DnsFixtureTest.parse_reply(reply)
+        self.assertEqual(rcode, 0)
+        self.assertEqual(ancount, 1)
+        self.assertEqual(socket.inet_ntop(socket.AF_INET, answers[0][1]), FIXTURE_A)
+
+    def test_unscoped_name_is_refused(self):
+        reply = self.exchange(build_query("example.com", 1))
+        self.assertIsNotNone(reply)
+        rcode, ancount, answers = DnsFixtureTest.parse_reply(reply)
+        self.assertEqual(rcode, 5)  # REFUSED
+        self.assertEqual(ancount, 0)
+        self.assertEqual(answers, [])
+
+    def test_literal_dot_inside_one_label_does_not_match_suffix(self):
+        prefix_label = f"spoof.{self.suffix.rsplit('.', 1)[0]}".encode("ascii")
+        tld_label = self.suffix.rsplit(".", 1)[1].encode("ascii")
+        query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
+        query += bytes([len(prefix_label)]) + prefix_label
+        query += bytes([len(tld_label)]) + tld_label + b"\x00" + struct.pack("!HH", 1, 1)
+        reply = self.exchange(query)
+        self.assertIsNotNone(reply)
+        rcode, ancount, answers = DnsFixtureTest.parse_reply(reply)
+        self.assertEqual(rcode, 5)  # REFUSED
+        self.assertEqual(ancount, 0)
+        self.assertEqual(answers, [])
 
 
 if __name__ == "__main__":

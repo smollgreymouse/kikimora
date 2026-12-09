@@ -4,11 +4,13 @@
 Run only on the existing Ubuntu 26.04 lab VM at 192.168.1.51, as root, after
 an ordinary upgrade to the diagnostic candidate. The role and OpenConnect
 secret created here are synthetic; the secret is never printed or written to
-this evidence record.
+this evidence record. Pass the tracked deterministic DNS fixture with
+--dns-stub; it runs only for this test on the configured loopback upstream.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -22,6 +24,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,6 +43,10 @@ EVIDENCE_PATH = EVIDENCE_DIR / "managed-retirement-systemd-acceptance.json"
 JOURNAL_PATH = EVIDENCE_DIR / "managed-retirement-systemd-acceptance.journal.log"
 DROPIN_NAME = "90-kikimora-retirement-acceptance.conf"
 UNITS = ("kikimora-core.service", "leshy.service")
+LESHY_DNS_LISTENER = "127.0.0.1:15353"
+DNS_STUB_UPSTREAM = "127.0.0.1:15354"
+DNS_STUB_PORT = 15354
+DNS_FIXTURE_A = "203.0.113.10"
 
 
 class GateFailure(RuntimeError):
@@ -238,19 +245,23 @@ def protected_profile_hashes() -> dict[str, str]:
     }
 
 
-def leshy_live_dns_probe() -> dict[str, Any]:
-    try:
-        config = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        listen_address = str(config["server"]["listen_address"])
-        host, port_text = listen_address.rsplit(":", 1)
-        port = int(port_text)
-    except (OSError, KeyError, ValueError, tomllib.TOMLDecodeError):
-        return {"ok": False, "status": "invalid_listener", "answer_count": 0}
-    if host not in ("127.0.0.1", "::1") or not 1 <= port <= 65535:
-        return {"ok": False, "status": "invalid_listener", "answer_count": 0}
+def dns_query(host: str, port: int, name: str) -> dict[str, Any]:
     try:
         result = subprocess.run(
-            ["dig", f"@{host}", "-p", str(port), "example.com", "A", "+time=2", "+tries=1", "+noall", "+comments", "+answer"],
+            [
+                "dig",
+                f"@{host}",
+                "-p",
+                str(port),
+                name,
+                "A",
+                "+time=1",
+                "+tries=1",
+                "+noall",
+                "+comments",
+                "+answer",
+                "+noedns",
+            ],
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -258,19 +269,131 @@ def leshy_live_dns_probe() -> dict[str, Any]:
             timeout=5.0,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return {"ok": False, "status": "timeout", "answer_count": 0}
+        return {"status": "timeout", "answer_count": 0, "answers": [], "exit_code": None}
     status_match = re.search(r"status: ([A-Z]+)", result.stdout)
     answer_match = re.search(r"ANSWER: (\d+)", result.stdout)
-    status = status_match.group(1) if status_match else "no_response"
-    answer_count = int(answer_match.group(1)) if answer_match else 0
+    answers = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[-2].upper() == "A":
+            answers.append(fields[-1].rstrip("."))
     return {
-        "ok": result.returncode == 0 and status == "NOERROR" and answer_count >= 1,
-        "status": status,
-        "answer_count": answer_count,
+        "status": status_match.group(1) if status_match else "no_response",
+        "answer_count": int(answer_match.group(1)) if answer_match else 0,
+        "answers": answers,
+        "exit_code": result.returncode,
     }
 
 
-def capture_state() -> dict[str, Any]:
+def dns_test_topology() -> tuple[str, list[str]]:
+    try:
+        config = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        server = config["server"]
+        listen_address = str(server["listen_address"])
+        upstreams = server["default_upstream"]
+    except (OSError, KeyError, ValueError, tomllib.TOMLDecodeError):
+        raise GateFailure("generated Leshy test DNS configuration is unreadable")
+    if not isinstance(upstreams, list) or not all(isinstance(item, str) for item in upstreams):
+        raise GateFailure("generated Leshy default_upstream is not a string list")
+    if listen_address != LESHY_DNS_LISTENER or upstreams != [DNS_STUB_UPSTREAM]:
+        raise GateFailure(
+            "test DNS topology mismatch; expected Leshy listener "
+            f"{LESHY_DNS_LISTENER} and only upstream {DNS_STUB_UPSTREAM}"
+        )
+    return listen_address, upstreams
+
+
+def leshy_fixture_dns_probe(query_name: str) -> dict[str, Any]:
+    try:
+        listen_address, upstreams = dns_test_topology()
+        host, port_text = listen_address.rsplit(":", 1)
+        port = int(port_text)
+    except (GateFailure, ValueError):
+        return {"ok": False, "status": "invalid_test_topology", "answer_count": 0}
+    result = dns_query(host, port, query_name)
+    return {
+        "ok": result["exit_code"] == 0
+        and result["status"] == "NOERROR"
+        and result["answer_count"] == 1
+        and result["answers"] == [DNS_FIXTURE_A],
+        "status": result["status"],
+        "answer_count": result["answer_count"],
+        "answers": result["answers"],
+        "query_name": query_name,
+        "listener": listen_address,
+        "upstreams": upstreams,
+    }
+
+
+def assert_system_dns_disabled(status: str) -> None:
+    if not re.search(r"(?im)^System DNS mode:\s*disabled\s*$", status):
+        raise GateFailure("system DNS must already be disabled for the scoped fixture test")
+
+
+def assert_dns_stub_port_free() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", DNS_STUB_PORT))
+        except OSError as exc:
+            raise GateFailure(
+                f"test DNS stub port 127.0.0.1:{DNS_STUB_PORT} is already occupied"
+            ) from exc
+
+
+def start_dns_fixture(path: Path, scope_suffix: str) -> subprocess.Popen:
+    if not path.is_file():
+        raise GateFailure("tracked DNS fixture path is missing")
+    assert_dns_stub_port_free()
+    process = subprocess.Popen(
+        [sys.executable, str(path)],
+        env={
+            "DNS_STUB_PORT": str(DNS_STUB_PORT),
+            "DNS_STUB_ALLOWED_SUFFIX": scope_suffix,
+        },
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        ready_name = f"ready.{scope_suffix}"
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise GateFailure("the test DNS fixture exited during startup")
+            answer = dns_query("127.0.0.1", DNS_STUB_PORT, ready_name)
+            if (
+                answer["status"] == "NOERROR"
+                and answer["answer_count"] == 1
+                and answer["answers"] == [DNS_FIXTURE_A]
+            ):
+                refused = dns_query("127.0.0.1", DNS_STUB_PORT, "example.com")
+                if refused["status"] != "REFUSED" or refused["answer_count"] != 0:
+                    raise GateFailure("the scoped DNS fixture did not refuse out-of-scope names")
+                assert_dns_fixture_running(process, "after readiness probes")
+                return process
+            time.sleep(0.1)
+        raise GateFailure("the scoped DNS fixture did not answer its readiness query")
+    except Exception:
+        stop_dns_fixture(process)
+        raise
+
+
+def stop_dns_fixture(process: subprocess.Popen) -> None:
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=5.0)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5.0)
+
+
+def assert_dns_fixture_running(process: subprocess.Popen, phase: str) -> None:
+    if process.poll() is not None:
+        raise GateFailure(f"the owned DNS test fixture exited {phase}")
+
+
+def capture_state(dns_query_name: str) -> dict[str, Any]:
     snapshot = api_snapshot()
     assert_managed_direct(snapshot)
     try:
@@ -278,7 +401,7 @@ def capture_state() -> dict[str, Any]:
     except OSError as exc:
         raise GateFailure("generated Leshy configuration is not readable") from exc
     protected_hashes = protected_profile_hashes()
-    live_dns = leshy_live_dns_probe()
+    fixture_dns = leshy_fixture_dns_probe(dns_query_name)
     return {
         "version": command(["dpkg-query", "-W", "-f=${Version}", "kikimora"]),
         "active_profile": snapshot.get("active_profile"),
@@ -290,7 +413,7 @@ def capture_state() -> dict[str, Any]:
         "dns_status": command(["kk", "dns", "status"]),
         "leshy_config_sha256": leshy_config_sha,
         **protected_hashes,
-        "leshy_live_dns": live_dns,
+        "leshy_fixture_dns": fixture_dns,
     }
 
 
@@ -312,7 +435,7 @@ def evidence_state(value: dict[str, Any]) -> dict[str, Any]:
         "leshy_config_sha256": value["leshy_config_sha256"],
         "awg_profile_sha256": value["awg_profile_sha256"],
         "secret_tree_sha256": value["secret_tree_sha256"],
-        "leshy_live_dns": value["leshy_live_dns"],
+        "leshy_fixture_dns": value["leshy_fixture_dns"],
     }
 
 
@@ -458,7 +581,18 @@ def ordered_job_states(observations: list[dict[str, str]]) -> dict[str, dict[str
     return by_id
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dns-stub",
+        required=True,
+        help="path to the tracked linux/tests/toad/fixtures/dns-stub.py on this VM",
+    )
+    return parser.parse_args()
+
+
 def main() -> int:
+    args = parse_args()
     if os.geteuid() != 0:
         raise GateFailure("run this installed-systemd acceptance as root")
     if command(["dpkg-query", "-W", "-f=${Version}", "kikimora"]) != EXPECTED_VERSION:
@@ -471,6 +605,10 @@ def main() -> int:
         raise GateFailure("the protected installed-version recovery package is missing")
     if not CONFIG_PATH.is_file():
         raise GateFailure("generated Leshy config is missing")
+    dns_test_topology()
+    dns_status_before = command(["kk", "dns", "status"])
+    assert_system_dns_disabled(dns_status_before)
+    assert_dns_stub_port_free()
 
     backup_stat = EVIDENCE_DIR.stat()
     if backup_stat.st_uid != 0 or backup_stat.st_mode & 0o077:
@@ -479,11 +617,24 @@ def main() -> int:
         print("FAIL: refusing to overwrite evidence from an earlier acceptance attempt", file=sys.stderr)
         return 1
 
+    dns_scope_suffix = f"r8a-retirement-{uuid.uuid4().hex}.test"
+    dns_before_name = f"before.{dns_scope_suffix}"
+    dns_after_name = f"after.{dns_scope_suffix}"
     evidence: dict[str, Any] = {
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "candidate": EXPECTED_VERSION,
         "scenario": "synthetic disconnected OpenConnect managed-role retirement",
         "role": ROLE_NAME,
+        "dns_fixture": {
+            "listener": LESHY_DNS_LISTENER,
+            "upstream": DNS_STUB_UPSTREAM,
+            "stub_port": DNS_STUB_PORT,
+            "scope_suffix": dns_scope_suffix,
+            "before_query": dns_before_name,
+            "after_query": dns_after_name,
+            "expected_a": DNS_FIXTURE_A,
+            "system_dns_mode": "disabled",
+        },
         "steps": [],
         "result": "running",
     }
@@ -501,18 +652,23 @@ def main() -> int:
         "operation_id": "",
     }
     refusal_dropin: Path | None = None
+    dns_fixture_process: subprocess.Popen | None = None
     try:
-        before = capture_state()
+        dns_fixture_process = start_dns_fixture(Path(args.dns_stub), dns_scope_suffix)
+        evidence["dns_fixture"]["pid"] = dns_fixture_process.pid
+        before = capture_state(dns_before_name)
+        assert_dns_fixture_running(dns_fixture_process, "after the preflight Leshy query")
+        assert_system_dns_disabled(before["dns_status"])
         if before["version"] != EXPECTED_VERSION:
             raise GateFailure("package version changed during preflight")
         evidence["before"] = evidence_state(before)
-        evidence["live_dns_before"] = before["leshy_live_dns"]
+        evidence["fixture_dns_before"] = before["leshy_fixture_dns"]
         save_evidence(evidence)
-        if not before["leshy_live_dns"].get("ok"):
-            probe = before["leshy_live_dns"]
+        if not before["leshy_fixture_dns"].get("ok"):
+            probe = before["leshy_fixture_dns"]
             raise GateFailure(
-                f"preflight Leshy DNS query failed (status={probe.get('status')}, "
-                f"answers={probe.get('answer_count')})"
+                f"preflight Leshy fixture DNS query failed (status={probe.get('status')}, "
+                f"answers={probe.get('answer_count')}, values={probe.get('answers')})"
             )
         if lifecycle().get("adds") or lifecycle().get("retirements"):
             raise GateFailure("an unrelated managed-role lifecycle operation is already pending")
@@ -755,14 +911,16 @@ def main() -> int:
         evidence["retirement"]["last_observed"] = tombstone_last_observation
         if final_retirement is not None or final_lifecycle.get("adds"):
             raise GateFailure("the managed-role tombstone was not cleared after both proofs")
-        after = capture_state()
+        after = capture_state(dns_after_name)
+        assert_dns_fixture_running(dns_fixture_process, "after the post-start Leshy query")
+        assert_system_dns_disabled(after["dns_status"])
         assert_unchanged(before, after)
-        evidence["live_dns_after"] = after["leshy_live_dns"]
-        if not after["leshy_live_dns"].get("ok"):
-            probe = after["leshy_live_dns"]
+        evidence["fixture_dns_after"] = after["leshy_fixture_dns"]
+        if not after["leshy_fixture_dns"].get("ok"):
+            probe = after["leshy_fixture_dns"]
             raise GateFailure(
-                f"Leshy did not answer DNS after controlled startup "
-                f"(status={probe.get('status')}, answers={probe.get('answer_count')})"
+                f"Leshy did not return the scoped fixture answer after controlled startup "
+                f"(status={probe.get('status')}, answers={probe.get('answers')})"
             )
         pending_after_dns = [job for job in jobs_for() if job["unit"] in UNITS]
         if pending_after_dns:
@@ -829,6 +987,9 @@ def main() -> int:
                 raise GateFailure(f"production unit state/policy was not restored for {unit}")
         if unit_dependencies() != dependencies:
             raise GateFailure("service dependencies changed after restoring restart policies")
+        stop_dns_fixture(dns_fixture_process)
+        dns_fixture_process = None
+        evidence["dns_fixture"]["stopped"] = True
         evidence["result"] = "PASS"
         evidence["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
         save_evidence(evidence)
@@ -982,6 +1143,13 @@ def main() -> int:
                     "cleanup_warning",
                     "did not retry RemoveTunnel because lifecycle state could not be verified",
                 )
+        if dns_fixture_process is not None:
+            try:
+                stop_dns_fixture(dns_fixture_process)
+                evidence["dns_fixture"]["stopped"] = True
+                dns_fixture_process = None
+            except Exception:
+                evidence["cleanup_warning"] = "the owned DNS test fixture could not be stopped"
         try:
             save_evidence(evidence)
         except Exception:
