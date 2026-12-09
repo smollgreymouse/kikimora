@@ -30,6 +30,17 @@ stateful retry while lifecycle state is present. No retry ran. R8A and Ubuntu
 production readiness remain open; see the latest continuation in
 `docs/toad-steps/08d1-post-c709710-pre-c8r-audit-2026-11-17.md`.
 
+Asa's follow-up clarifies that `CreateOpenConnectTunnel → ok` with no immediate
+snapshot role is expected in managed mode: it durably stages the add, which Core
+promotes at startup. The current harness still treats that contract as failure
+and needs a staged-record/hash check plus a separate promotion step. Asa says the
+existing operation must continue without repeating Create; a controlled Core
+startup on normal package paths requires fresh authorization and must not be
+combined with the later retirement replay. The staged TOML hash matches its
+journal record, and protected recovery artifacts are root-only. Subsequent SSH
+helper calls reset during the remaining read-only checks, so current VM state is
+not re-certified beyond the successful checks already recorded.
+
 Authoritative reopened packets:
 
 ~~~text
