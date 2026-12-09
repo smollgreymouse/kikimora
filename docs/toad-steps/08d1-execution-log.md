@@ -12373,3 +12373,87 @@ baseline. If any identity/state differs, keep the journal and operation ID,
 remove temporary overrides, and stop without retrying or manually editing the
 tombstone. This is diagnostic-package acceptance only; R8A remains current,
 purge/cleanup acceptance and production readiness remain open.
+
+## R8A follow-up: installed-systemd harness hardening and live DNS blocker — 2026-12-09 03:21 UTC
+
+The Ubuntu VM remains at `192.168.1.51` (`ubuntu2604`). The canonical helper's
+discovery falls back to `.74`, so this check used the helper's explicit
+`--host 192.168.1.51`. Package `1.4.0+diag.20261209.1` is installed; Core, Leshy
+and `kikimora-leshy-dns.service` are active.
+
+Read-only DNS checks found system DNS mode disabled, Leshy DNS auto-recovery
+disabled, no active Leshy DNS interface, and `systemd-resolved` active. Leshy
+listens on UDP `127.0.0.1:15353`; no process listens on `15354`. A direct query to
+`127.0.0.1:15353` for `example.com` timed out. The current generated config points
+`default_upstream` to `127.0.0.1:15354`, a port documented in repository test
+fixtures as a stub endpoint. The origin of the persisted value is not known. No
+system DNS mode, upstream, VPN profile, package or service was changed.
+
+The tracked managed-role retirement harness was hardened after Asa's prior
+review. State-changing API calls use longer timeouts; the removal-attempt flag is
+set before calling `RemoveTunnel`, and cleanup never retries after an ambiguous
+removal or while lifecycle state exists. On a `systemctl start` client timeout,
+the harness checks for pending Core/Leshy jobs before restoring temporary
+`Restart=no` drop-ins and preserves those overrides while jobs remain or cannot
+be inspected. Job-state evidence retains the order of `waiting` and `running` for
+the same Leshy start-job ID. Startup acceptance brackets the API snapshot with
+stable Core/Leshy `InvocationID`s and requires both active units,
+`startup_ready`, `route_authority_ready`, and a cleared tombstone. It hashes
+`/etc/kikimora/toads/fra-amnwg.toml` and `/etc/kikimora/secrets` without exposing
+bytes, and records live Leshy DNS behavior before and after the controlled start.
+
+`python3 -m py_compile` passed on the Ubuntu VM after an initial indentation
+error was corrected. The acceptance harness was not run: its live DNS preflight
+is currently known to fail and therefore must stop before creating its synthetic
+role or touching systemd. The syntax-check copy is under VM `/tmp`, not release
+evidence. No Qt CTest or product acceptance ran in this follow-up. Stop point:
+request Asa review of the exact harness change and the DNS blocker, then continue
+only from that review. R8A and Ubuntu production readiness remain open.
+
+## Asa review of the stop point — 2026-12-09
+
+Asa confirms the prior corrections for ambiguous removal, pending-job-safe
+restart-policy cleanup, ordered same-job transitions, coherent invocation
+identity, and hash-only protection of the AWG config/secrets tree. A symlink is
+hashed as a link; its target bytes are not followed or included.
+
+The two residual result-integrity fixes from Asa's review are now in the tracked
+harness. A `systemctl start` client timeout is always a failed first-attempt gate,
+even if the job is later gone. After the live DNS query passes, the script checks
+for pending Core/Leshy jobs and obtains another coherent snapshot with unchanged
+invocation IDs before restoring restart policy. Failure evidence keeps the
+original `OperationID` and `resources_clean` phase separate from the last
+tombstone observation, so a late failure after clear records `cleared`.
+The updated source and VM copy match; VM-side `py_compile` passed. No stateful
+systemd acceptance was run.
+
+The current external `example.com` probe tests upstream reachability but does
+not distinguish policy application before/after role retirement. Asa says the
+timeout blocks this script's preflight but does not explain the configured
+`127.0.0.1:15354` value or establish a retirement replay defect. Whether DNS
+health is a prerequisite for the independent systemd acceptance remains an
+unresolved gate-contract question; do not alter that boundary without the
+decision. Read-only inspection of the protected pre-upgrade archive confirms the
+same `listen_address=127.0.0.1:15353` and
+`default_upstream=["127.0.0.1:15354"]` already existed at 2026-12-08 16:15 UTC.
+The current generated config mtime is 2026-12-09 02:40 UTC. Leshy logs at 03:03
+record an upstream timeout, failed upstream and SERVFAIL for `example.com`; the
+earlier writer/intent remains unknown. The package upgrade did not introduce the
+value. The installed-systemd scenario remains unrun, and no VM state changed.
+
+## Final Asa review and failure-evidence correction — 2026-12-09
+
+Asa confirmed that the final pending-job check is directly before removal of
+temporary `Restart=no` drop-ins and that the last lifecycle observation is read
+after optional synthetic-role cleanup. She then identified an evidence gap for
+an ambiguous `RemoveTunnel` call with no captured `OperationID` and no final
+tombstone. The harness now records that case as `last_observed.phase=absent` and
+`outcome=unknown`, including whether staged adds remain; `cleared` is reserved
+for a previously identified operation whose tombstone is no longer present.
+Asa confirms the correction; absence does not count as acceptance success.
+
+The host file and `.51` syntax-check copy match at SHA-256
+`18bbe7f3d9f6573c65d6903afa8f02430dd88740f39e59cc4c534c6a5c0b41df` and
+`python3 -m py_compile` passed on the Ubuntu VM. The stateful installed-systemd
+scenario did not run. The DNS preflight contract remains unresolved, so R8A and
+Ubuntu production readiness remain open. This is the requested review stop point.

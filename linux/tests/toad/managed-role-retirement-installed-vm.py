@@ -1,0 +1,992 @@
+#!/usr/bin/env python3
+"""One-shot installed-systemd proof for managed-role retirement on Ubuntu.
+
+Run only on the existing Ubuntu 26.04 lab VM at 192.168.1.51, as root, after
+an ordinary upgrade to the diagnostic candidate. The role and OpenConnect
+secret created here are synthetic; the secret is never printed or written to
+this evidence record.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+SOCKET_PATH = "/run/kikimora/core.sock"
+LIFECYCLE_PATH = Path("/var/lib/kikimora/core/managed-role-lifecycle.json")
+CONFIG_PATH = Path("/etc/kikimora/leshy/config.toml")
+AWG_CONFIG_PATH = Path("/etc/kikimora/toads/fra-amnwg.toml")
+SECRETS_DIR = Path("/etc/kikimora/secrets")
+ROLE_NAME = "codex-r8a-retirement-smoke"
+PROFILE_NAME = "default"
+EXPECTED_VERSION = "1.4.0+diag.20261209.1"
+EVIDENCE_DIR = Path("/var/backups/kikimora-pre-upgrade-20261209")
+EVIDENCE_PATH = EVIDENCE_DIR / "managed-retirement-systemd-acceptance.json"
+JOURNAL_PATH = EVIDENCE_DIR / "managed-retirement-systemd-acceptance.journal.log"
+DROPIN_NAME = "90-kikimora-retirement-acceptance.conf"
+UNITS = ("kikimora-core.service", "leshy.service")
+
+
+class GateFailure(RuntimeError):
+    pass
+
+
+def command(args: list[str], timeout: float = 15.0) -> str:
+    result = subprocess.run(
+        args,
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+    )
+    if result.returncode != 0:
+        raise GateFailure(f"command failed ({result.returncode}): {args[0]}")
+    return result.stdout.strip()
+
+
+def read_exact(conn: socket.socket, count: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < count:
+        part = conn.recv(count - len(chunks))
+        if not part:
+            raise GateFailure("Core API closed a partial frame")
+        chunks.extend(part)
+    return bytes(chunks)
+
+
+def api_call(method: str, *, timeout: float = 15.0, **fields: Any) -> dict[str, Any]:
+    payload = json.dumps(
+        {"version": 3, "method": method, **fields}, separators=(",", ":")
+    ).encode("utf-8")
+    if not payload or len(payload) > 1024 * 1024:
+        raise GateFailure("Core API request size is invalid")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(timeout)
+        conn.connect(SOCKET_PATH)
+        conn.sendall(struct.pack("!I", len(payload)) + payload)
+        size = struct.unpack("!I", read_exact(conn, 4))[0]
+        if size == 0 or size > 1024 * 1024:
+            raise GateFailure("Core API response size is invalid")
+        return json.loads(read_exact(conn, size))
+
+
+def api_snapshot(timeout: float = 15.0) -> dict[str, Any]:
+    response = api_call("Snapshot", timeout=timeout)
+    if not response.get("ok") or not isinstance(response.get("snapshot"), dict):
+        raise GateFailure("Core API did not return a readable snapshot")
+    return response["snapshot"]
+
+
+def find_role(snapshot: dict[str, Any], name: str) -> dict[str, Any] | None:
+    for role in snapshot.get("roles", []):
+        if role.get("id") == name:
+            return role
+    return None
+
+
+def role_signature(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    roles = []
+    for role in snapshot.get("roles", []):
+        roles.append(
+            {
+                "id": role.get("id", ""),
+                "protocol": role.get("protocol", ""),
+                "profiles": sorted(role.get("profiles", [])),
+                "desired_enabled": bool(role.get("desired_enabled", False)),
+            }
+        )
+    return sorted(roles, key=lambda item: item["id"])
+
+
+def assert_managed_direct(snapshot: dict[str, Any]) -> None:
+    if not snapshot.get("startup_ready") or snapshot.get("core_state") != "Ready":
+        raise GateFailure("Core is not startup-ready")
+    if not snapshot.get("route_authority_ready"):
+        raise GateFailure("Core route authority is not startup-ready")
+    if not snapshot.get("managed_mode"):
+        raise GateFailure("Core is not in managed mode")
+    if snapshot.get("active_profile") != PROFILE_NAME:
+        raise GateFailure("the expected active profile changed")
+    if snapshot.get("profile_defaults", {}).get(PROFILE_NAME) != "direct":
+        raise GateFailure("the active profile no longer defaults to direct")
+
+
+def lifecycle() -> dict[str, Any]:
+    try:
+        value = json.loads(LIFECYCLE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"adds": [], "retirements": []}
+    except (OSError, json.JSONDecodeError) as exc:
+        raise GateFailure("managed-role lifecycle record cannot be read") from exc
+    if not isinstance(value, dict):
+        raise GateFailure("managed-role lifecycle record has an invalid shape")
+    return value
+
+
+def find_retirement(value: dict[str, Any], name: str) -> dict[str, Any] | None:
+    for item in value.get("retirements", []):
+        if item.get("role") == name:
+            return item
+    return None
+
+
+def unit_show(unit: str, properties: list[str]) -> dict[str, str]:
+    output = command(
+        ["systemctl", "show", unit, "--no-pager", *[f"-p{prop}" for prop in properties]]
+    )
+    result: dict[str, str] = {}
+    for line in output.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            result[key] = value
+    return result
+
+
+def unit_dependencies() -> dict[str, dict[str, str]]:
+    return {
+        "core": unit_show("kikimora-core.service", ["Wants", "Before", "After"]),
+        "leshy": unit_show("leshy.service", ["Requires", "After", "Before"]),
+    }
+
+
+def assert_startup_dependencies(values: dict[str, dict[str, str]]) -> None:
+    core = values["core"]
+    leshy = values["leshy"]
+    if "leshy.service" not in core.get("Wants", "").split():
+        raise GateFailure("Core no longer Wants leshy.service")
+    if "leshy.service" not in core.get("Before", "").split():
+        raise GateFailure("Core no longer orders before leshy.service")
+    if "kikimora-core.service" not in leshy.get("Requires", "").split():
+        raise GateFailure("Leshy no longer Requires kikimora-core.service")
+    if "kikimora-core.service" not in leshy.get("After", "").split():
+        raise GateFailure("Leshy no longer orders after kikimora-core.service")
+
+
+def lifecycle_summary(value: dict[str, Any]) -> dict[str, Any]:
+    item = find_retirement(value, ROLE_NAME)
+    if item is None:
+        return {"present": False}
+    return {
+        "present": True,
+        "role": ROLE_NAME,
+        "phase": item.get("phase", ""),
+        "operation_id": item.get("operation_id", ""),
+    }
+
+
+def normalize_resolver(text: str) -> str:
+    return re.sub(r"(?m)^Link \d+ \(([^)]+)\)$", r"Link (\1)", text).strip()
+
+
+def protected_path_digest(path: Path) -> str:
+    """Hash names, ownership, permissions and bytes without exposing contents."""
+    digest = hashlib.sha256()
+
+    def add_entry(entry: Path, relative: str) -> None:
+        info = entry.lstat()
+        digest.update(relative.encode("utf-8", errors="surrogateescape"))
+        digest.update(b"\0")
+        digest.update(f"{stat.S_IFMT(info.st_mode)}:{stat.S_IMODE(info.st_mode)}:{info.st_uid}:{info.st_gid}".encode())
+        digest.update(b"\0")
+        if stat.S_ISLNK(info.st_mode):
+            digest.update(os.readlink(entry).encode("utf-8", errors="surrogateescape"))
+        elif stat.S_ISREG(info.st_mode):
+            with entry.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        elif not stat.S_ISDIR(info.st_mode):
+            raise GateFailure("protected VPN state contains an unexpected file type")
+
+    if path.is_symlink() or not path.exists():
+        raise GateFailure(f"protected VPN baseline path is missing or is a symlink: {path}")
+    if path.is_file():
+        add_entry(path, ".")
+    elif path.is_dir():
+        add_entry(path, ".")
+        for root, directories, files in os.walk(path, followlinks=False):
+            directories.sort()
+            files.sort()
+            parent = Path(root)
+            entries = [parent / name for name in directories + files]
+            for entry in entries:
+                add_entry(entry, entry.relative_to(path).as_posix())
+    else:
+        raise GateFailure("protected VPN baseline path is not a regular file or directory")
+    return digest.hexdigest()
+
+
+def protected_profile_hashes() -> dict[str, str]:
+    return {
+        "awg_profile_sha256": protected_path_digest(AWG_CONFIG_PATH),
+        "secret_tree_sha256": protected_path_digest(SECRETS_DIR),
+    }
+
+
+def leshy_live_dns_probe() -> dict[str, Any]:
+    try:
+        config = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        listen_address = str(config["server"]["listen_address"])
+        host, port_text = listen_address.rsplit(":", 1)
+        port = int(port_text)
+    except (OSError, KeyError, ValueError, tomllib.TOMLDecodeError):
+        return {"ok": False, "status": "invalid_listener", "answer_count": 0}
+    if host not in ("127.0.0.1", "::1") or not 1 <= port <= 65535:
+        return {"ok": False, "status": "invalid_listener", "answer_count": 0}
+    try:
+        result = subprocess.run(
+            ["dig", f"@{host}", "-p", str(port), "example.com", "A", "+time=2", "+tries=1", "+noall", "+comments", "+answer"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {"ok": False, "status": "timeout", "answer_count": 0}
+    status_match = re.search(r"status: ([A-Z]+)", result.stdout)
+    answer_match = re.search(r"ANSWER: (\d+)", result.stdout)
+    status = status_match.group(1) if status_match else "no_response"
+    answer_count = int(answer_match.group(1)) if answer_match else 0
+    return {
+        "ok": result.returncode == 0 and status == "NOERROR" and answer_count >= 1,
+        "status": status,
+        "answer_count": answer_count,
+    }
+
+
+def capture_state() -> dict[str, Any]:
+    snapshot = api_snapshot()
+    assert_managed_direct(snapshot)
+    try:
+        leshy_config_sha = hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise GateFailure("generated Leshy configuration is not readable") from exc
+    protected_hashes = protected_profile_hashes()
+    live_dns = leshy_live_dns_probe()
+    return {
+        "version": command(["dpkg-query", "-W", "-f=${Version}", "kikimora"]),
+        "active_profile": snapshot.get("active_profile"),
+        "profile_defaults": snapshot.get("profile_defaults", {}),
+        "role_signature": role_signature(snapshot),
+        "routes": command(["ip", "route", "show", "table", "main"]),
+        "rules": command(["ip", "rule", "show"]),
+        "resolver": normalize_resolver(command(["resolvectl", "status"])),
+        "dns_status": command(["kk", "dns", "status"]),
+        "leshy_config_sha256": leshy_config_sha,
+        **protected_hashes,
+        "leshy_live_dns": live_dns,
+    }
+
+
+def state_digest(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def evidence_state(value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "package_version": value["version"],
+        "active_profile": value["active_profile"],
+        "profile_default": value["profile_defaults"].get(PROFILE_NAME),
+        "role_names": [item["id"] for item in value["role_signature"]],
+        "route_table_sha256": state_digest(value["routes"]),
+        "policy_rules_sha256": state_digest(value["rules"]),
+        "resolver_state_sha256": state_digest(value["resolver"]),
+        "dns_mode_sha256": state_digest(value["dns_status"]),
+        "leshy_config_sha256": value["leshy_config_sha256"],
+        "awg_profile_sha256": value["awg_profile_sha256"],
+        "secret_tree_sha256": value["secret_tree_sha256"],
+        "leshy_live_dns": value["leshy_live_dns"],
+    }
+
+
+def assert_unchanged(before: dict[str, Any], after: dict[str, Any]) -> None:
+    for key in (
+        "active_profile",
+        "profile_defaults",
+        "role_signature",
+        "routes",
+        "rules",
+        "resolver",
+        "dns_status",
+        "leshy_config_sha256",
+        "awg_profile_sha256",
+        "secret_tree_sha256",
+    ):
+        if before[key] != after[key]:
+            raise GateFailure(f"protected baseline changed: {key}")
+
+
+def write_dropin(unit: str, content: str) -> Path:
+    directory = Path("/run/systemd/system") / f"{unit}.d"
+    path = directory / DROPIN_NAME
+    if path.exists():
+        raise GateFailure(f"refusing to overwrite an existing drop-in for {unit}")
+    directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return path
+
+
+def remove_dropin(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return
+    try:
+        path.parent.rmdir()
+    except OSError:
+        pass
+
+
+def save_evidence(value: dict[str, Any]) -> None:
+    EVIDENCE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if EVIDENCE_DIR.stat().st_uid != 0 or EVIDENCE_DIR.stat().st_mode & 0o077:
+        raise GateFailure("VM evidence directory is not root-only")
+    fd, temporary_name = tempfile.mkstemp(prefix=".retirement-", dir=EVIDENCE_DIR)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_name, EVIDENCE_PATH)
+        os.chmod(EVIDENCE_PATH, 0o600)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def jobs_for(unit: str | None = None) -> list[dict[str, str]]:
+    output = command(["systemctl", "list-jobs", "--no-legend", "--no-pager"])
+    jobs = []
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and (unit is None or fields[1] == unit):
+            jobs.append(
+                {"id": fields[0], "unit": fields[1], "type": fields[2], "state": fields[3]}
+            )
+    return jobs
+
+
+def monitor_jobs(stop: threading.Event, observations: list[dict[str, str]]) -> None:
+    while not stop.is_set():
+        try:
+            observations.extend(jobs_for("leshy.service"))
+        except (GateFailure, subprocess.TimeoutExpired):
+            pass
+        stop.wait(0.025)
+
+
+def wait_active(units: tuple[str, ...], timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(unit_show(unit, ["ActiveState"]).get("ActiveState") == "active" for unit in units):
+            if not [job for job in jobs_for() if job["unit"] in units]:
+                return
+        time.sleep(0.1)
+    raise GateFailure("Core/Leshy did not become active with no pending Leshy job")
+
+
+def coherent_startup_snapshot(timeout: float) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            core_before = unit_show("kikimora-core.service", ["ActiveState", "InvocationID"])
+            leshy_before = unit_show("leshy.service", ["ActiveState", "InvocationID"])
+            snapshot = api_snapshot(timeout=5.0)
+            core_after = unit_show("kikimora-core.service", ["ActiveState", "InvocationID"])
+            leshy_after = unit_show("leshy.service", ["ActiveState", "InvocationID"])
+            retirement = find_retirement(lifecycle(), ROLE_NAME)
+            if (
+                core_before == core_after
+                and leshy_before == leshy_after
+                and core_after.get("ActiveState") == "active"
+                and leshy_after.get("ActiveState") == "active"
+                and core_after.get("InvocationID")
+                and leshy_after.get("InvocationID")
+                and snapshot.get("startup_ready") is True
+                and snapshot.get("route_authority_ready") is True
+                and snapshot.get("core_state") == "Ready"
+                and retirement is None
+            ):
+                return snapshot, core_after, leshy_after
+        except (GateFailure, OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            pass
+        time.sleep(0.1)
+    raise GateFailure(
+        "Core/Leshy did not produce a coherent Ready snapshot with stable invocations, "
+        "route authority, and a cleared retirement tombstone"
+    )
+
+
+def ordered_job_states(observations: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
+    by_id: dict[str, dict[str, Any]] = {}
+    for observation in observations:
+        current = by_id.setdefault(
+            observation["id"], {"unit": observation["unit"], "type": observation["type"], "states": []}
+        )
+        if current["unit"] != observation["unit"] or current["type"] != observation["type"]:
+            raise GateFailure("a systemd job identity changed during startup")
+        states = current["states"]
+        if not states or states[-1] != observation["state"]:
+            states.append(observation["state"])
+    return by_id
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        raise GateFailure("run this installed-systemd acceptance as root")
+    if command(["dpkg-query", "-W", "-f=${Version}", "kikimora"]) != EXPECTED_VERSION:
+        raise GateFailure("the expected diagnostic candidate is not installed")
+    if not EVIDENCE_DIR.is_dir() or not (EVIDENCE_DIR / "baseline.after-upgrade.txt").is_file():
+        raise GateFailure("the protected pre-upgrade backup and baseline are missing")
+    if not (EVIDENCE_DIR / "kikimora-system-data.tar.gz").is_file():
+        raise GateFailure("the protected VPN/configuration archive is missing")
+    if not (EVIDENCE_DIR / "kikimora_1.4.0+diag.20261207.12_amd64.deb").is_file():
+        raise GateFailure("the protected installed-version recovery package is missing")
+    if not CONFIG_PATH.is_file():
+        raise GateFailure("generated Leshy config is missing")
+
+    backup_stat = EVIDENCE_DIR.stat()
+    if backup_stat.st_uid != 0 or backup_stat.st_mode & 0o077:
+        raise GateFailure("protected VM backup directory permissions changed")
+    if EVIDENCE_PATH.exists() or JOURNAL_PATH.exists():
+        print("FAIL: refusing to overwrite evidence from an earlier acceptance attempt", file=sys.stderr)
+        return 1
+
+    evidence: dict[str, Any] = {
+        "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        "candidate": EXPECTED_VERSION,
+        "scenario": "synthetic disconnected OpenConnect managed-role retirement",
+        "role": ROLE_NAME,
+        "steps": [],
+        "result": "running",
+    }
+    owned_dropins: list[Path] = []
+    restart_dropins: list[Path] = []
+    synthetic_created = False
+    creation_attempted = False
+    creation_response_received = False
+    removal_attempted = False
+    tombstone_operation_id = ""
+    tombstone_original_phase = ""
+    tombstone_last_observation: dict[str, Any] = {
+        "present": False,
+        "phase": "not_observed",
+        "operation_id": "",
+    }
+    refusal_dropin: Path | None = None
+    try:
+        before = capture_state()
+        if before["version"] != EXPECTED_VERSION:
+            raise GateFailure("package version changed during preflight")
+        evidence["before"] = evidence_state(before)
+        evidence["live_dns_before"] = before["leshy_live_dns"]
+        save_evidence(evidence)
+        if not before["leshy_live_dns"].get("ok"):
+            probe = before["leshy_live_dns"]
+            raise GateFailure(
+                f"preflight Leshy DNS query failed (status={probe.get('status')}, "
+                f"answers={probe.get('answer_count')})"
+            )
+        if lifecycle().get("adds") or lifecycle().get("retirements"):
+            raise GateFailure("an unrelated managed-role lifecycle operation is already pending")
+        if find_role(api_snapshot(), ROLE_NAME) is not None:
+            raise GateFailure("the synthetic role name is already in use")
+
+        core_before = unit_show(
+            "kikimora-core.service", ["ActiveState", "Restart", "NRestarts", "InvocationID"]
+        )
+        leshy_before = unit_show(
+            "leshy.service",
+            [
+                "ActiveState",
+                "Restart",
+                "NRestarts",
+                "InvocationID",
+                "ExecStartPre",
+                "Result",
+                "RefuseManualStop",
+            ],
+        )
+        if core_before.get("ActiveState") != "active" or leshy_before.get("ActiveState") != "active":
+            raise GateFailure("Core and Leshy must both be active before the test")
+        if core_before.get("Restart") != "on-failure" or leshy_before.get("Restart") != "on-failure":
+            raise GateFailure("the production restart policies are not at their expected baseline")
+        if leshy_before.get("RefuseManualStop", "").lower() in ("yes", "true", "1"):
+            raise GateFailure("Leshy already refuses manual stop before the test")
+        dependencies = unit_dependencies()
+        assert_startup_dependencies(dependencies)
+        if "wait-leshy-startup" not in leshy_before.get("ExecStartPre", ""):
+            raise GateFailure("the installed Leshy ExecStartPre startup check is missing")
+        if not core_before.get("InvocationID") or not leshy_before.get("InvocationID"):
+            raise GateFailure("the running Core or Leshy invocation has no identity")
+
+        snapshot = api_snapshot()
+        assert_managed_direct(snapshot)
+        creation_attempted = True
+        response = api_call(
+            "CreateOpenConnectTunnel",
+            timeout=60.0,
+            openconnect={
+                "name": ROLE_NAME,
+                "profile": PROFILE_NAME,
+                "gateway": "vpn.invalid",
+                "username": "synthetic-acceptance-only",
+                "auth_method": "password",
+                "secret": "synthetic-not-a-real-credential",
+            },
+        )
+        creation_response_received = True
+        if not response.get("ok"):
+            raise GateFailure("Core rejected creation of the synthetic OpenConnect role")
+        synthetic_created = True
+        snapshot = response.get("snapshot") or api_snapshot()
+        role = find_role(snapshot, ROLE_NAME)
+        if role is None or role.get("protocol") != "openconnect":
+            raise GateFailure("the created synthetic OpenConnect role is missing")
+        if role.get("desired_enabled") or (role.get("session") or {}).get("connected"):
+            raise GateFailure("the synthetic role unexpectedly became desired or connected")
+        assert_managed_direct(snapshot)
+        evidence["steps"].append("synthetic managed OpenConnect role created, disconnected")
+        evidence["before"] = evidence_state(before)
+        save_evidence(evidence)
+
+        refusal_dropin = write_dropin(
+            "leshy.service", "[Unit]\nRefuseManualStop=yes\n"
+        )
+        owned_dropins.append(refusal_dropin)
+        command(["systemctl", "daemon-reload"])
+        refusal_state = unit_show("leshy.service", ["RefuseManualStop", "ActiveState", "InvocationID", "NRestarts"])
+        if refusal_state.get("RefuseManualStop", "").lower() not in ("yes", "true", "1"):
+            raise GateFailure("systemd did not load the temporary RefuseManualStop guard")
+        if refusal_state.get("InvocationID") != leshy_before.get("InvocationID"):
+            raise GateFailure("Leshy invocation changed while installing the restart guard")
+
+        removal_attempted = True
+        remove_response = api_call("RemoveTunnel", timeout=90.0, role=ROLE_NAME)
+        if remove_response.get("ok"):
+            raise GateFailure("Leshy restart unexpectedly succeeded; no replay tombstone was prepared")
+        error = str(remove_response.get("error", ""))
+        if "systemctl restart leshy.service" not in error:
+            raise GateFailure("role removal failed for a reason other than the guarded Leshy restart")
+        record = lifecycle()
+        retirement = find_retirement(record, ROLE_NAME)
+        if record.get("adds") or retirement is None:
+            raise GateFailure("the expected retirement tombstone was not retained")
+        if retirement.get("phase") != "resources_clean" or not retirement.get("operation_id"):
+            raise GateFailure("the retained tombstone is not the expected resources_clean operation")
+        tombstone_operation_id = str(retirement["operation_id"])
+        tombstone_original_phase = str(retirement["phase"])
+        tombstone_last_observation = {
+            "present": True,
+            "phase": tombstone_original_phase,
+            "operation_id": tombstone_operation_id,
+        }
+        leshy_after_refusal = unit_show(
+            "leshy.service", ["ActiveState", "InvocationID", "NRestarts", "Result"]
+        )
+        if leshy_after_refusal.get("ActiveState") != "active":
+            raise GateFailure("systemd stopped Leshy while refusing the restart")
+        if leshy_after_refusal.get("InvocationID") != leshy_before.get("InvocationID"):
+            raise GateFailure("Leshy invocation changed despite the restart refusal")
+        if leshy_after_refusal.get("NRestarts") != leshy_before.get("NRestarts"):
+            raise GateFailure("Leshy restarted while preparing the tombstone")
+        if CONFIG_PATH.exists() and ROLE_NAME in CONFIG_PATH.read_text(encoding="utf-8"):
+            raise GateFailure("synthetic role still appears in generated Leshy policy")
+
+        remove_dropin(refusal_dropin)
+        command(["systemctl", "daemon-reload"])
+        owned_dropins.remove(refusal_dropin)
+        refusal_dropin = None
+        if unit_show("leshy.service", ["RefuseManualStop"]).get("RefuseManualStop", "").lower() in ("yes", "true", "1"):
+            raise GateFailure("temporary Leshy restart guard was not removed")
+        evidence["steps"].append("systemd refused the Leshy restart before stop; tombstone retained")
+        evidence["retirement"] = {
+            "operation_id": tombstone_operation_id,
+            "original_phase": tombstone_original_phase,
+            "last_observed": tombstone_last_observation,
+            "leshy_invocation_before": leshy_before["InvocationID"],
+            "leshy_invocation_after_refusal": leshy_after_refusal["InvocationID"],
+        }
+        save_evidence(evidence)
+
+        for unit in UNITS:
+            path = write_dropin(unit, "[Service]\nRestart=no\n")
+            restart_dropins.append(path)
+            owned_dropins.append(path)
+        command(["systemctl", "daemon-reload"])
+        for unit in UNITS:
+            if unit_show(unit, ["Restart"]).get("Restart") != "no":
+                raise GateFailure(f"temporary Restart=no was not loaded for {unit}")
+        if unit_dependencies() != dependencies:
+            raise GateFailure("temporary restart overrides changed service dependencies")
+
+        command(["systemctl", "stop", "kikimora-core.service", "leshy.service"], timeout=30.0)
+        for unit in UNITS:
+            if unit_show(unit, ["ActiveState"]).get("ActiveState") != "inactive":
+                raise GateFailure(f"{unit} did not stop for the controlled start")
+        record = lifecycle()
+        retirement = find_retirement(record, ROLE_NAME)
+        tombstone_last_observation = (
+            {
+                "present": False,
+                "phase": "absent_before_start",
+                "operation_id": "",
+            }
+            if retirement is None
+            else {
+                "present": True,
+                "phase": str(retirement.get("phase", "unknown")),
+                "operation_id": str(retirement.get("operation_id", "")),
+            }
+        )
+        evidence["retirement"]["last_observed"] = tombstone_last_observation
+        if retirement is None or retirement.get("operation_id") != tombstone_operation_id or retirement.get("phase") != "resources_clean":
+            raise GateFailure("the original retirement identity changed before Core startup")
+
+        jobs: list[dict[str, str]] = []
+        monitor_stop = threading.Event()
+        monitor = threading.Thread(target=monitor_jobs, args=(monitor_stop, jobs), daemon=True)
+        started = datetime.now(timezone.utc)
+        monitor.start()
+        try:
+            try:
+                command(["systemctl", "start", "kikimora-core.service"], timeout=100.0)
+            except subprocess.TimeoutExpired as exc:
+                pending = [job for job in jobs_for() if job["unit"] in UNITS]
+                evidence["controlled_start_client_timeout"] = True
+                evidence["pending_jobs_after_start_timeout"] = pending
+                if pending:
+                    raise GateFailure(
+                        "systemctl start timed out while Core/Leshy unit jobs remained pending; "
+                        "Restart=no overrides are being preserved"
+                    ) from exc
+                raise GateFailure(
+                    "systemctl start client timed out; the first-attempt startup result "
+                    "is not accepted even though no Core/Leshy job remains"
+                ) from exc
+            wait_active(UNITS, 75.0)
+            final_snapshot, coherent_core, coherent_leshy = coherent_startup_snapshot(20.0)
+        finally:
+            monitor_stop.set()
+            monitor.join(timeout=3.0)
+
+        unique_jobs = ordered_job_states(jobs)
+        if len(unique_jobs) != 1:
+            raise GateFailure("did not observe exactly one Leshy startup job")
+        job_id, job = next(iter(unique_jobs.items()))
+        if job["unit"] != "leshy.service" or job["type"] != "start" or not (
+            "waiting" in job["states"]
+            and "running" in job["states"]
+            and job["states"].index("waiting") < job["states"].index("running")
+        ):
+            raise GateFailure("the same Leshy start job did not pass waiting to running")
+
+        core_after = unit_show(
+            "kikimora-core.service", ["ActiveState", "InvocationID", "NRestarts", "Restart"]
+        )
+        leshy_after = unit_show(
+            "leshy.service",
+            ["ActiveState", "InvocationID", "NRestarts", "Restart", "ExecStartPre", "Result"],
+        )
+        if core_after.get("ActiveState") != "active" or leshy_after.get("ActiveState") != "active":
+            raise GateFailure("Core and Leshy are not active after controlled startup")
+        if (
+            core_after.get("InvocationID") != coherent_core.get("InvocationID")
+            or leshy_after.get("InvocationID") != coherent_leshy.get("InvocationID")
+        ):
+            raise GateFailure("Core or Leshy invocation changed after the coherent startup snapshot")
+        if core_after.get("Restart") != "no" or leshy_after.get("Restart") != "no":
+            raise GateFailure("controlled startup did not run under temporary Restart=no")
+        if core_after.get("NRestarts") != core_before.get("NRestarts"):
+            raise GateFailure("Core automatically retried during the controlled startup")
+        if leshy_after.get("NRestarts") != leshy_before.get("NRestarts"):
+            raise GateFailure("Leshy automatically retried during the controlled startup")
+        if not core_after.get("InvocationID") or core_after.get("InvocationID") == core_before.get("InvocationID"):
+            raise GateFailure("the controlled Core start did not create a new invocation")
+        if leshy_after.get("InvocationID") == leshy_before.get("InvocationID"):
+            raise GateFailure("the queued Leshy job did not create a new invocation")
+        prestart = leshy_after.get("ExecStartPre", "")
+        if "wait-leshy-startup" not in prestart or "code=exited" not in prestart or "status=0" not in prestart:
+            raise GateFailure("the first Leshy ExecStartPre did not pass")
+        if leshy_after.get("Result") != "success":
+            raise GateFailure("the Leshy startup result is not successful")
+
+        assert_managed_direct(final_snapshot)
+        if find_role(final_snapshot, ROLE_NAME) is not None:
+            raise GateFailure("the retired synthetic role reappeared after startup")
+        final_lifecycle = lifecycle()
+        final_retirement = find_retirement(final_lifecycle, ROLE_NAME)
+        tombstone_last_observation = (
+            {"present": False, "phase": "cleared", "operation_id": ""}
+            if final_retirement is None
+            else {
+                "present": True,
+                "phase": str(final_retirement.get("phase", "unknown")),
+                "operation_id": str(final_retirement.get("operation_id", "")),
+            }
+        )
+        evidence["retirement"]["last_observed"] = tombstone_last_observation
+        if final_retirement is not None or final_lifecycle.get("adds"):
+            raise GateFailure("the managed-role tombstone was not cleared after both proofs")
+        after = capture_state()
+        assert_unchanged(before, after)
+        evidence["live_dns_after"] = after["leshy_live_dns"]
+        if not after["leshy_live_dns"].get("ok"):
+            probe = after["leshy_live_dns"]
+            raise GateFailure(
+                f"Leshy did not answer DNS after controlled startup "
+                f"(status={probe.get('status')}, answers={probe.get('answer_count')})"
+            )
+        pending_after_dns = [job for job in jobs_for() if job["unit"] in UNITS]
+        if pending_after_dns:
+            raise GateFailure("Core/Leshy has a pending systemd job after the DNS probe")
+        post_dns_snapshot, post_dns_core, post_dns_leshy = coherent_startup_snapshot(10.0)
+        assert_managed_direct(post_dns_snapshot)
+        post_dns_lifecycle = lifecycle()
+        post_dns_retirement = find_retirement(post_dns_lifecycle, ROLE_NAME)
+        tombstone_last_observation = (
+            {"present": False, "phase": "cleared", "operation_id": ""}
+            if post_dns_retirement is None
+            else {
+                "present": True,
+                "phase": str(post_dns_retirement.get("phase", "unknown")),
+                "operation_id": str(post_dns_retirement.get("operation_id", "")),
+            }
+        )
+        evidence["retirement"]["last_observed"] = tombstone_last_observation
+        if post_dns_retirement is not None or post_dns_lifecycle.get("adds"):
+            raise GateFailure("managed-role lifecycle state reappeared after the DNS probe")
+        if (
+            post_dns_core.get("InvocationID") != coherent_core.get("InvocationID")
+            or post_dns_leshy.get("InvocationID") != coherent_leshy.get("InvocationID")
+        ):
+            raise GateFailure("Core or Leshy invocation changed after the DNS probe")
+        evidence["controlled_start"] = {
+            "started_at_utc": started.isoformat(),
+            "leshy_job_id": job_id,
+            "leshy_job_type": job["type"],
+            "leshy_job_states": job["states"],
+            "core_invocation": core_after.get("InvocationID", ""),
+            "leshy_invocation": leshy_after.get("InvocationID", ""),
+            "core_nrestarts": core_after.get("NRestarts", ""),
+            "leshy_nrestarts": leshy_after.get("NRestarts", ""),
+            "leshy_execstartpre_passed": True,
+            "tombstone_cleared": True,
+        }
+        evidence["after"] = evidence_state(after)
+        evidence["steps"].append("same queued Leshy start job passed ExecStartPre; tombstone cleared")
+
+        core_before_restore = unit_show("kikimora-core.service", ["ActiveState", "InvocationID"])
+        leshy_before_restore = unit_show("leshy.service", ["ActiveState", "InvocationID"])
+        if (
+            core_before_restore.get("ActiveState") != "active"
+            or leshy_before_restore.get("ActiveState") != "active"
+            or core_before_restore.get("InvocationID") != coherent_core.get("InvocationID")
+            or leshy_before_restore.get("InvocationID") != coherent_leshy.get("InvocationID")
+        ):
+            raise GateFailure("Core/Leshy changed immediately before policy restore")
+
+        pending_before_restore = [job for job in jobs_for() if job["unit"] in UNITS]
+        if pending_before_restore:
+            raise GateFailure("Core/Leshy has a pending systemd job immediately before policy restore")
+
+        for path in list(restart_dropins):
+            remove_dropin(path)
+        command(["systemctl", "daemon-reload"])
+        for path in list(restart_dropins):
+            owned_dropins.remove(path)
+            restart_dropins.remove(path)
+        for unit in UNITS:
+            props = unit_show(unit, ["ActiveState", "Restart"])
+            if props.get("ActiveState") != "active" or props.get("Restart") != "on-failure":
+                raise GateFailure(f"production unit state/policy was not restored for {unit}")
+        if unit_dependencies() != dependencies:
+            raise GateFailure("service dependencies changed after restoring restart policies")
+        evidence["result"] = "PASS"
+        evidence["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
+        save_evidence(evidence)
+        journal = command(
+            [
+                "journalctl",
+                "--since",
+                started.strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "-u",
+                "kikimora-core.service",
+                "-u",
+                "leshy.service",
+                "--no-pager",
+                "-o",
+                "short-iso",
+            ],
+            timeout=30.0,
+        )
+        JOURNAL_PATH.write_text(journal + "\n", encoding="utf-8")
+        os.chmod(JOURNAL_PATH, 0o600)
+        print(f"PASS: managed retirement startup proof; operation_id={tombstone_operation_id}; leshy_job={job_id}")
+        print(f"Evidence: {EVIDENCE_PATH}")
+        return 0
+    except (GateFailure, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        evidence["result"] = "FAIL"
+        evidence["failure"] = str(exc)
+        if tombstone_operation_id:
+            evidence["retirement"] = {
+                "operation_id": tombstone_operation_id,
+                "original_phase": tombstone_original_phase,
+                "last_observed": tombstone_last_observation,
+            }
+        try:
+            save_evidence(evidence)
+        except Exception:
+            pass
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        reload_needed = False
+        for path in list(owned_dropins):
+            if path in restart_dropins:
+                continue
+            try:
+                remove_dropin(path)
+                owned_dropins.remove(path)
+                reload_needed = True
+            except Exception:
+                evidence["cleanup_warning"] = "temporary refusal guard could not be removed"
+        if restart_dropins:
+            try:
+                pending = [job for job in jobs_for() if job["unit"] in UNITS]
+            except Exception:
+                pending = [{"unit": "unknown", "state": "unknown"}]
+            if pending:
+                evidence["cleanup_warning"] = (
+                    "preserved temporary Restart=no drop-ins because pending unit jobs "
+                    "remain or could not be inspected"
+                )
+                evidence["pending_jobs_at_cleanup"] = pending
+            else:
+                for path in list(restart_dropins):
+                    try:
+                        remove_dropin(path)
+                        restart_dropins.remove(path)
+                        if path in owned_dropins:
+                            owned_dropins.remove(path)
+                        reload_needed = True
+                    except Exception:
+                        evidence["cleanup_warning"] = "a temporary Restart=no drop-in could not be removed"
+        if reload_needed:
+            try:
+                command(["systemctl", "daemon-reload"])
+            except Exception:
+                evidence["cleanup_warning"] = "temporary systemd drop-ins were removed but reload failed"
+        if not removal_attempted and creation_attempted and not creation_response_received:
+            evidence.setdefault(
+                "cleanup_warning",
+                "creation outcome was uncertain; synthetic-role cleanup was not retried",
+            )
+        elif not removal_attempted and synthetic_created:
+            try:
+                record = lifecycle()
+                if record.get("adds") or record.get("retirements"):
+                    evidence["cleanup_warning"] = (
+                        "preserved the synthetic role because managed-role lifecycle state exists"
+                    )
+                elif find_role(api_snapshot(), ROLE_NAME) is not None:
+                    removal_attempted = True
+                    cleanup = api_call("RemoveTunnel", timeout=90.0, role=ROLE_NAME)
+                    if cleanup.get("ok"):
+                        evidence.setdefault("steps", []).append(
+                            "synthetic role cleaned after pre-tombstone failure"
+                        )
+                    else:
+                        evidence["cleanup_warning"] = (
+                            "synthetic-role cleanup returned an error; no retry was attempted"
+                        )
+            except Exception:
+                evidence["cleanup_warning"] = (
+                    "synthetic-role cleanup outcome could not be verified; no retry was attempted"
+                )
+        if removal_attempted:
+            try:
+                final_record = lifecycle()
+                final_retirement = find_retirement(final_record, ROLE_NAME)
+                tombstone_last_observation = (
+                    {
+                        "present": False,
+                        "phase": "cleared" if tombstone_operation_id else "absent",
+                        "operation_id": "",
+                    }
+                    if final_retirement is None
+                    else {
+                        "present": True,
+                        "phase": str(final_retirement.get("phase", "unknown")),
+                        "operation_id": str(final_retirement.get("operation_id", "")),
+                    }
+                )
+                if tombstone_operation_id:
+                    evidence.setdefault(
+                        "retirement",
+                        {
+                            "operation_id": tombstone_operation_id,
+                            "original_phase": tombstone_original_phase,
+                        },
+                    )["last_observed"] = tombstone_last_observation
+                elif final_retirement is not None:
+                    tombstone_operation_id = str(final_retirement.get("operation_id", ""))
+                    tombstone_original_phase = str(final_retirement.get("phase", "unknown"))
+                    evidence["retirement"] = {
+                        "operation_id": tombstone_operation_id,
+                        "original_phase": tombstone_original_phase,
+                        "last_observed": tombstone_last_observation,
+                    }
+                else:
+                    evidence["retirement"] = {
+                        "operation_id": "",
+                        "original_phase": "unknown",
+                        "last_observed": tombstone_last_observation,
+                        "outcome": "unknown",
+                        "adds_present": bool(final_record.get("adds")),
+                    }
+                if final_record.get("adds") or final_record.get("retirements"):
+                    evidence.setdefault(
+                        "cleanup_warning",
+                        "did not retry RemoveTunnel; inspect the latest lifecycle observation",
+                    )
+            except Exception:
+                evidence.setdefault(
+                    "cleanup_warning",
+                    "did not retry RemoveTunnel because lifecycle state could not be verified",
+                )
+        try:
+            save_evidence(evidence)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
