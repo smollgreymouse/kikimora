@@ -657,6 +657,49 @@ Asa review and stop point (2026-12-08 21:14 UTC; Ubuntu VM `.51`):
   exact release-candidate acceptance. R8A remains current; installed-systemd,
   Qt CTest, exact-candidate and Ubuntu production-readiness gates remain open.
 
+### Diagnostic candidate recovered, protected backup, and ordinary upgrade — 2026-12-09 (Ubuntu `.51`)
+
+- After the first integrated build timed out, inspection found no running build
+  process or package. Under Asa's memory/headroom guidance, only the reproducible
+  `/tmp/kikimora-go-build` cache and obsolete
+  `/tmp/kikimora-diagnostic-candidate-dist` artifact were removed; sources, logs,
+  VPN data, and service state were retained. The bounded retry then completed.
+- The VM's `/var/tmp/kikimora-integrated-diagnostic-20261209/dist/SHA256SUMS`
+  verifies both artifacts: `.deb`
+  `65f8d380244dfd966a820b0de19096c90554084e5b70599b71d768320da5e753` and tar
+  `2f516f8e3bf08a897428f2c557c71c14ee7f8721cd7f4fea941518b033150bbc`. Build info
+  binds them to dirty source archive
+  `ce863c8faf96accd60f80a8e3f968467f5c366e19d0b9e7c6b2e5fff0e0e4eec`, base Git
+  SHA `bfcee05e5b751a6af5ffcf7b768cabaf05cee551`, and pinned Leshy SHA
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. This is diagnostic evidence, not
+  an exact release candidate.
+- Before installation, a root-only (`0700` directory, `0600` files) recovery set
+  was written under `/var/backups/kikimora-pre-upgrade-20261209/`: a tar of
+  `/etc/kikimora` and `/var/lib/kikimora`, the route/DNS/service baseline, and a
+  `dpkg-repack` recovery package for the previously installed
+  `1.4.0+diag.20261207.12`. The VPN archive includes the real profile data and is
+  not part of this repository. The archive excludes the live control socket.
+- The ordinary upgrade to `1.4.0+diag.20261209.1` completed on `.51`; no purge or
+  profile/config edit was performed. Core and Leshy are active. A protected
+  before/after comparison found the default route, policy rules, DNS, profile
+  default, and role state unchanged; the recreated `kk-fra-amnwg` interface got a
+  new ifindex. Core is Ready, while `fra-amnwg` remains Recovering awaiting its
+  AWG2 handshake and the aggregate remains Recovering. DNS remains on the
+  underlay resolver, so this is not production-ready evidence.
+- Asa's bounded review says the next gate may create a synthetic managed role,
+  make its Leshy restart fail only if systemd rejects the request before stopping
+  the current Leshy invocation, and verify the real `resources_clean` tombstone
+  and unchanged invocation. Then use temporary `Restart=no` policies for one
+  controlled Core startup, prove the exact queued Leshy job passes its first
+  `ExecStartPre` and the final policy/tombstone proofs, and restore the policies.
+  Stop on any mismatch; do not edit the tombstone manually or repeat a failed
+  attempt. Purge is not part of this gate.
+- The Qt production pin remains 6.8.3; 6.10.2 was used only for the accepted
+  diagnostic build. No Qt CTest suite ran, so the prior `ui-visual-state` /
+  aggregate-state failures remain open. R8A remains current; installed-systemd
+  acceptance, remaining R8A rows, exact-candidate acceptance and Ubuntu
+  production readiness remain open.
+
 Previous continuation snapshot (before installing the diagnostic retry build;
 historical and superseded by the snapshot above):
 

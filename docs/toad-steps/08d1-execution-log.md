@@ -12321,3 +12321,55 @@ installed-systemd retirement replay succeeds on the first attempt without
 timeout/retry, then continue exact release-candidate acceptance. R8A remains
 current; Qt CTest, installed-systemd, exact-candidate and Ubuntu
 production-readiness gates remain open.
+
+## 2026-12-09 — diagnostic artifact recovered, backup made, and ordinary upgrade
+
+SSH recovered through the canonical `scripts/lab/vm.py` helper at the explicitly
+configured Ubuntu `.51` address. The installed package was still
+`1.4.0+diag.20261207.12`; Core and Leshy were active. The timed-out first package
+build had no process or usable artifact. After removing only the two disposable
+build/cache directories identified in the roadmap, the bounded VM build
+completed. The package and tar archives both passed their VM `SHA256SUMS` check:
+
+- `.deb` SHA-256:
+  `65f8d380244dfd966a820b0de19096c90554084e5b70599b71d768320da5e753`
+- tar SHA-256:
+  `2f516f8e3bf08a897428f2c557c71c14ee7f8721cd7f4fea941518b033150bbc`
+
+The build is bound to the dirty source archive SHA
+`ce863c8faf96accd60f80a8e3f968467f5c366e19d0b9e7c6b2e5fff0e0e4eec`, base SHA
+`bfcee05e5b751a6af5ffcf7b768cabaf05cee551`, and pinned Leshy SHA
+`b87fea8d0145f9c5261b9854f8af2ac659fc0695`. The available Qt 6.10.2 SDK built
+the UI target; production Qt stays pinned at 6.8.3. No Qt CTest ran, and the
+earlier aggregate-state failures remain open.
+
+Before upgrade, a root-only recovery directory was created on the VM at
+`/var/backups/kikimora-pre-upgrade-20261209/`. It contains a protected archive of
+`/etc/kikimora` and `/var/lib/kikimora`, a baseline of package/service/role,
+route, policy-rule and DNS state, and an exact-version `dpkg-repack` recovery
+package for `1.4.0+diag.20261207.12`. Files have mode `0600` inside a `0700`
+root-owned directory. No VPN credential bytes were displayed or copied into the
+repository. The profile archive is VM-local and excludes the live Unix control
+socket.
+
+The ordinary `dpkg -i` upgrade to `1.4.0+diag.20261209.1` completed. It did not
+purge the application or edit profiles. The before/after protected baseline
+diff showed only the package version and the recreated AWG interface ifindex
+changed; both units stayed active, the role remained Recovering with the same
+AWG2-handshake reason, the profile default stayed direct, and DNS/routes/policy
+rules remained at their prior baseline. Therefore the upgrade preserved the
+observed state, but it does not establish a healthy VPN or production readiness.
+
+Asa's review prescribes the next controlled installed-systemd gate: use a
+synthetic managed role; make `systemctl restart leshy.service` reject the job
+before it stops the existing Leshy invocation; confirm the real
+`resources_clean` tombstone and unchanged invocation; remove the injection; then
+set temporary `Restart=no` for Core and Leshy for one run while preserving unit
+dependencies and both startup checks. Stop both units, verify the tombstone,
+start only Core, and prove that the same queued Leshy start job passes its first
+`ExecStartPre`, the generated policy is applied, and the tombstone clears after
+both proofs. Restore restart policies and compare against the protected
+baseline. If any identity/state differs, keep the journal and operation ID,
+remove temporary overrides, and stop without retrying or manually editing the
+tombstone. This is diagnostic-package acceptance only; R8A remains current,
+purge/cleanup acceptance and production readiness remain open.
