@@ -34,7 +34,11 @@ from typing import Any
 
 SOCKET_PATH = "/run/kikimora/core.sock"
 LIFECYCLE_PATH = Path("/var/lib/kikimora/core/managed-role-lifecycle.json")
+PROFILE_SWITCH_PATH = LIFECYCLE_PATH.parent / "profile-switch.json"
+ROLE_STAGE_DIR = Path("/var/lib/kikimora/core/managed-role-stage")
 CONFIG_PATH = Path("/etc/kikimora/leshy/config.toml")
+TOAD_CONFIG_DIR = Path("/etc/kikimora/toads")
+MANAGED_MARKER_PATH = TOAD_CONFIG_DIR / "leshy-managed.json"
 AWG_CONFIG_PATH = Path("/etc/kikimora/toads/fra-amnwg.toml")
 SECRETS_DIR = Path("/etc/kikimora/secrets")
 ROLE_NAME = "codex-r8a-retirement-smoke"
@@ -159,6 +163,146 @@ def find_retirement(value: dict[str, Any], name: str) -> dict[str, Any] | None:
     return None
 
 
+def find_add(value: dict[str, Any], name: str) -> dict[str, Any] | None:
+    for item in value.get("adds", []):
+        if item.get("role") == name:
+            return item
+    return None
+
+
+def assert_no_pending_profile_switch() -> None:
+    """No file means no profile/default-policy transaction or StopRequest."""
+    try:
+        PROFILE_SWITCH_PATH.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise GateFailure("the durable profile-switch journal cannot be inspected") from exc
+    raise GateFailure("a profile-switch/default-policy/StopRequest journal is pending")
+
+
+def assert_staged_role_inventory(
+    expected_add: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    record = lifecycle()
+    adds = record.get("adds", [])
+    if record.get("retirements") or len(adds) != 1:
+        raise GateFailure("the managed-role lifecycle does not contain exactly one staged add")
+    add = find_add(record, ROLE_NAME)
+    if add is None or (expected_add is not None and add != expected_add):
+        raise GateFailure("the staged add does not identify the synthetic role")
+    operation_id = str(add.get("operation_id", ""))
+    zone = str(add.get("zone", ""))
+    activation_id = str(add.get("activation_id", ""))
+    generation = add.get("generation")
+    config_sha256 = str(add.get("config_sha256", ""))
+    if not re.fullmatch(r"[0-9a-f]{32}", operation_id):
+        raise GateFailure("the staged add has no valid operation identity")
+    if not zone or not re.fullmatch(r"[0-9a-f]{32}", activation_id):
+        raise GateFailure("the staged add has no valid managed zone or activation")
+    if type(generation) is not int or generation < 1:
+        raise GateFailure("the staged add has no valid managed-mode generation")
+    if not re.fullmatch(r"[0-9a-f]{64}", config_sha256):
+        raise GateFailure("the staged add has no valid config digest")
+
+    try:
+        marker = json.loads(MANAGED_MARKER_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise GateFailure("the committed managed marker cannot be read before promotion") from exc
+    if not isinstance(marker, dict):
+        raise GateFailure("the committed managed marker has an invalid shape")
+    if marker.get("activation_id") != activation_id or marker.get("mode_generation") != generation:
+        raise GateFailure("the staged add does not match the current managed activation")
+    zones = marker.get("managed_zones")
+    if (
+        not isinstance(zones, list)
+        or any(not isinstance(item, str) for item in zones)
+        or len(set(zones)) != len(zones)
+        or zone in zones
+    ):
+        raise GateFailure("the staged add zone is already present in the committed marker")
+
+    stage_path = ROLE_STAGE_DIR / f"{ROLE_NAME}.toml"
+    try:
+        entries = {item.name for item in ROLE_STAGE_DIR.iterdir()}
+        stage_stat = stage_path.lstat()
+        stage_bytes = stage_path.read_bytes()
+    except OSError as exc:
+        raise GateFailure("the staged role TOML is missing or unreadable") from exc
+    if entries != {stage_path.name}:
+        raise GateFailure("the staged-role directory contains unexpected entries")
+    if not stat.S_ISREG(stage_stat.st_mode) or stage_stat.st_uid != 0 or stat.S_IMODE(stage_stat.st_mode) != 0o600:
+        raise GateFailure("the staged role TOML is not a root-owned mode-0600 regular file")
+    if hashlib.sha256(stage_bytes).hexdigest() != config_sha256:
+        raise GateFailure("the staged role TOML does not match its lifecycle digest")
+    if (TOAD_CONFIG_DIR / f"{ROLE_NAME}.toml").exists():
+        raise GateFailure("the synthetic role already has an active TOML before promotion")
+    return add, list(zones)
+
+
+def assert_staged_role_add(snapshot: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Prove managed Create staged the exact role that startup must promote."""
+    if find_role(snapshot, ROLE_NAME) is not None:
+        raise GateFailure("managed OpenConnect add became live before startup promotion")
+    return assert_staged_role_inventory()
+
+
+def assert_promoted_role_add(
+    add: dict[str, Any], previous_zones: list[str], snapshot: dict[str, Any]
+) -> dict[str, Any]:
+    assert_managed_direct(snapshot)
+    role = find_role(snapshot, ROLE_NAME)
+    if role is None or role.get("protocol") != "openconnect":
+        raise GateFailure("startup did not promote the staged OpenConnect role")
+    if role.get("desired_enabled") or (role.get("session") or {}).get("connected"):
+        raise GateFailure("the promoted synthetic role unexpectedly became desired or connected")
+    record = lifecycle()
+    if record.get("adds") or record.get("retirements"):
+        raise GateFailure("startup did not clear the staged add lifecycle record")
+    active_path = TOAD_CONFIG_DIR / f"{ROLE_NAME}.toml"
+    try:
+        remaining_stages = list(ROLE_STAGE_DIR.iterdir()) if ROLE_STAGE_DIR.exists() else []
+    except OSError as exc:
+        raise GateFailure("the managed-role staging directory cannot be inspected after promotion") from exc
+    if remaining_stages:
+        raise GateFailure("startup left staged-role files behind after promotion")
+    try:
+        active_stat = active_path.lstat()
+        active_digest = hashlib.sha256(active_path.read_bytes()).hexdigest()
+        marker = json.loads(MANAGED_MARKER_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise GateFailure("the promoted role TOML or managed marker cannot be read") from exc
+    if not stat.S_ISREG(active_stat.st_mode) or active_stat.st_uid != 0:
+        raise GateFailure("the promoted role TOML is not a root-owned regular file")
+    if active_digest != add.get("config_sha256"):
+        raise GateFailure("the promoted role TOML does not match the staged config digest")
+    if not isinstance(marker, dict):
+        raise GateFailure("the committed managed marker has an invalid shape after promotion")
+    zones = marker.get("managed_zones")
+    zone = add.get("zone")
+    if (
+        marker.get("activation_id") != add.get("activation_id")
+        or marker.get("mode_generation") != add.get("generation")
+        or not isinstance(zones, list)
+        or any(not isinstance(item, str) for item in zones)
+        or len(zones) != len(previous_zones) + 1
+        or len(set(zones)) != len(zones)
+        or set(zones) != set(previous_zones) | {zone}
+    ):
+        raise GateFailure("startup did not preserve old managed zones and add exactly one new zone")
+    return role
+
+
+def assert_synthetic_role_secret() -> None:
+    secret_path = SECRETS_DIR / f"{ROLE_NAME}.password"
+    try:
+        info = secret_path.lstat()
+    except OSError as exc:
+        raise GateFailure("the synthetic OpenConnect password file is missing") from exc
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+        raise GateFailure("the synthetic OpenConnect password file is not root-owned mode 0600")
+
+
 def unit_show(unit: str, properties: list[str]) -> dict[str, str]:
     output = command(
         ["systemctl", "show", unit, "--no-pager", *[f"-p{prop}" for prop in properties]]
@@ -207,7 +351,7 @@ def normalize_resolver(text: str) -> str:
     return re.sub(r"(?m)^Link \d+ \(([^)]+)\)$", r"Link (\1)", text).strip()
 
 
-def protected_path_digest(path: Path) -> str:
+def protected_path_digest(path: Path, *, exclude_relative: str | None = None) -> str:
     """Hash names, ownership, permissions and bytes without exposing contents."""
     digest = hashlib.sha256()
 
@@ -238,16 +382,19 @@ def protected_path_digest(path: Path) -> str:
             parent = Path(root)
             entries = [parent / name for name in directories + files]
             for entry in entries:
-                add_entry(entry, entry.relative_to(path).as_posix())
+                relative = entry.relative_to(path).as_posix()
+                if relative != exclude_relative:
+                    add_entry(entry, relative)
     else:
         raise GateFailure("protected VPN baseline path is not a regular file or directory")
     return digest.hexdigest()
 
 
-def protected_profile_hashes() -> dict[str, str]:
+def protected_profile_hashes(*, exclude_synthetic_secret: bool = False) -> dict[str, str]:
+    excluded_secret = f"{ROLE_NAME}.password" if exclude_synthetic_secret else None
     return {
         "awg_profile_sha256": protected_path_digest(AWG_CONFIG_PATH),
-        "secret_tree_sha256": protected_path_digest(SECRETS_DIR),
+        "secret_tree_sha256": protected_path_digest(SECRETS_DIR, exclude_relative=excluded_secret),
     }
 
 
@@ -405,6 +552,8 @@ def assert_dns_fixture_running(process: subprocess.Popen, phase: str) -> None:
 def capture_state(
     dns_query_name: str | None,
     leshy_config_path: Path = CONFIG_PATH,
+    *,
+    exclude_synthetic_secret: bool = False,
 ) -> dict[str, Any]:
     snapshot = api_snapshot()
     assert_managed_direct(snapshot)
@@ -412,7 +561,7 @@ def capture_state(
         leshy_config_sha = hashlib.sha256(leshy_config_path.read_bytes()).hexdigest()
     except OSError as exc:
         raise GateFailure("generated Leshy configuration is not readable") from exc
-    protected_hashes = protected_profile_hashes()
+    protected_hashes = protected_profile_hashes(exclude_synthetic_secret=exclude_synthetic_secret)
     fixture_dns = (
         {"ok": None, "status": "not_probed"}
         if dns_query_name is None
@@ -685,6 +834,7 @@ def restore_standard_paths(
     test_leshy_invocation: str,
     original_config_sha256: str,
 ) -> dict[str, Any]:
+    assert_no_pending_profile_switch()
     record = lifecycle()
     if record.get("adds") or record.get("retirements"):
         raise GateFailure("refusing path restoration while lifecycle state remains")
@@ -699,6 +849,7 @@ def restore_standard_paths(
         raise GateFailure("lifecycle state changed while stopping for path restoration")
     if any(job["unit"] in UNITS for job in jobs_for()):
         raise GateFailure("Core/Leshy has a pending job before package-path startup")
+    assert_no_pending_profile_switch()
 
     for path in list(path_dropins):
         remove_dropin(path)
@@ -926,10 +1077,28 @@ def main() -> int:
     initial_lifecycle = lifecycle()
     if initial_lifecycle.get("adds") or initial_lifecycle.get("retirements"):
         raise GateFailure("a managed-role lifecycle operation is already pending")
+    assert_no_pending_profile_switch()
     if any(job["unit"] in UNITS for job in jobs_for()):
         raise GateFailure("Core/Leshy already has a pending systemd job")
     if find_role(api_snapshot(), ROLE_NAME) is not None:
         raise GateFailure("the synthetic role name is already in use")
+    try:
+        stale_stages = list(ROLE_STAGE_DIR.iterdir()) if ROLE_STAGE_DIR.exists() else []
+    except OSError as exc:
+        raise GateFailure("the managed-role staging directory cannot be inspected") from exc
+    if stale_stages:
+        raise GateFailure("the managed-role staging directory is not empty")
+    if (TOAD_CONFIG_DIR / f"{ROLE_NAME}.toml").exists():
+        raise GateFailure("the synthetic role already has an active TOML")
+    synthetic_secret_path = SECRETS_DIR / f"{ROLE_NAME}.password"
+    try:
+        synthetic_secret_path.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise GateFailure("the synthetic OpenConnect secret path cannot be inspected") from exc
+    else:
+        raise GateFailure("the synthetic OpenConnect password path already exists")
 
     core_original = unit_show(
         "kikimora-core.service", ["ActiveState", "Restart", "NRestarts", "InvocationID"]
@@ -998,6 +1167,7 @@ def main() -> int:
     test_config_dir: Path | None = None
     test_config_path: Path | None = None
     restoration_complete = False
+    restoration_attempted = False
     preserve_runtime = False
     retirement_proof_complete = False
     test_core_invocation = core_original["InvocationID"]
@@ -1028,6 +1198,7 @@ def main() -> int:
             raise GateFailure("lifecycle state appeared before the test config startup")
         if any(job["unit"] in UNITS for job in jobs_for()):
             raise GateFailure("Core/Leshy has a pending job before test config startup")
+        assert_no_pending_profile_switch()
         command(["systemctl", "start", "kikimora-core.service"], timeout=100.0)
         wait_active(UNITS, 75.0)
         staged_snapshot, staged_core, staged_leshy = coherent_startup_snapshot(20.0)
@@ -1089,6 +1260,7 @@ def main() -> int:
 
         snapshot = api_snapshot()
         assert_managed_direct(snapshot)
+        assert_no_pending_profile_switch()
         creation_attempted = True
         response = api_call(
             "CreateOpenConnectTunnel",
@@ -1104,15 +1276,127 @@ def main() -> int:
         )
         if not response.get("ok"):
             raise GateFailure("Core rejected creation of the synthetic OpenConnect role")
-        snapshot = response.get("snapshot") or api_snapshot()
-        role = find_role(snapshot, ROLE_NAME)
-        if role is None or role.get("protocol") != "openconnect":
-            raise GateFailure("the created synthetic OpenConnect role is missing")
-        if role.get("desired_enabled") or (role.get("session") or {}).get("connected"):
-            raise GateFailure("the synthetic role unexpectedly became desired or connected")
+        snapshot = api_snapshot()
         assert_managed_direct(snapshot)
-        evidence["steps"].append("synthetic managed OpenConnect role created, disconnected")
+        staged_add, previous_managed_zones = assert_staged_role_add(snapshot)
+        evidence["staged_add"] = {
+            "operation_id": staged_add["operation_id"],
+            "role": ROLE_NAME,
+            "zone": staged_add["zone"],
+            "generation": staged_add["generation"],
+            "config_sha256": staged_add["config_sha256"],
+        }
+        evidence["steps"].append("synthetic managed OpenConnect role durably staged")
         evidence["before"] = evidence_state(before)
+        save_evidence(evidence)
+
+        assert_no_pending_profile_switch()
+        if any(job["unit"] in UNITS for job in jobs_for()):
+            raise GateFailure("Core/Leshy has a pending job before staged-add promotion")
+        promotion_core_before = unit_show(
+            "kikimora-core.service", ["ActiveState", "Restart", "NRestarts", "InvocationID"]
+        )
+        promotion_leshy_before = unit_show(
+            "leshy.service", ["ActiveState", "Restart", "NRestarts", "InvocationID"]
+        )
+        if (
+            promotion_core_before.get("ActiveState") != "active"
+            or promotion_leshy_before.get("ActiveState") != "active"
+            or promotion_core_before.get("Restart") != "no"
+            or promotion_leshy_before.get("Restart") != "no"
+            or promotion_core_before.get("InvocationID") != core_before.get("InvocationID")
+            or promotion_leshy_before.get("InvocationID") != leshy_before.get("InvocationID")
+            or promotion_core_before.get("NRestarts") != core_before.get("NRestarts")
+            or promotion_leshy_before.get("NRestarts") != leshy_before.get("NRestarts")
+        ):
+            raise GateFailure("Core/Leshy changed unexpectedly after staging the managed add")
+        command(["systemctl", "stop", "kikimora-core.service", "leshy.service"], timeout=30.0)
+        for unit in UNITS:
+            if unit_show(unit, ["ActiveState"]).get("ActiveState") != "inactive":
+                raise GateFailure(f"{unit} did not stop for staged-add promotion")
+        if any(job["unit"] in UNITS for job in jobs_for()):
+            raise GateFailure("Core/Leshy has a pending job before staged-add promotion")
+        assert_no_pending_profile_switch()
+        stopped_add, stopped_zones = assert_staged_role_inventory(staged_add)
+        if stopped_add != staged_add or stopped_zones != previous_managed_zones:
+            raise GateFailure("staged-add inventory changed while Core/Leshy stopped")
+        command(["systemctl", "start", "kikimora-core.service"], timeout=100.0)
+        wait_active(UNITS, 75.0)
+        promoted_snapshot, promoted_core, promoted_leshy = coherent_startup_snapshot(20.0)
+        promoted_role = assert_promoted_role_add(staged_add, previous_managed_zones, promoted_snapshot)
+        assert_no_pending_profile_switch()
+        assert_unit_config_paths(test_config_path)
+        if any(job["unit"] in UNITS for job in jobs_for()):
+            raise GateFailure("Core/Leshy has a pending job after staged-add promotion")
+        promoted_core_details = unit_show(
+            "kikimora-core.service", ["ActiveState", "Restart", "NRestarts", "InvocationID"]
+        )
+        promoted_leshy_details = unit_show(
+            "leshy.service",
+            ["ActiveState", "Restart", "NRestarts", "InvocationID", "ExecStartPre", "Result"],
+        )
+        if (
+            promoted_core_details.get("ActiveState") != "active"
+            or promoted_leshy_details.get("ActiveState") != "active"
+            or promoted_core_details.get("Restart") != "no"
+            or promoted_leshy_details.get("Restart") != "no"
+            or promoted_core_details.get("InvocationID") != promoted_core.get("InvocationID")
+            or promoted_leshy_details.get("InvocationID") != promoted_leshy.get("InvocationID")
+            or promoted_core_details.get("NRestarts") != promotion_core_before.get("NRestarts")
+            or promoted_leshy_details.get("NRestarts") != promotion_leshy_before.get("NRestarts")
+            or promoted_core_details.get("InvocationID") == promotion_core_before.get("InvocationID")
+            or promoted_leshy_details.get("InvocationID") == promotion_leshy_before.get("InvocationID")
+        ):
+            raise GateFailure("staged-add promotion changed a service restart count or invocation unexpectedly")
+        prestart = promoted_leshy_details.get("ExecStartPre", "")
+        if "wait-leshy-startup" not in prestart or "code=exited" not in prestart or "status=0" not in prestart:
+            raise GateFailure("Leshy's startup barrier did not pass during staged-add promotion")
+        if promoted_leshy_details.get("Result") != "success":
+            raise GateFailure("Leshy did not start successfully after staged-add promotion")
+
+        assert_dns_fixture_running(dns_fixture_process, "after staged-add promotion")
+        assert_synthetic_role_secret()
+        promoted_state = capture_state(
+            dns_before_name, test_config_path, exclude_synthetic_secret=True
+        )
+        assert_system_dns_disabled(promoted_state["dns_status"])
+        if not promoted_state["leshy_fixture_dns"].get("ok"):
+            raise GateFailure("the scoped Leshy DNS fixture failed after staged-add promotion")
+        if (
+            promoted_state["active_profile"] != before["active_profile"]
+            or promoted_state["profile_defaults"] != before["profile_defaults"]
+        ):
+            raise GateFailure("staged-add promotion changed the active profile or its default")
+        expected_other_roles = [item for item in before["role_signature"] if item["id"] != ROLE_NAME]
+        promoted_other_roles = [
+            item for item in promoted_state["role_signature"] if item["id"] != ROLE_NAME
+        ]
+        if promoted_other_roles != expected_other_roles:
+            raise GateFailure("staged-add promotion changed an existing role")
+        for key in (
+            "routes", "rules", "resolver", "dns_status", "leshy_config_sha256",
+            "awg_profile_sha256", "secret_tree_sha256",
+        ):
+            if promoted_state[key] != before[key]:
+                raise GateFailure(f"staged-add promotion changed protected state: {key}")
+        test_core_invocation = promoted_core_details["InvocationID"]
+        test_leshy_invocation = promoted_leshy_details["InvocationID"]
+        core_before = promoted_core_details
+        leshy_before = promoted_leshy_details
+        evidence["promoted_add"] = {
+            "operation_id": staged_add["operation_id"],
+            "config_sha256": staged_add["config_sha256"],
+            "desired_enabled": bool(promoted_role.get("desired_enabled")),
+            "connected": bool((promoted_role.get("session") or {}).get("connected")),
+            "core_invocation": test_core_invocation,
+            "leshy_invocation": test_leshy_invocation,
+            "core_nrestarts": promoted_core_details.get("NRestarts", ""),
+            "leshy_nrestarts": promoted_leshy_details.get("NRestarts", ""),
+            "leshy_execstartpre_passed": True,
+            "synthetic_secret_mode_0600": True,
+            "protected_state_unchanged": True,
+        }
+        evidence["steps"].append("Core startup promoted the disconnected managed role; protected baseline held")
         save_evidence(evidence)
 
         refusal_dropin = write_dropin(
@@ -1127,6 +1411,7 @@ def main() -> int:
             raise GateFailure("Leshy invocation changed while installing the restart guard")
 
         removal_attempted = True
+        assert_no_pending_profile_switch()
         remove_response = api_call("RemoveTunnel", timeout=90.0, role=ROLE_NAME)
         if remove_response.get("ok"):
             raise GateFailure("Leshy restart unexpectedly succeeded; no replay tombstone was prepared")
@@ -1202,6 +1487,7 @@ def main() -> int:
         evidence["retirement"]["last_observed"] = tombstone_last_observation
         if retirement is None or retirement.get("operation_id") != tombstone_operation_id or retirement.get("phase") != "resources_clean":
             raise GateFailure("the original retirement identity changed before Core startup")
+        assert_no_pending_profile_switch()
 
         jobs: list[dict[str, str]] = []
         monitor_stop = threading.Event()
@@ -1340,6 +1626,7 @@ def main() -> int:
         }
         evidence["after"] = evidence_state(after)
         evidence["steps"].append("same queued Leshy start job passed ExecStartPre; tombstone cleared")
+        restoration_attempted = True
         restoration = restore_standard_paths(
             test_config_path=test_config_path,
             path_dropins=path_dropins,
@@ -1464,7 +1751,7 @@ def main() -> int:
                     "did not retry RemoveTunnel because lifecycle state could not be verified",
                 )
 
-        if not restoration_complete and not preserve_runtime:
+        if not restoration_attempted and not restoration_complete and not preserve_runtime:
             try:
                 record = lifecycle()
                 pending = [job for job in jobs_for() if job["unit"] in UNITS]
@@ -1479,6 +1766,7 @@ def main() -> int:
                 elif restart_dropins:
                     if test_config_path is None:
                         raise GateFailure("temporary config path is missing during recovery")
+                    restoration_attempted = True
                     restoration = restore_standard_paths(
                         test_config_path=test_config_path,
                         path_dropins=path_dropins,
@@ -1526,6 +1814,12 @@ def main() -> int:
                 )
                 evidence["cleanup_detail"] = str(cleanup_exc)
 
+        if restoration_attempted and not restoration_complete:
+            preserve_runtime = True
+            evidence.setdefault(
+                "cleanup_warning",
+                "package-path restoration already ran and did not complete; no retry was attempted",
+            )
         if not restoration_complete:
             preserve_runtime = True
         if preserve_runtime:

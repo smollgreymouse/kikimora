@@ -29,8 +29,14 @@ zone was committed once. Core and Leshy are active; `NRestarts=0`; Leshy's start
 barrier passed. The recorded profile/routes/DNS/Leshy-config/AWG baseline matches,
 system DNS remains disabled, and the original `Restart=on-failure` policy was
 restored without another restart. The independent retirement acceptance has not
-run; the harness's create/promote sequence still needs correction. R8A and Ubuntu
-production readiness remain open; see the latest continuation in
+run. Asa reviewed the corrected tracked harness: it verifies staged
+journal/TOML/marker state, promotes at a separate controlled startup, guards
+durable profile/default/stop operations, compares protected state while excluding
+only the synthetic password file, and does not retry failed restoration. Final
+`py_compile` passed on Ubuntu `.51`. The installed synthetic role is still present,
+so the harness's clean-run preflight correctly refuses another run; retirement
+acceptance remains open. R8A and Ubuntu production readiness remain open; see the
+latest continuation in
 `docs/toad-steps/08d1-post-c709710-pre-c8r-audit-2026-11-17.md`.
 
 Authoritative reopened packets:
