@@ -12179,3 +12179,35 @@ after that second invocation, restore all production runtime state, or exercise
 a hard power-loss cutpoint. The three focused tests passed in the recorded VM
 run; Asa did not rerun them. Review scope was limited to the new test and its
 evidence, not the dirty worktree.
+
+## 2026-12-09 — staged-add admission rejection matrix
+
+Extended `managed_role_add_replay_test.go` with six startup-preparation rejects:
+duplicate zone, unrelated staged TOML, valid-TOML digest mismatch, zone mismatch
+with matching digest (the role name remains `new`), activation mismatch and
+generation mismatch. Every case asserts error + nil returned role paths,
+preserved lifecycle add witness and staging path, and unchanged committed marker
+zones. The orphan case asserts that its unrelated TOML is not copied into the
+active config directory. Startup preparation may already have promoted the
+authorized recorded add before it finds the orphan; this test does not claim that
+rejection leaves all filesystem state unchanged.
+
+On Ubuntu `.51`, four focused lifecycle tests passed (`internal/control` 0.015s,
+exit 0). Host and VM SHA-256 for the expanded test file match:
+
+~~~text
+9339b0ce52156558fcabac06fa5473bdc98c31eff8484d0856e8f60f3baa640b
+~~~
+
+No product implementation changed; full packages and retirement matrices were
+not rerun. The VM test root remains the partial overlay
+`/dev/shm/kikimora-r8a-source-racefix-20261209/toad`. Retirement teardown/replay,
+hard-crash cutpoints, full production-state restoration, exact-current-tree
+acceptance and Ubuntu production readiness remain open.
+
+Asa's bounded review completed on 2026-12-09. She confirmed the valid-TOML
+digest-only mutation, independent generation mismatch case and orphan caveat;
+the role/zone claim has been narrowed to a zone mismatch with a matching digest
+while the role remains `new`. Four focused tests passed on Ubuntu `.51` against
+the recorded partial overlay. Asa did not rerun them and did not review the dirty
+worktree. No product implementation changed; full R8A acceptance remains open.
