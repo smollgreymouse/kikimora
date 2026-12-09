@@ -11,11 +11,13 @@ this evidence record. Pass the tracked deterministic DNS fixture with
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
 import re
 import socket
+import shlex
 import stat
 import struct
 import subprocess
@@ -42,6 +44,10 @@ EVIDENCE_DIR = Path("/var/backups/kikimora-pre-upgrade-20261209")
 EVIDENCE_PATH = EVIDENCE_DIR / "managed-retirement-systemd-acceptance.json"
 JOURNAL_PATH = EVIDENCE_DIR / "managed-retirement-systemd-acceptance.journal.log"
 DROPIN_NAME = "90-kikimora-retirement-acceptance.conf"
+PATH_DROPIN_NAME = "zz-kikimora-r8a-dns-fixture-path.conf"
+RESTART_DROPIN_NAME = "zz-kikimora-r8a-retirement-restart.conf"
+REFUSAL_DROPIN_NAME = "zz-kikimora-r8a-retirement-refuse-stop.conf"
+TEST_CONFIG_PREFIX = "kikimora-r8a-dns-fixture-"
 UNITS = ("kikimora-core.service", "leshy.service")
 LESHY_DNS_LISTENER = "127.0.0.1:15353"
 DNS_STUB_UPSTREAM = "127.0.0.1:15354"
@@ -285,9 +291,9 @@ def dns_query(host: str, port: int, name: str) -> dict[str, Any]:
     }
 
 
-def dns_test_topology() -> tuple[str, list[str]]:
+def dns_test_topology(config_path: Path = CONFIG_PATH) -> tuple[str, list[str]]:
     try:
-        config = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        config = tomllib.loads(config_path.read_text(encoding="utf-8"))
         server = config["server"]
         listen_address = str(server["listen_address"])
         upstreams = server["default_upstream"]
@@ -303,9 +309,11 @@ def dns_test_topology() -> tuple[str, list[str]]:
     return listen_address, upstreams
 
 
-def leshy_fixture_dns_probe(query_name: str) -> dict[str, Any]:
+def leshy_fixture_dns_probe(
+    query_name: str, config_path: Path = CONFIG_PATH
+) -> dict[str, Any]:
     try:
-        listen_address, upstreams = dns_test_topology()
+        listen_address, upstreams = dns_test_topology(config_path)
         host, port_text = listen_address.rsplit(":", 1)
         port = int(port_text)
     except (GateFailure, ValueError):
@@ -353,6 +361,7 @@ def start_dns_fixture(path: Path, scope_suffix: str) -> subprocess.Popen:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
     try:
         deadline = time.monotonic() + 5.0
@@ -393,15 +402,22 @@ def assert_dns_fixture_running(process: subprocess.Popen, phase: str) -> None:
         raise GateFailure(f"the owned DNS test fixture exited {phase}")
 
 
-def capture_state(dns_query_name: str) -> dict[str, Any]:
+def capture_state(
+    dns_query_name: str | None,
+    leshy_config_path: Path = CONFIG_PATH,
+) -> dict[str, Any]:
     snapshot = api_snapshot()
     assert_managed_direct(snapshot)
     try:
-        leshy_config_sha = hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest()
+        leshy_config_sha = hashlib.sha256(leshy_config_path.read_bytes()).hexdigest()
     except OSError as exc:
         raise GateFailure("generated Leshy configuration is not readable") from exc
     protected_hashes = protected_profile_hashes()
-    fixture_dns = leshy_fixture_dns_probe(dns_query_name)
+    fixture_dns = (
+        {"ok": None, "status": "not_probed"}
+        if dns_query_name is None
+        else leshy_fixture_dns_probe(dns_query_name, leshy_config_path)
+    )
     return {
         "version": command(["dpkg-query", "-W", "-f=${Version}", "kikimora"]),
         "active_profile": snapshot.get("active_profile"),
@@ -439,8 +455,10 @@ def evidence_state(value: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def assert_unchanged(before: dict[str, Any], after: dict[str, Any]) -> None:
-    for key in (
+def assert_unchanged(
+    before: dict[str, Any], after: dict[str, Any], *, compare_config: bool = True
+) -> None:
+    keys = [
         "active_profile",
         "profile_defaults",
         "role_signature",
@@ -448,17 +466,19 @@ def assert_unchanged(before: dict[str, Any], after: dict[str, Any]) -> None:
         "rules",
         "resolver",
         "dns_status",
-        "leshy_config_sha256",
         "awg_profile_sha256",
         "secret_tree_sha256",
-    ):
+    ]
+    if compare_config:
+        keys.append("leshy_config_sha256")
+    for key in keys:
         if before[key] != after[key]:
             raise GateFailure(f"protected baseline changed: {key}")
 
 
-def write_dropin(unit: str, content: str) -> Path:
+def write_dropin(unit: str, content: str, name: str = DROPIN_NAME) -> Path:
     directory = Path("/run/systemd/system") / f"{unit}.d"
-    path = directory / DROPIN_NAME
+    path = directory / name
     if path.exists():
         raise GateFailure(f"refusing to overwrite an existing drop-in for {unit}")
     directory.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -481,6 +501,293 @@ def remove_dropin(path: Path | None) -> None:
         path.parent.rmdir()
     except OSError:
         pass
+
+
+def create_runtime_test_dir() -> Path:
+    try:
+        path = Path(tempfile.mkdtemp(prefix=TEST_CONFIG_PREFIX, dir="/run"))
+        os.chmod(path, 0o700)
+    except OSError as exc:
+        raise GateFailure("cannot create the temporary Leshy config directory under /run") from exc
+    info = path.stat()
+    if info.st_uid != 0 or info.st_mode & 0o077:
+        raise GateFailure("temporary Leshy config directory is not root-only")
+    return path
+
+
+def rewrite_server_fields(text: str) -> str:
+    """Change only the listener and upstream in a generated Leshy config."""
+    try:
+        original = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise GateFailure("generated Leshy config is not valid TOML") from exc
+    if not isinstance(original.get("server"), dict):
+        raise GateFailure("generated Leshy config has no server table")
+    lines = text.splitlines(keepends=True)
+    headers = [i for i, line in enumerate(lines) if line.strip() == "[server]"]
+    if len(headers) != 1:
+        raise GateFailure("generated Leshy config must contain exactly one [server] table")
+    start = headers[0]
+    end = next(
+        (
+            i for i in range(start + 1, len(lines))
+            if re.match(r"^\s*\[{1,2}[^\]]+\]{1,2}\s*(?:#.*)?$", lines[i])
+        ),
+        len(lines),
+    )
+    replacements = {
+        "listen_address": json.dumps(LESHY_DNS_LISTENER),
+        "default_upstream": json.dumps([DNS_STUB_UPSTREAM], separators=(",", ":")),
+    }
+    for key, value in replacements.items():
+        pattern = re.compile(rf"^\s*{re.escape(key)}\s*=.*(?:\r?\n)?$")
+        matches = [i for i in range(start + 1, end) if pattern.match(lines[i])]
+        if len(matches) > 1:
+            raise GateFailure(f"generated Leshy config has duplicate server.{key} fields")
+        if key in original["server"] and not matches:
+            raise GateFailure(f"generated Leshy server.{key} is not a single-line field")
+        replacement = f"{key} = {value}\n"
+        if matches:
+            lines[matches[0]] = replacement
+        else:
+            lines.insert(end, replacement)
+            end += 1
+    rendered = "".join(lines)
+    try:
+        changed = tomllib.loads(rendered)
+    except tomllib.TOMLDecodeError as exc:
+        raise GateFailure("temporary Leshy config is not valid TOML") from exc
+    expected = copy.deepcopy(original)
+    expected["server"]["listen_address"] = LESHY_DNS_LISTENER
+    expected["server"]["default_upstream"] = [DNS_STUB_UPSTREAM]
+    if changed != expected:
+        raise GateFailure("test config changed Leshy settings beyond listener/upstream")
+    return rendered
+
+
+def create_test_config(source: Path, test_dir: Path) -> Path:
+    try:
+        text = source.read_text(encoding="utf-8")
+        rendered = rewrite_server_fields(text)
+        path = test_dir / "config.toml"
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(rendered)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except (OSError, UnicodeError) as exc:
+        raise GateFailure("cannot create the root-only temporary Leshy test config") from exc
+    info = path.stat()
+    if info.st_uid != 0 or info.st_mode & 0o077:
+        raise GateFailure("temporary Leshy config is not root-only")
+    dns_test_topology(path)
+    return path
+
+
+def unit_exec_argv(unit: str, property_name: str = "ExecStart") -> list[str]:
+    raw = unit_show(unit, [property_name]).get(property_name, "")
+    marker = "argv[]="
+    start = raw.find(marker)
+    end = raw.find(" ; ignore_errors=", start)
+    if start < 0 or end < 0:
+        raise GateFailure(f"cannot read effective {property_name} argv for {unit}")
+    try:
+        argv = shlex.split(raw[start + len(marker) : end])
+    except ValueError as exc:
+        raise GateFailure(f"cannot parse effective {property_name} argv for {unit}") from exc
+    if not argv:
+        raise GateFailure(f"effective {property_name} argv is empty for {unit}")
+    return argv
+
+
+def systemd_arg(value: str) -> str:
+    if any(char in value for char in ("\x00", "\r", "\n")):
+        raise GateFailure("systemd command argument contains a control character")
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+
+
+def systemd_execstart(argv: list[str]) -> str:
+    return " ".join(systemd_arg(arg) for arg in argv)
+
+
+def core_config_path(argv: list[str]) -> Path:
+    indexes = [i for i, arg in enumerate(argv) if arg == "--leshy-config"]
+    if not indexes:
+        return CONFIG_PATH
+    if len(indexes) != 1 or indexes[0] + 1 >= len(argv):
+        raise GateFailure("Core has an invalid --leshy-config argument")
+    return Path(argv[indexes[0] + 1])
+
+
+def assert_unit_config_paths(expected: Path) -> None:
+    core_argv = unit_exec_argv("kikimora-core.service")
+    leshy_argv = unit_exec_argv("leshy.service")
+    if core_argv[:2] != ["/usr/local/bin/kikimora-core", "serve"]:
+        raise GateFailure("Core unit is not using the packaged serve command")
+    if core_config_path(core_argv) != expected:
+        raise GateFailure("Core is not using the expected Leshy config path")
+    if leshy_argv != ["/usr/local/bin/leshy", str(expected)]:
+        raise GateFailure("Leshy is not using the same config path as Core")
+
+
+def create_path_dropins(test_config_path: Path) -> list[Path]:
+    core_argv = unit_exec_argv("kikimora-core.service")
+    if core_argv[:2] != ["/usr/local/bin/kikimora-core", "serve"]:
+        raise GateFailure("Core unit is not using the packaged serve command")
+    if core_config_path(core_argv) != CONFIG_PATH:
+        raise GateFailure("Core already overrides its package Leshy config path")
+    leshy_argv = unit_exec_argv("leshy.service")
+    if leshy_argv != ["/usr/local/bin/leshy", str(CONFIG_PATH)]:
+        raise GateFailure("Leshy does not use the packaged config path")
+    core_argv.extend(["--leshy-config", str(test_config_path)])
+    leshy_argv[1] = str(test_config_path)
+    core_dropin = write_dropin(
+        "kikimora-core.service",
+        "[Service]\nExecStart=\nExecStart=" + systemd_execstart(core_argv) + "\n",
+        PATH_DROPIN_NAME,
+    )
+    try:
+        leshy_dropin = write_dropin(
+            "leshy.service",
+            "[Service]\nExecStart=\nExecStart=" + systemd_execstart(leshy_argv) + "\n",
+            PATH_DROPIN_NAME,
+        )
+    except Exception:
+        remove_dropin(core_dropin)
+        raise
+    return [core_dropin, leshy_dropin]
+
+
+def install_restart_dropins(owned: list[Path], restart: list[Path]) -> None:
+    created: list[Path] = []
+    try:
+        for unit in UNITS:
+            created.append(
+                write_dropin(unit, "[Service]\nRestart=no\n", RESTART_DROPIN_NAME)
+            )
+    except Exception:
+        for path in created:
+            remove_dropin(path)
+        raise
+    owned.extend(created)
+    restart.extend(created)
+
+
+def restore_standard_paths(
+    *,
+    test_config_path: Path,
+    path_dropins: list[Path],
+    restart_dropins: list[Path],
+    owned_dropins: list[Path],
+    dependencies: dict[str, dict[str, str]],
+    original_state: dict[str, Any],
+    test_core_invocation: str,
+    test_leshy_invocation: str,
+    original_config_sha256: str,
+) -> dict[str, Any]:
+    record = lifecycle()
+    if record.get("adds") or record.get("retirements"):
+        raise GateFailure("refusing path restoration while lifecycle state remains")
+    if any(job["unit"] in UNITS for job in jobs_for()):
+        raise GateFailure("refusing path restoration while Core/Leshy jobs remain pending")
+
+    command(["systemctl", "stop", "kikimora-core.service", "leshy.service"], timeout=30.0)
+    for unit in UNITS:
+        if unit_show(unit, ["ActiveState"]).get("ActiveState") != "inactive":
+            raise GateFailure(f"{unit} did not stop before restoring package config paths")
+    if lifecycle().get("adds") or lifecycle().get("retirements"):
+        raise GateFailure("lifecycle state changed while stopping for path restoration")
+    if any(job["unit"] in UNITS for job in jobs_for()):
+        raise GateFailure("Core/Leshy has a pending job before package-path startup")
+
+    for path in list(path_dropins):
+        remove_dropin(path)
+        path_dropins.remove(path)
+        if path in owned_dropins:
+            owned_dropins.remove(path)
+    command(["systemctl", "daemon-reload"])
+    assert_unit_config_paths(CONFIG_PATH)
+    if unit_dependencies() != dependencies:
+        raise GateFailure("removing test-path overrides changed service dependencies")
+
+    try:
+        command(["systemctl", "start", "kikimora-core.service"], timeout=100.0)
+    except subprocess.TimeoutExpired as exc:
+        pending = [job for job in jobs_for() if job["unit"] in UNITS]
+        if pending:
+            raise GateFailure(
+                "package-path recovery timed out with Core/Leshy jobs pending; "
+                "Restart=no and the temporary config are preserved"
+            ) from exc
+        raise GateFailure("package-path recovery timed out on its first attempt") from exc
+    wait_active(UNITS, 75.0)
+    restored_snapshot, restored_core, restored_leshy = coherent_startup_snapshot(20.0)
+    assert_managed_direct(restored_snapshot)
+    if find_role(restored_snapshot, ROLE_NAME) is not None:
+        raise GateFailure("retired synthetic role reappeared during package-path recovery")
+    if lifecycle().get("adds") or lifecycle().get("retirements"):
+        raise GateFailure("package-path recovery created or retained lifecycle state")
+    if any(job["unit"] in UNITS for job in jobs_for()):
+        raise GateFailure("Core/Leshy has a pending job after package-path recovery")
+    assert_unit_config_paths(CONFIG_PATH)
+
+    core_state = unit_show(
+        "kikimora-core.service", ["ActiveState", "InvocationID", "NRestarts", "Restart"]
+    )
+    leshy_state = unit_show(
+        "leshy.service",
+        ["ActiveState", "InvocationID", "NRestarts", "Restart", "ExecStartPre", "Result"],
+    )
+    if core_state.get("Restart") != "no" or leshy_state.get("Restart") != "no":
+        raise GateFailure("package-path recovery did not retain the temporary restart guard")
+    if (
+        core_state.get("InvocationID") != restored_core.get("InvocationID")
+        or leshy_state.get("InvocationID") != restored_leshy.get("InvocationID")
+        or core_state.get("InvocationID") == test_core_invocation
+        or leshy_state.get("InvocationID") == test_leshy_invocation
+    ):
+        raise GateFailure("package-path recovery invocation identities are inconsistent")
+    prestart = leshy_state.get("ExecStartPre", "")
+    if "wait-leshy-startup" not in prestart or "code=exited" not in prestart or "status=0" not in prestart:
+        raise GateFailure("package-path Leshy ExecStartPre did not pass")
+    if leshy_state.get("Result") != "success":
+        raise GateFailure("Leshy did not start successfully on the package config path")
+
+    restored_state = capture_state(None, CONFIG_PATH)
+    assert_system_dns_disabled(restored_state["dns_status"])
+    if hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest() != original_config_sha256:
+        raise GateFailure("production Leshy config changed during fixture acceptance")
+    assert_unchanged(original_state, restored_state)
+
+    for path in list(restart_dropins):
+        remove_dropin(path)
+        restart_dropins.remove(path)
+        if path in owned_dropins:
+            owned_dropins.remove(path)
+    command(["systemctl", "daemon-reload"])
+    for unit in UNITS:
+        props = unit_show(unit, ["ActiveState", "Restart", "InvocationID"])
+        if props.get("ActiveState") != "active" or props.get("Restart") != "on-failure":
+            raise GateFailure(f"standard service policy was not restored for {unit}")
+    if unit_dependencies() != dependencies:
+        raise GateFailure("service dependencies changed after restart-policy restoration")
+    if (
+        unit_show("kikimora-core.service", ["InvocationID"]).get("InvocationID")
+        != core_state.get("InvocationID")
+        or unit_show("leshy.service", ["InvocationID"]).get("InvocationID")
+        != leshy_state.get("InvocationID")
+    ):
+        raise GateFailure("restoring restart policy unexpectedly restarted a service")
+    if test_config_path == CONFIG_PATH:
+        raise GateFailure("temporary and package Leshy config paths are not isolated")
+    return {
+        "core_invocation": core_state["InvocationID"],
+        "leshy_invocation": leshy_state["InvocationID"],
+        "core_config_path": str(core_config_path(unit_exec_argv("kikimora-core.service"))),
+        "leshy_config_path": unit_exec_argv("leshy.service")[1],
+        "system_dns_mode": "disabled",
+        "production_config_sha256": original_config_sha256,
+    }
 
 
 def save_evidence(value: dict[str, Any]) -> None:
@@ -605,7 +912,6 @@ def main() -> int:
         raise GateFailure("the protected installed-version recovery package is missing")
     if not CONFIG_PATH.is_file():
         raise GateFailure("generated Leshy config is missing")
-    dns_test_topology()
     dns_status_before = command(["kk", "dns", "status"])
     assert_system_dns_disabled(dns_status_before)
     assert_dns_stub_port_free()
@@ -616,6 +922,41 @@ def main() -> int:
     if EVIDENCE_PATH.exists() or JOURNAL_PATH.exists():
         print("FAIL: refusing to overwrite evidence from an earlier acceptance attempt", file=sys.stderr)
         return 1
+
+    initial_lifecycle = lifecycle()
+    if initial_lifecycle.get("adds") or initial_lifecycle.get("retirements"):
+        raise GateFailure("a managed-role lifecycle operation is already pending")
+    if any(job["unit"] in UNITS for job in jobs_for()):
+        raise GateFailure("Core/Leshy already has a pending systemd job")
+    if find_role(api_snapshot(), ROLE_NAME) is not None:
+        raise GateFailure("the synthetic role name is already in use")
+
+    core_original = unit_show(
+        "kikimora-core.service", ["ActiveState", "Restart", "NRestarts", "InvocationID"]
+    )
+    leshy_original = unit_show(
+        "leshy.service",
+        [
+            "ActiveState", "Restart", "NRestarts", "InvocationID", "ExecStartPre",
+            "Result", "RefuseManualStop",
+        ],
+    )
+    if core_original.get("ActiveState") != "active" or leshy_original.get("ActiveState") != "active":
+        raise GateFailure("Core and Leshy must both be active before the test")
+    if core_original.get("Restart") != "on-failure" or leshy_original.get("Restart") != "on-failure":
+        raise GateFailure("the production restart policies are not at their expected baseline")
+    if leshy_original.get("RefuseManualStop", "").lower() in ("yes", "true", "1"):
+        raise GateFailure("Leshy already refuses manual stop before the test")
+    dependencies = unit_dependencies()
+    assert_startup_dependencies(dependencies)
+    if "wait-leshy-startup" not in leshy_original.get("ExecStartPre", ""):
+        raise GateFailure("the installed Leshy ExecStartPre startup check is missing")
+    if not core_original.get("InvocationID") or not leshy_original.get("InvocationID"):
+        raise GateFailure("the running Core or Leshy invocation has no identity")
+    assert_unit_config_paths(CONFIG_PATH)
+    original_config_sha256 = hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest()
+    original_state = capture_state(None, CONFIG_PATH)
+    assert_system_dns_disabled(original_state["dns_status"])
 
     dns_scope_suffix = f"r8a-retirement-{uuid.uuid4().hex}.test"
     dns_before_name = f"before.{dns_scope_suffix}"
@@ -634,15 +975,16 @@ def main() -> int:
             "after_query": dns_after_name,
             "expected_a": DNS_FIXTURE_A,
             "system_dns_mode": "disabled",
+            "config_path": "not-created",
+            "source_config_sha256": original_config_sha256,
         },
         "steps": [],
         "result": "running",
     }
     owned_dropins: list[Path] = []
+    path_dropins: list[Path] = []
     restart_dropins: list[Path] = []
-    synthetic_created = False
     creation_attempted = False
-    creation_response_received = False
     removal_attempted = False
     tombstone_operation_id = ""
     tombstone_original_phase = ""
@@ -653,16 +995,90 @@ def main() -> int:
     }
     refusal_dropin: Path | None = None
     dns_fixture_process: subprocess.Popen | None = None
+    test_config_dir: Path | None = None
+    test_config_path: Path | None = None
+    restoration_complete = False
+    preserve_runtime = False
+    retirement_proof_complete = False
+    test_core_invocation = core_original["InvocationID"]
+    test_leshy_invocation = leshy_original["InvocationID"]
     try:
+        test_config_dir = create_runtime_test_dir()
+        test_config_path = create_test_config(CONFIG_PATH, test_config_dir)
+        evidence["dns_fixture"]["config_path"] = str(test_config_path)
+        evidence["dns_fixture"]["test_config_sha256"] = hashlib.sha256(
+            test_config_path.read_bytes()
+        ).hexdigest()
         dns_fixture_process = start_dns_fixture(Path(args.dns_stub), dns_scope_suffix)
         evidence["dns_fixture"]["pid"] = dns_fixture_process.pid
-        before = capture_state(dns_before_name)
-        assert_dns_fixture_running(dns_fixture_process, "after the preflight Leshy query")
+        path_dropins.extend(create_path_dropins(test_config_path))
+        owned_dropins.extend(path_dropins)
+        install_restart_dropins(owned_dropins, restart_dropins)
+        command(["systemctl", "daemon-reload"])
+        if unit_dependencies() != dependencies:
+            raise GateFailure("temporary config overrides changed service dependencies")
+        for unit in UNITS:
+            if unit_show(unit, ["Restart"]).get("Restart") != "no":
+                raise GateFailure(f"temporary Restart=no was not loaded for {unit}")
+        command(["systemctl", "stop", "kikimora-core.service", "leshy.service"], timeout=30.0)
+        for unit in UNITS:
+            if unit_show(unit, ["ActiveState"]).get("ActiveState") != "inactive":
+                raise GateFailure(f"{unit} did not stop to activate the scoped test config")
+        if lifecycle().get("adds") or lifecycle().get("retirements"):
+            raise GateFailure("lifecycle state appeared before the test config startup")
+        if any(job["unit"] in UNITS for job in jobs_for()):
+            raise GateFailure("Core/Leshy has a pending job before test config startup")
+        command(["systemctl", "start", "kikimora-core.service"], timeout=100.0)
+        wait_active(UNITS, 75.0)
+        staged_snapshot, staged_core, staged_leshy = coherent_startup_snapshot(20.0)
+        assert_managed_direct(staged_snapshot)
+        assert_unit_config_paths(test_config_path)
+        if lifecycle().get("adds") or lifecycle().get("retirements"):
+            raise GateFailure("test config startup changed managed-role lifecycle state")
+        if any(job["unit"] in UNITS for job in jobs_for()):
+            raise GateFailure("Core/Leshy has a pending job after test config startup")
+        staged_leshy_details = unit_show("leshy.service", ["Restart", "ExecStartPre", "Result"])
+        staged_core_details = unit_show("kikimora-core.service", ["Restart"])
+        prestart = staged_leshy_details.get("ExecStartPre", "")
+        if "wait-leshy-startup" not in prestart or "code=exited" not in prestart or "status=0" not in prestart:
+            raise GateFailure("test-path Leshy ExecStartPre did not pass")
+        if staged_leshy_details.get("Result") != "success":
+            raise GateFailure("Leshy did not start successfully on the temporary config")
+        if staged_leshy_details.get("Restart") != "no" or staged_core_details.get("Restart") != "no":
+            raise GateFailure("test config startup did not retain the temporary restart guard")
+        core_before = unit_show(
+            "kikimora-core.service", ["ActiveState", "Restart", "NRestarts", "InvocationID"]
+        )
+        leshy_before = unit_show(
+            "leshy.service", ["ActiveState", "Restart", "NRestarts", "InvocationID", "ExecStartPre", "Result", "RefuseManualStop"]
+        )
+        if (
+            core_before.get("Restart") != "no"
+            or leshy_before.get("Restart") != "no"
+            or core_before.get("InvocationID") != staged_core.get("InvocationID")
+            or leshy_before.get("InvocationID") != staged_leshy.get("InvocationID")
+            or core_before.get("NRestarts") != core_original.get("NRestarts")
+            or leshy_before.get("NRestarts") != leshy_original.get("NRestarts")
+        ):
+            raise GateFailure("test config startup identity or automatic-restart count changed")
+        test_core_invocation = core_before["InvocationID"]
+        test_leshy_invocation = leshy_before["InvocationID"]
+
+        before = capture_state(dns_before_name, test_config_path)
+        assert_dns_fixture_running(dns_fixture_process, "after the preflight Leshy fixture query")
         assert_system_dns_disabled(before["dns_status"])
         if before["version"] != EXPECTED_VERSION:
             raise GateFailure("package version changed during preflight")
+        if hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest() != original_config_sha256:
+            raise GateFailure("production Leshy config changed while staging the fixture")
         evidence["before"] = evidence_state(before)
         evidence["fixture_dns_before"] = before["leshy_fixture_dns"]
+        evidence["staged_start"] = {
+            "core_invocation": test_core_invocation,
+            "leshy_invocation": test_leshy_invocation,
+            "core_config_path": str(core_config_path(unit_exec_argv("kikimora-core.service"))),
+            "leshy_config_path": unit_exec_argv("leshy.service")[1],
+        }
         save_evidence(evidence)
         if not before["leshy_fixture_dns"].get("ok"):
             probe = before["leshy_fixture_dns"]
@@ -670,38 +1086,6 @@ def main() -> int:
                 f"preflight Leshy fixture DNS query failed (status={probe.get('status')}, "
                 f"answers={probe.get('answer_count')}, values={probe.get('answers')})"
             )
-        if lifecycle().get("adds") or lifecycle().get("retirements"):
-            raise GateFailure("an unrelated managed-role lifecycle operation is already pending")
-        if find_role(api_snapshot(), ROLE_NAME) is not None:
-            raise GateFailure("the synthetic role name is already in use")
-
-        core_before = unit_show(
-            "kikimora-core.service", ["ActiveState", "Restart", "NRestarts", "InvocationID"]
-        )
-        leshy_before = unit_show(
-            "leshy.service",
-            [
-                "ActiveState",
-                "Restart",
-                "NRestarts",
-                "InvocationID",
-                "ExecStartPre",
-                "Result",
-                "RefuseManualStop",
-            ],
-        )
-        if core_before.get("ActiveState") != "active" or leshy_before.get("ActiveState") != "active":
-            raise GateFailure("Core and Leshy must both be active before the test")
-        if core_before.get("Restart") != "on-failure" or leshy_before.get("Restart") != "on-failure":
-            raise GateFailure("the production restart policies are not at their expected baseline")
-        if leshy_before.get("RefuseManualStop", "").lower() in ("yes", "true", "1"):
-            raise GateFailure("Leshy already refuses manual stop before the test")
-        dependencies = unit_dependencies()
-        assert_startup_dependencies(dependencies)
-        if "wait-leshy-startup" not in leshy_before.get("ExecStartPre", ""):
-            raise GateFailure("the installed Leshy ExecStartPre startup check is missing")
-        if not core_before.get("InvocationID") or not leshy_before.get("InvocationID"):
-            raise GateFailure("the running Core or Leshy invocation has no identity")
 
         snapshot = api_snapshot()
         assert_managed_direct(snapshot)
@@ -718,10 +1102,8 @@ def main() -> int:
                 "secret": "synthetic-not-a-real-credential",
             },
         )
-        creation_response_received = True
         if not response.get("ok"):
             raise GateFailure("Core rejected creation of the synthetic OpenConnect role")
-        synthetic_created = True
         snapshot = response.get("snapshot") or api_snapshot()
         role = find_role(snapshot, ROLE_NAME)
         if role is None or role.get("protocol") != "openconnect":
@@ -734,7 +1116,7 @@ def main() -> int:
         save_evidence(evidence)
 
         refusal_dropin = write_dropin(
-            "leshy.service", "[Unit]\nRefuseManualStop=yes\n"
+            "leshy.service", "[Unit]\nRefuseManualStop=yes\n", REFUSAL_DROPIN_NAME
         )
         owned_dropins.append(refusal_dropin)
         command(["systemctl", "daemon-reload"])
@@ -773,7 +1155,7 @@ def main() -> int:
             raise GateFailure("Leshy invocation changed despite the restart refusal")
         if leshy_after_refusal.get("NRestarts") != leshy_before.get("NRestarts"):
             raise GateFailure("Leshy restarted while preparing the tombstone")
-        if CONFIG_PATH.exists() and ROLE_NAME in CONFIG_PATH.read_text(encoding="utf-8"):
+        if test_config_path.exists() and ROLE_NAME in test_config_path.read_text(encoding="utf-8"):
             raise GateFailure("synthetic role still appears in generated Leshy policy")
 
         remove_dropin(refusal_dropin)
@@ -793,13 +1175,8 @@ def main() -> int:
         save_evidence(evidence)
 
         for unit in UNITS:
-            path = write_dropin(unit, "[Service]\nRestart=no\n")
-            restart_dropins.append(path)
-            owned_dropins.append(path)
-        command(["systemctl", "daemon-reload"])
-        for unit in UNITS:
             if unit_show(unit, ["Restart"]).get("Restart") != "no":
-                raise GateFailure(f"temporary Restart=no was not loaded for {unit}")
+                raise GateFailure(f"temporary Restart=no was not retained for {unit}")
         if unit_dependencies() != dependencies:
             raise GateFailure("temporary restart overrides changed service dependencies")
 
@@ -911,10 +1288,12 @@ def main() -> int:
         evidence["retirement"]["last_observed"] = tombstone_last_observation
         if final_retirement is not None or final_lifecycle.get("adds"):
             raise GateFailure("the managed-role tombstone was not cleared after both proofs")
-        after = capture_state(dns_after_name)
+        after = capture_state(dns_after_name, test_config_path)
         assert_dns_fixture_running(dns_fixture_process, "after the post-start Leshy query")
         assert_system_dns_disabled(after["dns_status"])
-        assert_unchanged(before, after)
+        assert_unchanged(before, after, compare_config=False)
+        if hashlib.sha256(CONFIG_PATH.read_bytes()).hexdigest() != original_config_sha256:
+            raise GateFailure("production Leshy config changed during retirement replay")
         evidence["fixture_dns_after"] = after["leshy_fixture_dns"]
         if not after["leshy_fixture_dns"].get("ok"):
             probe = after["leshy_fixture_dns"]
@@ -946,6 +1325,7 @@ def main() -> int:
             or post_dns_leshy.get("InvocationID") != coherent_leshy.get("InvocationID")
         ):
             raise GateFailure("Core or Leshy invocation changed after the DNS probe")
+        retirement_proof_complete = True
         evidence["controlled_start"] = {
             "started_at_utc": started.isoformat(),
             "leshy_job_id": job_id,
@@ -960,36 +1340,28 @@ def main() -> int:
         }
         evidence["after"] = evidence_state(after)
         evidence["steps"].append("same queued Leshy start job passed ExecStartPre; tombstone cleared")
-
-        core_before_restore = unit_show("kikimora-core.service", ["ActiveState", "InvocationID"])
-        leshy_before_restore = unit_show("leshy.service", ["ActiveState", "InvocationID"])
-        if (
-            core_before_restore.get("ActiveState") != "active"
-            or leshy_before_restore.get("ActiveState") != "active"
-            or core_before_restore.get("InvocationID") != coherent_core.get("InvocationID")
-            or leshy_before_restore.get("InvocationID") != coherent_leshy.get("InvocationID")
-        ):
-            raise GateFailure("Core/Leshy changed immediately before policy restore")
-
-        pending_before_restore = [job for job in jobs_for() if job["unit"] in UNITS]
-        if pending_before_restore:
-            raise GateFailure("Core/Leshy has a pending systemd job immediately before policy restore")
-
-        for path in list(restart_dropins):
-            remove_dropin(path)
-        command(["systemctl", "daemon-reload"])
-        for path in list(restart_dropins):
-            owned_dropins.remove(path)
-            restart_dropins.remove(path)
-        for unit in UNITS:
-            props = unit_show(unit, ["ActiveState", "Restart"])
-            if props.get("ActiveState") != "active" or props.get("Restart") != "on-failure":
-                raise GateFailure(f"production unit state/policy was not restored for {unit}")
-        if unit_dependencies() != dependencies:
-            raise GateFailure("service dependencies changed after restoring restart policies")
+        restoration = restore_standard_paths(
+            test_config_path=test_config_path,
+            path_dropins=path_dropins,
+            restart_dropins=restart_dropins,
+            owned_dropins=owned_dropins,
+            dependencies=dependencies,
+            original_state=original_state,
+            test_core_invocation=post_dns_core["InvocationID"],
+            test_leshy_invocation=post_dns_leshy["InvocationID"],
+            original_config_sha256=original_config_sha256,
+        )
+        restoration_complete = True
+        evidence["restoration"] = restoration
+        evidence["steps"].append("package config paths and service policies restored after retirement proof")
         stop_dns_fixture(dns_fixture_process)
         dns_fixture_process = None
         evidence["dns_fixture"]["stopped"] = True
+        assert_dns_stub_port_free()
+        test_config_path.unlink()
+        test_config_dir.rmdir()
+        test_config_path = None
+        test_config_dir = None
         evidence["result"] = "PASS"
         evidence["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
         save_evidence(evidence)
@@ -1029,69 +1401,17 @@ def main() -> int:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
     finally:
-        reload_needed = False
-        for path in list(owned_dropins):
-            if path in restart_dropins:
-                continue
+        if refusal_dropin is not None:
             try:
-                remove_dropin(path)
-                owned_dropins.remove(path)
-                reload_needed = True
-            except Exception:
-                evidence["cleanup_warning"] = "temporary refusal guard could not be removed"
-        if restart_dropins:
-            try:
-                pending = [job for job in jobs_for() if job["unit"] in UNITS]
-            except Exception:
-                pending = [{"unit": "unknown", "state": "unknown"}]
-            if pending:
-                evidence["cleanup_warning"] = (
-                    "preserved temporary Restart=no drop-ins because pending unit jobs "
-                    "remain or could not be inspected"
-                )
-                evidence["pending_jobs_at_cleanup"] = pending
-            else:
-                for path in list(restart_dropins):
-                    try:
-                        remove_dropin(path)
-                        restart_dropins.remove(path)
-                        if path in owned_dropins:
-                            owned_dropins.remove(path)
-                        reload_needed = True
-                    except Exception:
-                        evidence["cleanup_warning"] = "a temporary Restart=no drop-in could not be removed"
-        if reload_needed:
-            try:
+                remove_dropin(refusal_dropin)
+                if refusal_dropin in owned_dropins:
+                    owned_dropins.remove(refusal_dropin)
+                refusal_dropin = None
                 command(["systemctl", "daemon-reload"])
             except Exception:
-                evidence["cleanup_warning"] = "temporary systemd drop-ins were removed but reload failed"
-        if not removal_attempted and creation_attempted and not creation_response_received:
-            evidence.setdefault(
-                "cleanup_warning",
-                "creation outcome was uncertain; synthetic-role cleanup was not retried",
-            )
-        elif not removal_attempted and synthetic_created:
-            try:
-                record = lifecycle()
-                if record.get("adds") or record.get("retirements"):
-                    evidence["cleanup_warning"] = (
-                        "preserved the synthetic role because managed-role lifecycle state exists"
-                    )
-                elif find_role(api_snapshot(), ROLE_NAME) is not None:
-                    removal_attempted = True
-                    cleanup = api_call("RemoveTunnel", timeout=90.0, role=ROLE_NAME)
-                    if cleanup.get("ok"):
-                        evidence.setdefault("steps", []).append(
-                            "synthetic role cleaned after pre-tombstone failure"
-                        )
-                    else:
-                        evidence["cleanup_warning"] = (
-                            "synthetic-role cleanup returned an error; no retry was attempted"
-                        )
-            except Exception:
-                evidence["cleanup_warning"] = (
-                    "synthetic-role cleanup outcome could not be verified; no retry was attempted"
-                )
+                evidence["cleanup_warning"] = "temporary Leshy stop guard could not be removed"
+                preserve_runtime = True
+
         if removal_attempted:
             try:
                 final_record = lifecycle()
@@ -1143,13 +1463,100 @@ def main() -> int:
                     "cleanup_warning",
                     "did not retry RemoveTunnel because lifecycle state could not be verified",
                 )
-        if dns_fixture_process is not None:
+
+        if not restoration_complete and not preserve_runtime:
+            try:
+                record = lifecycle()
+                pending = [job for job in jobs_for() if job["unit"] in UNITS]
+                may_restore = not creation_attempted or retirement_proof_complete
+                if record.get("adds") or record.get("retirements") or pending or not may_restore:
+                    preserve_runtime = True
+                    evidence["pending_jobs_at_cleanup"] = pending
+                    evidence["cleanup_warning"] = (
+                        "preserved the scoped fixture and unit paths because lifecycle state "
+                        "is pending, uncertain, or not yet proved retired"
+                    )
+                elif restart_dropins:
+                    if test_config_path is None:
+                        raise GateFailure("temporary config path is missing during recovery")
+                    restoration = restore_standard_paths(
+                        test_config_path=test_config_path,
+                        path_dropins=path_dropins,
+                        restart_dropins=restart_dropins,
+                        owned_dropins=owned_dropins,
+                        dependencies=dependencies,
+                        original_state=original_state,
+                        test_core_invocation=test_core_invocation,
+                        test_leshy_invocation=test_leshy_invocation,
+                        original_config_sha256=original_config_sha256,
+                    )
+                    evidence["restoration"] = restoration
+                    restoration_complete = True
+                elif path_dropins:
+                    core_now = unit_show(
+                        "kikimora-core.service", ["ActiveState", "InvocationID", "Restart"]
+                    )
+                    leshy_now = unit_show(
+                        "leshy.service", ["ActiveState", "InvocationID", "Restart"]
+                    )
+                    if (
+                        core_now.get("ActiveState") != "active"
+                        or leshy_now.get("ActiveState") != "active"
+                        or core_now.get("InvocationID") != core_original.get("InvocationID")
+                        or leshy_now.get("InvocationID") != leshy_original.get("InvocationID")
+                    ):
+                        raise GateFailure("unit state is uncertain while removing unused test paths")
+                    for path in list(path_dropins):
+                        remove_dropin(path)
+                        path_dropins.remove(path)
+                        if path in owned_dropins:
+                            owned_dropins.remove(path)
+                    command(["systemctl", "daemon-reload"])
+                    assert_unit_config_paths(CONFIG_PATH)
+                    if unit_dependencies() != dependencies:
+                        raise GateFailure("service dependencies changed while removing unused test paths")
+                    restoration_complete = True
+                else:
+                    restoration_complete = True
+            except Exception as cleanup_exc:
+                preserve_runtime = True
+                evidence["cleanup_warning"] = (
+                    "safe package-path restoration could not be proved; temporary config and "
+                    "restart guards were preserved"
+                )
+                evidence["cleanup_detail"] = str(cleanup_exc)
+
+        if not restoration_complete:
+            preserve_runtime = True
+        if preserve_runtime:
+            evidence.setdefault(
+                "cleanup_warning",
+                "test runtime was preserved for review; do not retry before lifecycle state is resolved",
+            )
+            evidence["preserved_runtime"] = {
+                "config_path": str(test_config_path) if test_config_path else "",
+                "config_dir": str(test_config_dir) if test_config_dir else "",
+                "fixture_pid": dns_fixture_process.pid if dns_fixture_process else None,
+                "path_dropins": [str(path) for path in path_dropins],
+                "restart_dropins": [str(path) for path in restart_dropins],
+                "refusal_dropin": str(refusal_dropin) if refusal_dropin else "",
+            }
+        elif dns_fixture_process is not None:
             try:
                 stop_dns_fixture(dns_fixture_process)
                 evidence["dns_fixture"]["stopped"] = True
                 dns_fixture_process = None
+                assert_dns_stub_port_free()
             except Exception:
                 evidence["cleanup_warning"] = "the owned DNS test fixture could not be stopped"
+                preserve_runtime = True
+        if restoration_complete and not preserve_runtime and test_config_path is not None:
+            try:
+                test_config_path.unlink(missing_ok=True)
+                if test_config_dir is not None:
+                    test_config_dir.rmdir()
+            except Exception:
+                evidence["cleanup_warning"] = "temporary Leshy config directory could not be removed"
         try:
             save_evidence(evidence)
         except Exception:

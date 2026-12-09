@@ -18,6 +18,18 @@ Production acceptance may be restored only after the W0-W6 remediation packet
 is executed and both the old safety gates and the new real installed-desktop
 journey gate are green on the same artifact SHA.
 
+Latest R8A continuation (2026-12-09): the installed-systemd retirement harness
+now stages an isolated root-only Leshy config under `/run`, redirects Core and
+Leshy to the same test config, and restores package paths only after retirement
+proof. The updated harness compiles on Ubuntu `.51`; local and VM copies match at
+SHA-256 `6ada3ed81e853820440a0ac21815ebc8cd5d7afff18a2a5c3245a782b88beec7`.
+A read-only check confirms the consumed one-shot run's staged synthetic add is
+still in the lifecycle
+journal (`feef5975322bd0ebb032baf213b9b94e`); the harness correctly refuses a
+stateful retry while lifecycle state is present. No retry ran. R8A and Ubuntu
+production readiness remain open; see the latest continuation in
+`docs/toad-steps/08d1-post-c709710-pre-c8r-audit-2026-11-17.md`.
+
 Authoritative reopened packets:
 
 ~~~text
