@@ -65,6 +65,7 @@ private slots:
 
     void connectControlIsAnAccessibleButtonWithAName();
     void bottomNavigationExposesBothTabs();
+    void bottomNavigationTabsExposeAPressAction();
     void safetyBannerIsAnAlertWithText();
     void unsafeStateDisablesTheConnectControl();
     void profileSelectorAndRoleListArePresent();
@@ -137,6 +138,30 @@ void AccessibilityUiTest::bottomNavigationExposesBothTabs()
         QVERIFY2(hasAccessibleIdentity(tab, QAccessible::PageTab),
                  "a navigation tab does not expose an accessible page tab with a name");
     }
+}
+
+// A page tab that assistive technology can focus but never press is unusable
+// without a pointer: role PageTab gets no implicit press action from Qt's
+// bridge, so KBottomNav binds Accessible.onPressAction. This locks that in.
+void AccessibilityUiTest::bottomNavigationTabsExposeAPressAction()
+{
+    UiTest::UiTestFixture<FakeCoreBackend> fixture;
+    QVERIFY(fixture.root);
+
+    const auto tabs = visualAllByName(fixture.window->contentItem(),
+                                      QStringLiteral("bottomTabButton"));
+    QCOMPARE(tabs.size(), 2);
+    QQuickItem *settingsTab = tabs.at(1);
+    QAccessibleInterface *iface = accessibleFor(settingsTab);
+    QVERIFY2(iface, "a navigation tab has no accessibility interface");
+    QCOMPARE(iface->role(), QAccessible::PageTab);
+    QAccessibleActionInterface *actions = iface->actionInterface();
+    QVERIFY2(actions, "a navigation tab exposes no accessible action");
+    QVERIFY2(actions->actionNames().contains(QAccessibleActionInterface::pressAction()),
+             "an assistive tool cannot press the navigation tab");
+
+    actions->doAction(QAccessibleActionInterface::pressAction());
+    QTRY_COMPARE_WITH_TIMEOUT(fixture.root->property("selectedTab").toInt(), 1, 1000);
 }
 
 void AccessibilityUiTest::safetyBannerIsAnAlertWithText()

@@ -49,6 +49,12 @@ Rectangle {
                 Accessible.role: Accessible.PageTab
                 Accessible.name: tabButton.text
                 Accessible.selected: root.selectedTab === tabButton.index
+                // Role PageTab gets no implicit press action from Qt's bridge
+                // (only the button-like roles do), so a screen reader could
+                // focus the tab but never activate it. Provide the documented
+                // handler; it must behave exactly like a click. The signal
+                // predates the pinned Qt 6.8.3.
+                Accessible.onPressAction: root.tabSelected(tabButton.index)
                 onClicked: root.tabSelected(tabButton.index)
 
                 ToolTip.visible: hovered
