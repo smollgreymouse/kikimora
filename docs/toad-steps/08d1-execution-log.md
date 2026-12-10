@@ -12581,3 +12581,21 @@ Ubuntu production readiness remain open.
 - cleanup: no netns, fixture directory or service change left behind.
 - not covered: Qt desktop suites, exact-candidate packaging, production DNS,
   real OpenConnect interop (credentials expired). R8A remains current.
+
+## Desktop UI suites on the exact tree вЂ” 2026-12-10 (Ubuntu `.51`, Qt 6.10.2)
+
+- built `desktop/` from `51dbd55` with Qt 6.10.2 (`BUILD_RC=0`, 161 targets).
+- `desktop/tests/run-required-suites.sh`: 11/11 suites PASS, `SUITES_RC=0`,
+  including the DPR-2 accessibility lane.
+- `ctest`: `100% tests passed, 0 tests failed out of 12`, `CTEST_RC=0`.
+- environment constraints found: Layer C needs root (endpoint routes); the
+  visual-state references embed the blessing account's home path
+  (`/home/<user>/.config/autostart/kikimora.desktop`), so `HOME` must be
+  `/home/greymouse`. Clearing `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` changes
+  nothing; a pixel diff shows the whole delta in that single text row.
+- harness defect recorded, not fixed: the pixel gate is only passable by the
+  blessing account. Fixing it needs new references on every lane, including the
+  pinned 6.8.3 lane that this VM cannot build, so it needs an owner decision.
+- logs: `kikimora-ui-build.log` `c9e73673...`, `kikimora-ui-suites-root.log`
+  `b2dd3cdf...`, `kikimora-ctest-full.log` `12fbd314...`.
+- not covered: packaging, 6.8.3 lane, Windows/macOS captures.

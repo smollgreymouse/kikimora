@@ -69,7 +69,19 @@ systemd prints after a daemon-reload, and the temporary config rewrite handles
 the multi-line `default_upstream` array. Evidence and log SHA-256 values are in
 the audit packet. Scope: the installed package was built from base `bfcee05`
 plus snapshot `ce863c8faf96accd60f80a8e3f968467f5c366e19d0b9e7c6b2e5fff0e0e4eec`,
-not from the current branch tip, so exact-candidate packaging acceptance and the Qt suites remain open.
+not from the current branch tip, so exact-candidate packaging acceptance remains open.
+The Qt suites were then closed on the exact tree (next paragraph).
+
+Desktop UI suites (2026-12-10): the tracked `desktop/tests/run-required-suites.sh`
+passed all eleven required suites and the 12-test CTest matrix at `100% tests
+passed`, plus the high-DPI accessibility lane, on Qt 6.10.2 against the
+`desktop/tests/golden/linux-6.10.2` references, on the same exact tree.
+The run found a harness defect rather than a product regression: the
+`settings-diagnostics-*` references embed the blessing user's home path
+(`/home/<user>/.config/autostart/kikimora.desktop`), so the pixel gate passes
+only for that account. Details, evidence and options are in the audit packet;
+the pinned 6.8.3 lane cannot be re-blessed without a 6.8.3 host, so the fix needs
+an owner decision. Exact-candidate packaging remains open; R8A remains the cursor.
 The managed-Leshy netns rows were then closed on the exact tree (next
 paragraph).
 
