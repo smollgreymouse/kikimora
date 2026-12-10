@@ -12565,3 +12565,19 @@ Ubuntu production readiness remain open.
 - scope: installed package built from base `bfcee05` plus snapshot `ce863c8f`,
   not from branch tip `51dbd55`; exact-candidate packaging, Qt suites and the
   managed-Leshy netns full suite remain open. R8A stays current.
+
+## Managed-Leshy netns full suite on the exact tree вЂ” 2026-12-10 (Ubuntu `.51`)
+
+- source `51dbd5537adf0728ffc324f0a1721772c6d0f244`; binaries built from that tree
+  into `/var/tmp/kikimora-r8a-bin`; suite `--suite full` (rows 1, 1b, 2-18).
+- result `MANAGED-LESHY ROUTING SUCCESS (full suite): PASS`, 16 PASS records.
+- harness sha256 `403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e`;
+  core `6191842c...`, core-tagged `243b9d12...`, ready-toad `df7de83d...`,
+  routeprobe `ea3c4632...`, leshy `ab5b6841...` (`/usr/local/bin/leshy`,
+  `leshy 0.6.0`, packaged build of pinned `b87fea8`).
+- no prebuilt 0.6.0 binary exists on the fork: tag `v0.6.0` has no release and its
+  `Release` workflow run failed; releases stop at `v0.5.2`.
+- run log sha256 `06b508111822aac81a660fd94c25ee6853ac4cb0108d1eabd3215f2a2f6cba90`.
+- cleanup: no netns, fixture directory or service change left behind.
+- not covered: Qt desktop suites, exact-candidate packaging, production DNS,
+  real OpenConnect interop (credentials expired). R8A remains current.

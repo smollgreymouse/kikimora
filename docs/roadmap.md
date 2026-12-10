@@ -69,8 +69,25 @@ systemd prints after a daemon-reload, and the temporary config rewrite handles
 the multi-line `default_upstream` array. Evidence and log SHA-256 values are in
 the audit packet. Scope: the installed package was built from base `bfcee05`
 plus snapshot `ce863c8faf96accd60f80a8e3f968467f5c366e19d0b9e7c6b2e5fff0e0e4eec`,
-not from the current branch tip, so exact-candidate packaging acceptance, the
-Qt suites and the managed-Leshy netns rows remain open.
+not from the current branch tip, so exact-candidate packaging acceptance and the Qt suites remain open.
+The managed-Leshy netns rows were then closed on the exact tree (next
+paragraph).
+
+Managed-Leshy netns full suite on the exact tree (2026-12-10): the tracked
+`linux/tests/toad/managed-leshy-routing-netns.sh --suite full` passed every
+§20.3 row (1, 1b and 2-18) in one run against binaries built from branch tip
+`51dbd5537adf0728ffc324f0a1721772c6d0f244`. The harness recorded that source
+SHA itself (`VM_ACCEPTANCE_SOURCE_SHA`), its own SHA-256
+`403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e` (identical to
+the earlier accepted harness) and every binary hash. Leshy came from the
+installed package (`/usr/local/bin/leshy`, sha256
+`ab5b68411d73ca56cc14bb160e53e4fceb9fed7c1dafcdf1cef185b27014a17e`): the fork
+tag `v0.6.0` (`b87fea8`) publishes no binary, its Release workflow run failed,
+and the fork's releases stop at `v0.5.2`. Run log SHA-256
+`06b508111822aac81a660fd94c25ee6853ac4cb0108d1eabd3215f2a2f6cba90`. No
+namespace, fixture or service state was left behind; Core and Leshy stayed
+active. The Qt desktop suites, exact-candidate packaging and production DNS
+acceptance remain open, and R8A remains the cursor.
 
 Authoritative reopened packets:
 
