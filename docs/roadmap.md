@@ -83,28 +83,35 @@ only for that account. Details, evidence and options are in the audit packet;
 the pinned 6.8.3 lane cannot be re-blessed without a 6.8.3 host, so the fix needs
 an owner decision.
 
-Exact-candidate package (2026-12-10): a release package was built from the frozen
-branch SHA `51dbd55` in a clean checkout on `.51` and installed over the
-diagnostic build; `build-info.json` now reads `source_sha 51dbd55`, `leshy_sha
-b87fea8d`, `build_type release`, and the installed `kikimora-core` bytes equal the
-`.deb` payload. Core, Leshy and the DNS unit are active after one controlled
-restart with `NRestarts=0`, Core `Ready`, roles and Leshy config preserved, route
-state unchanged, and a protected pre-install snapshot plus a `dpkg-repack`
-recovery package of the previous build exist in
-`/var/backups/kikimora-pre-candidate-20261210151510`. The install was a version
-downgrade (`1.4.0+diag.20261209.1` -> `1.4.0`), so it proves install and payload
-identity, not an upgrade; purge and a true upgrade stay open. R8A remains the
-cursor.
+Exact 1.5.0 candidate (2026-12-10): `VERSION` moved to `1.5.0` (`b9a4ab5`,
+`chore(release): prepare Kikimora 1.5.0`) because the supported version path is
+the `VERSION` file and every roadmap reference names the 1.5.0 candidate;
+`linux/install.sh` keeps a hand-maintained copy of the version plus its help
+banner, so both moved together. A release package was then built from that frozen
+SHA in a clean checkout on `.51` (`kikimora_1.5.0_amd64.deb`
+`9d8c9d11...`, tar `cc4d46de...`, `SHA256SUMS` verified) with
+`build-info.json` reading `source_sha b9a4ab54`, `leshy_sha b87fea8d`,
+`build_type release`. The previous diagnostic build was restored from its
+`dpkg-repack` recovery package and the candidate installed over it as a true
+upgrade (`1.4.0+diag.20261209.1` -> `1.5.0`, `UPGRADE_RC=0`); installed
+`kikimora-core` bytes equal the `.deb` payload, `kikimora-core version` reports
+`1.5.0`, all three units are active with `NRestarts=0`, Core is `Ready`, roles,
+Leshy config, marker activation and route state are unchanged. On that exact
+installed candidate the tracked installed-systemd retirement proof then passed
+(`operation_id=4135cc4da4e84f755bc2e97c98c2abe2`, `leshy_job=27323`), leaving no
+lifecycle record, no synthetic role and no synthetic secret.
 
+Two harness fixes were needed for the candidate run and are recorded in the
+audit packet: the acceptance pinned `1.4.0+diag.20261209.1` in
+`EXPECTED_VERSION` and was re-pinned to `1.5.0` (`76a928e`), and its temporary
+`Restart=no` dropin now also sets `StartLimitIntervalSec=0` because the proof
+restarts units faster than systemd's default start limit allows (`84e37d6`).
+An aborted run leaves runtime dropins under `/run/systemd/system` and the DNS
+stub on `127.0.0.1:15354`; both must be cleared and `systemctl daemon-reload`
+run before a retry.
 
-The installed-systemd retirement harnesses pin the package version
-(`EXPECTED_VERSION = "1.4.0+diag.20261209.1"` in both
-`managed-role-retirement-installed-vm.py` and its replay half), so they now
-refuse to run against the installed `1.4.0` candidate. Candidate-side retirement
-evidence therefore needs either a `VERSION` bump or an expected-version argument
-on those harnesses, which is the same release-identity decision as the upgrade
-row.
-Purge and a true upgrade remain open; R8A remains the cursor.
+Purge and the 26-step installed GNOME/Wayland journey remain open; R8A remains
+the cursor.
 The managed-Leshy netns rows were then closed on the exact tree (next
 paragraph).
 

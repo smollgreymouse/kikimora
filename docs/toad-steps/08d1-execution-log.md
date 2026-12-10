@@ -12517,7 +12517,7 @@ current harness still requires the pre-existing topology and does not stage the
 temporary config; that implementation remains open. Live production DNS, R8A and
 Ubuntu production readiness remain open.
 
-## Exact-current-tree Go acceptance вЂ” 2026-12-10 (Ubuntu `.51`)
+## Exact-current-tree Go acceptance — 2026-12-10 (Ubuntu `.51`)
 
 - source: branch `codex/kikimora-r8a-ubuntu-acceptance`, commit
   `51dbd5537adf0728ffc324f0a1721772c6d0f244`; exported with `git archive` to
@@ -12540,7 +12540,7 @@ Ubuntu production readiness remain open.
 - not covered: Qt desktop suites, managed-Leshy netns harness rows,
   installed-systemd retirement replay, candidate packaging. R8A remains current.
 
-## Installed-systemd retirement replay acceptance вЂ” 2026-12-10 (Ubuntu `.51`)
+## Installed-systemd retirement replay acceptance — 2026-12-10 (Ubuntu `.51`)
 
 - fixed two harness defects first: dependency equality compared the printed
   order of `Wants`/`Requires`/`Before`/`After` after `daemon-reload`, and the
@@ -12566,7 +12566,7 @@ Ubuntu production readiness remain open.
   not from branch tip `51dbd55`; exact-candidate packaging, Qt suites and the
   managed-Leshy netns full suite remain open. R8A stays current.
 
-## Managed-Leshy netns full suite on the exact tree вЂ” 2026-12-10 (Ubuntu `.51`)
+## Managed-Leshy netns full suite on the exact tree — 2026-12-10 (Ubuntu `.51`)
 
 - source `51dbd5537adf0728ffc324f0a1721772c6d0f244`; binaries built from that tree
   into `/var/tmp/kikimora-r8a-bin`; suite `--suite full` (rows 1, 1b, 2-18).
@@ -12582,7 +12582,7 @@ Ubuntu production readiness remain open.
 - not covered: Qt desktop suites, exact-candidate packaging, production DNS,
   real OpenConnect interop (credentials expired). R8A remains current.
 
-## Desktop UI suites on the exact tree вЂ” 2026-12-10 (Ubuntu `.51`, Qt 6.10.2)
+## Desktop UI suites on the exact tree — 2026-12-10 (Ubuntu `.51`, Qt 6.10.2)
 
 - built `desktop/` from `51dbd55` with Qt 6.10.2 (`BUILD_RC=0`, 161 targets).
 - `desktop/tests/run-required-suites.sh`: 11/11 suites PASS, `SUITES_RC=0`,
@@ -12600,7 +12600,7 @@ Ubuntu production readiness remain open.
   `b2dd3cdf...`, `kikimora-ctest-full.log` `12fbd314...`.
 - not covered: packaging, 6.8.3 lane, Windows/macOS captures.
 
-## Exact-candidate package from the frozen SHA вЂ” 2026-12-10 (Ubuntu `.51`)
+## Exact-candidate package from the frozen SHA — 2026-12-10 (Ubuntu `.51`)
 
 - transferred the branch as a `git bundle`, cloned to `/var/tmp/kikimora-cand-src`,
   clean checkout of `51dbd5537adf0728ffc324f0a1721772c6d0f244`.
@@ -12608,7 +12608,7 @@ Ubuntu production readiness remain open.
   `KIKIMORA_LESHY_SHA=b87fea8d...`) produced `kikimora_1.4.0_amd64.deb`
   `94bb7dd4...` and tar `4edf4a69...`; `SHA256SUMS` verified.
 - payload `build-info.json`: `source_sha 51dbd55`, `leshy_sha b87fea8d`,
-  `build_type release` вЂ” an exact commit, unlike the earlier diagnostic builds.
+  `build_type release` — an exact commit, unlike the earlier diagnostic builds.
 - protected snapshot `/var/backups/kikimora-pre-candidate-20261210151510` with
   `etc`/`var-lib` archives, baseline and a `dpkg-repack` recovery package
   (`465d9cad...`); `dpkg-repack` had to be installed first.
@@ -12618,3 +12618,23 @@ Ubuntu production readiness remain open.
   after one controlled restart; 746 MiB free on `/`.
 - open: true upgrade (needs a VERSION decision) and purge (destroys role/profile
   state; needs the snapshot restore exercised). W6.6 install+identity done.
+
+## Exact 1.5.0 candidate, true upgrade and candidate retirement proof — 2026-12-10
+
+- `VERSION` -> `1.5.0` plus the duplicated constant and banner in `linux/install.sh`
+  (`b9a4ab5`, `chore(release): prepare Kikimora 1.5.0`).
+- package from that frozen SHA on `.51`: `kikimora_1.5.0_amd64.deb` `9d8c9d11...`,
+  tar `cc4d46de...`; build-info `source_sha b9a4ab54`, `leshy_sha b87fea8d`, release.
+- restored the previous diagnostic build from the `dpkg-repack` recovery package,
+  then upgraded `.12` -> `1.5.0`: `UPGRADE_RC=0`, installed core `fe61b9de...` equals
+  the deb payload, `kikimora-core version 1.5.0`, units active, `NRestarts=0`,
+  `Restart=on-failure`, Core `Ready`, marker `548e7d0c...`, generation 1.
+- retirement proof on the installed 1.5.0: `PASS`, operation `4135cc4d...`,
+  `leshy_job=27323`, evidence `47df14bc...`, journal `de64f35a...`, harness
+  `ecc4ae55...`; lifecycle and synthetic role/secret gone afterwards.
+- harness fixes: `76a928e` (re-pin `EXPECTED_VERSION` to 1.5.0), `84e37d6`
+  (`StartLimitIntervalSec=0` in the temporary dropin; default start limiting aborted
+  the first attempt with `start-limit-hit`).
+- retry prerequisites recorded: remove `/run/systemd/system/<unit>.d` dropins,
+  `systemctl daemon-reload`, kill the stub on port 15354, `reset-failed` if limited.
+- open: purge, W6.7 26-step journey, production DNS, real OpenConnect.
