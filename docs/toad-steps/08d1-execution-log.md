@@ -12539,3 +12539,29 @@ Ubuntu production readiness remain open.
   promotion/rejection.
 - not covered: Qt desktop suites, managed-Leshy netns harness rows,
   installed-systemd retirement replay, candidate packaging. R8A remains current.
+
+## Installed-systemd retirement replay acceptance вЂ” 2026-12-10 (Ubuntu `.51`)
+
+- fixed two harness defects first: dependency equality compared the printed
+  order of `Wants`/`Requires`/`Before`/`After` after `daemon-reload`, and the
+  temporary config rewrite could not handle the multi-line `default_upstream`
+  array. Both fixes are semantic no-ops for the product.
+- ran the tracked `linux/tests/toad/managed-role-retirement-installed-vm.py`
+  with `--dns-stub` on the installed `1.4.0+diag.20261209.1` package:
+  `PASS: managed retirement startup proof; operation_id=39cb0614e19651552b9676ecfc603723`.
+- staged add operation `1db358ba19fcf540f8773a8004443277`; removal tombstone
+  `resources_clean` with the Leshy invocation unchanged while the restart was
+  refused; one controlled Core start with one Leshy job `10829` passing
+  waiting -> running; tombstone cleared; package config paths and
+  `Restart=on-failure` restored; `NRestarts=0/0`.
+- evidence sha256 `8b797821923728b1f4a255d90c36874d3856137da5eced3564d2521a6dac2432`,
+  journal sha256 `8eb46cbe45a91b6e06d8d6480f29d43f90589034e68ce2e8ce744b722d0c565c`,
+  harness sha256 `e13a68f63181df36a467db6609648a97c9570571095a29e8467c1ed5dde7a614`.
+- post-run state: role, TOML, secret and routing list absent; lifecycle, stage
+  and profile-switch files absent; marker `["fra-amnwg"]` with activation
+  `548e7d0c9b13e0d45b1266a7c413df86` and generation 1; services active.
+- two earlier attempts archived under
+  `/var/backups/kikimora-pre-upgrade-20261209/archive-20261210/`.
+- scope: installed package built from base `bfcee05` plus snapshot `ce863c8f`,
+  not from branch tip `51dbd55`; exact-candidate packaging, Qt suites and the
+  managed-Leshy netns full suite remain open. R8A stays current.

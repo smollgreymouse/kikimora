@@ -50,8 +50,27 @@ selection passed 14 tests including the nine-cutpoint
 `TestManagedRoleRetirementCrashRestartMatrix`. Log SHA-256 values are in the
 audit packet. This is Go source acceptance only: the Qt suites, the tracked
 managed-Leshy netns harness, installed-systemd retirement replay and
-candidate packaging were not rerun, so R8A stays current and retirement
-acceptance on the installed `codex-r8a-retirement-smoke` role remains open.
+candidate packaging were not rerun. R8A stays current; installed-systemd
+retirement replay was then run separately (next paragraph).
+
+Installed-systemd retirement replay (2026-12-10): the tracked harness passed
+end-to-end on Ubuntu `.51` against the installed `1.4.0+diag.20261209.1`
+package. A synthetic managed OpenConnect role was staged, promoted by one
+controlled Core start, removed while a temporary `RefuseManualStop` made the
+Leshy restart fail (durable `resources_clean` tombstone, removal operation
+`39cb0614e19651552b9676ecfc603723`), and replayed by one controlled Core start
+whose single queued Leshy job passed `wait-leshy-startup`. The role, its TOML,
+password, routing list and tombstone are gone; the committed marker keeps
+`fra-amnwg` with the same activation `548e7d0c9b13e0d45b1266a7c413df86` and
+generation 1; Core and Leshy are active with `NRestarts=0` and the packaged
+`Restart=on-failure` policy restored without another restart. Two harness bugs
+were fixed before the PASS: dependency equality no longer depends on the order
+systemd prints after a daemon-reload, and the temporary config rewrite handles
+the multi-line `default_upstream` array. Evidence and log SHA-256 values are in
+the audit packet. Scope: the installed package was built from base `bfcee05`
+plus snapshot `ce863c8faf96accd60f80a8e3f968467f5c366e19d0b9e7c6b2e5fff0e0e4eec`,
+not from the current branch tip, so exact-candidate packaging acceptance, the
+Qt suites and the managed-Leshy netns rows remain open.
 
 Authoritative reopened packets:
 

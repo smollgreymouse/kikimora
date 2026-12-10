@@ -674,6 +674,15 @@ def create_runtime_test_dir() -> Path:
     return path
 
 
+def _unquoted(text: str) -> str:
+    return re.sub(r'"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'', '""', text)
+
+
+def _value_depth(text: str) -> int:
+    cleaned = _unquoted(text)
+    return cleaned.count("[") + cleaned.count("{") - cleaned.count("]") - cleaned.count("}")
+
+
 def rewrite_server_fields(text: str) -> str:
     """Change only the listener and upstream in a generated Leshy config."""
     try:
@@ -699,18 +708,29 @@ def rewrite_server_fields(text: str) -> str:
         "default_upstream": json.dumps([DNS_STUB_UPSTREAM], separators=(",", ":")),
     }
     for key, value in replacements.items():
-        pattern = re.compile(rf"^\s*{re.escape(key)}\s*=.*(?:\r?\n)?$")
+        pattern = re.compile(rf"^\s*{re.escape(key)}\s*=")
         matches = [i for i in range(start + 1, end) if pattern.match(lines[i])]
         if len(matches) > 1:
             raise GateFailure(f"generated Leshy config has duplicate server.{key} fields")
-        if key in original["server"] and not matches:
-            raise GateFailure(f"generated Leshy server.{key} is not a single-line field")
-        replacement = f"{key} = {value}\n"
-        if matches:
-            lines[matches[0]] = replacement
-        else:
+        if not matches:
+            if key in original["server"]:
+                raise GateFailure(f"generated Leshy server.{key} is not a single-line field")
+            replacement = f"{key} = {value}\n"
             lines.insert(end, replacement)
             end += 1
+            continue
+        first = matches[0]
+        # A generated value may span several lines (e.g. a multi-line array),
+        # so consume the whole balanced value span before replacing it.
+        last = first
+        depth = _value_depth(lines[first])
+        while depth > 0:
+            last += 1
+            if last >= end:
+                raise GateFailure(f"generated Leshy server.{key} has an unterminated value")
+            depth += _value_depth(lines[last])
+        lines[first : last + 1] = [f"{key} = {value}\n"]
+        end -= last - first
     rendered = "".join(lines)
     try:
         changed = tomllib.loads(rendered)
