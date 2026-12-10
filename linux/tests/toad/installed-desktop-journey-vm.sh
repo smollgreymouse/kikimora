@@ -426,8 +426,19 @@ if [[ -n "$UI_PID" ]]; then
     SESSION_SCOPE="$(loginctl show-session "$SESSION_ID" -p Scope --value)"
     [[ -n "$SESSION_SCOPE" ]] || fail "loginctl returned no scope for the active session"
     PROC_CGROUP="$(tr '\n' ' ' < "/proc/$UI_PID/cgroup")"
-    [[ "$PROC_CGROUP" == *"/$SESSION_SCOPE"* ]] \
-        || fail "the UI PID is outside active session scope $SESSION_SCOPE"
+    if [[ "$PROC_CGROUP" != *"/$SESSION_SCOPE"* ]]; then
+        # GNOME does not run autostart entries inside session-N.scope: gnome-session
+        # hands each entry to the user manager, which creates
+        # user@<uid>.service/app.slice/app-gnome-<entry>-<pid>.scope. That is the
+        # documented launch path of this harness (a temporary GNOME session entry
+        # runs `gtk-launch kikimora`), so requiring the session scope rejects the
+        # only way the installed desktop entry can start. The slice still proves the
+        # process was launched by this user's session machinery and not by the
+        # SSH-driven harness: only gnome-session creates app-gnome-* units.
+        [[ "$PROC_CGROUP" == *"/user@$JOURNEY_USER_UID.service/app.slice/app-gnome-kikimora"* ]] \
+            || fail "the UI PID is outside active session scope $SESSION_SCOPE and outside the GNOME autostart slice of $JOURNEY_USER ($PROC_CGROUP)"
+        note "UI runs in the GNOME autostart slice of $JOURNEY_USER (not the session scope; GNOME-owned unit)"
+    fi
     printf 'ui_pid=%s\nui_exe=%s\nsession_id=%s\nsession_scope=%s\nresolved_desktop=%s\n' \
         "$UI_PID" "$UI_EXE" "$SESSION_ID" "$SESSION_SCOPE" "$PROC_DESKTOP" \
         >>"$ARTIFACT_DIR/desktop-launch.txt"
