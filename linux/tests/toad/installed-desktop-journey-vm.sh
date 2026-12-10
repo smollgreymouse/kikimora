@@ -173,8 +173,23 @@ if [[ "$PHASE" == "fresh" ]]; then
     systemctl disable kikimora-core.service 2>/dev/null || true
     rm -f "$USER_AUTOSTART" 2>/dev/null || true
 fi
-DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "$CANDIDATE" \
-    >"$ARTIFACT_DIR/install.log" 2>&1 || fail "candidate install failed (see $ARTIFACT_DIR/install.log)"
+# The fresh phase installs the candidate. A post-reboot row OBSERVES what the
+# persisted state does at the next login, so reinstalling there would be wrong
+# on two counts: it mutates the system under observation, and it replaces
+# /usr/bin/kikimora-ui under the process GNOME just launched, which leaves that
+# process pointing at "kikimora-ui (deleted)". Verify the installed package
+# instead, at least as strictly as installing it again would.
+if [[ "$PHASE" == "fresh" ]]; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "$CANDIDATE" \
+        >"$ARTIFACT_DIR/install.log" 2>&1 || fail "candidate install failed (see $ARTIFACT_DIR/install.log)"
+else
+    installed_version="$(dpkg-query -W -f='${Version}' kikimora 2>/dev/null || true)"
+    [[ "$installed_version" == "$EXPECTED_VERSION" ]] \
+        || fail "post-reboot: installed kikimora version ${installed_version:-none} != expected $EXPECTED_VERSION"
+    dpkg --verify kikimora >"$ARTIFACT_DIR/verify.log" 2>&1 \
+        || fail "post-reboot: installed files differ from the candidate package (see $ARTIFACT_DIR/verify.log)"
+    note "post-reboot: candidate $EXPECTED_VERSION already installed and verified (no reinstall)"
+fi
 cmp -s "$PACKAGE_DESKTOP" /usr/share/applications/kikimora.desktop \
     || fail "installed kikimora.desktop differs from the exact candidate payload"
 note "gtk-launch payload verified: $DESKTOP_SHA256"
