@@ -842,7 +842,16 @@ def install_restart_dropins(owned: list[Path], restart: list[Path]) -> None:
     try:
         for unit in UNITS:
             created.append(
-                write_dropin(unit, "[Service]\nRestart=no\n", RESTART_DROPIN_NAME)
+                # This proof restarts Core and Leshy far more often than an
+                # operator ever would. Default start limiting (5 starts per 10 s)
+                # then refuses a legitimate restart with start-limit-hit and
+                # aborts the run mid-retirement. Disable it for the duration of
+                # the test; Restart=no still prevents automatic retries.
+                write_dropin(
+                    unit,
+                    "[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nRestart=no\n",
+                    RESTART_DROPIN_NAME,
+                )
             )
     except Exception:
         for path in created:
