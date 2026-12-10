@@ -156,6 +156,28 @@ def find_by_name(root, accessible_name_or_object_name, role=None):
     return None
 
 
+def describe_named(root, needle):
+    """Roles of every accessible node whose name contains `needle`.
+
+    Used in failure details: a name that exists but under an unexpected
+    role is a different defect from a name that is absent, and the runner
+    must say which one it hit."""
+    found = []
+    for node in walk(root):
+        try:
+            name = node.name or ""
+        except Exception:
+            continue
+        if needle not in name:
+            continue
+        try:
+            role = node.getRoleName()
+        except Exception:
+            role = "?"
+        found.append("%s=%r" % (role, name))
+    return found or ["no node carries %r" % needle]
+
+
 def node_text(node):
     try:
         return node.queryText().getText(0, -1)
@@ -384,7 +406,9 @@ def run_autostart_journey(target):
         button = find_by_name(window, current_name, "push button")
         if button is None:
             log_step("autostart-toggle", False,
-                     "the current autostart state has no accessible push button")
+                     "the current autostart state has no accessible push "
+                     "button; nodes named like the toggle: %s" %
+                     describe_named(window, "Автозапуск"))
             return
         try:
             invoke_action(button, "click")
