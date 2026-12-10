@@ -457,6 +457,9 @@ STEP_LOG="$ARTIFACT_DIR/at-spi-steps.jsonl"
 JOURNEY_LOG="$ARTIFACT_DIR/ui-journey.log"
 JOURNEY_ENV=(
     "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
+    # The driver dumps the accessible tree it saw next to the step log when
+    # a tree-shaped assertion fails; it needs the directory to write into.
+    "JOURNEY_ARTIFACT_DIR=$ARTIFACT_DIR"
     "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
     "XDG_SESSION_TYPE=$USER_XDG_SESSION_TYPE"
 )

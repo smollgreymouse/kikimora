@@ -25,6 +25,7 @@ stdout so the VM harness can pin the verdict.
 """
 
 import json
+import os
 import re
 import signal
 import sys
@@ -176,6 +177,31 @@ def describe_named(root, needle):
             role = "?"
         found.append("%s=%r" % (role, name))
     return found or ["no node carries %r" % needle]
+
+
+def dump_tree(root, name):
+    """Write role/name for every reachable node next to the step log.
+
+    A failure that says only 'no such node' cannot be told apart from a
+    role mismatch, so every tree-shaped assertion leaves the tree it saw
+    in the artifact directory."""
+    directory = os.environ.get("JOURNEY_ARTIFACT_DIR") or "."
+    path = os.path.join(directory, "at-spi-tree-%s.txt" % name)
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            for node in walk(root):
+                try:
+                    role = node.getRoleName()
+                except Exception:
+                    role = "?"
+                try:
+                    label = node.name or ""
+                except Exception:
+                    label = "?"
+                handle.write("%s\t%s\n" % (role, label))
+    except Exception as error:
+        return "%s (dump failed: %s)" % (path, error)
+    return path
 
 
 def node_text(node):
@@ -407,8 +433,9 @@ def run_autostart_journey(target):
         if button is None:
             log_step("autostart-toggle", False,
                      "the current autostart state has no accessible push "
-                     "button; nodes named like the toggle: %s" %
-                     describe_named(window, "Автозапуск"))
+                     "button; nodes named like the toggle: %s; tree: %s" %
+                     (describe_named(window, "Автозапуск"),
+                      dump_tree(window, "settings")))
             return
         try:
             invoke_action(button, "click")
