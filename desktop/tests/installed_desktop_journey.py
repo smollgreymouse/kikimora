@@ -140,6 +140,13 @@ def wait_application(name, timeout):
     return wait_until(scan, timeout)
 
 
+# Qt's AT-SPI bridge reports a QML Button as role `button`, not `push button`
+# (verified against the candidate's live tree: no node in the frame carries
+# `push button`). Assistive toolkits differ, so name both spellings; the
+# assertions that matter are the exact state name and the press action.
+BUTTON_ROLES = ("button", "push button")
+
+
 def find_by_name(root, accessible_name_or_object_name, role=None):
     """First accessible node whose Accessible.name matches exactly. Note:
     the Qt AT-SPI bridge keeps hidden QML items with stale names and sets no
@@ -151,8 +158,13 @@ def find_by_name(root, accessible_name_or_object_name, role=None):
                 continue
         except Exception:
             continue
-        if role is not None and node.getRoleName() != role:
-            continue
+        if role is not None:
+            wanted = role if isinstance(role, (tuple, list, set)) else (role,)
+            try:
+                if node.getRoleName() not in wanted:
+                    continue
+            except Exception:
+                continue
         return node
     return None
 
@@ -429,7 +441,7 @@ def run_autostart_journey(target):
 
     target_name = enabled_name if target == "on" else disabled_name
     if current_name != target_name:
-        button = find_by_name(window, current_name, "push button")
+        button = find_by_name(window, current_name, BUTTON_ROLES)
         if button is None:
             log_step("autostart-toggle", False,
                      "the current autostart state has no accessible push "
@@ -442,7 +454,7 @@ def run_autostart_journey(target):
         except RuntimeError as error:
             log_step("autostart-toggle", False, str(error))
             return
-        changed = wait_until(lambda: find_by_name(window, target_name, "push button"), 10.0)
+        changed = wait_until(lambda: find_by_name(window, target_name, BUTTON_ROLES), 10.0)
         if changed is None:
             log_step("autostart-toggle", False,
                      "the accessible toggle did not reach %s" % target_name)
