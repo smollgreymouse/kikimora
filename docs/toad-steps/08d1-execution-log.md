@@ -12516,3 +12516,26 @@ retry until the staged add is resolved and a new review authorizes a run. The
 current harness still requires the pre-existing topology and does not stage the
 temporary config; that implementation remains open. Live production DNS, R8A and
 Ubuntu production readiness remain open.
+
+## Exact-current-tree Go acceptance вЂ” 2026-12-10 (Ubuntu `.51`)
+
+- source: branch `codex/kikimora-r8a-ubuntu-acceptance`, commit
+  `51dbd5537adf0728ffc324f0a1721772c6d0f244`; exported with `git archive` to
+  `/var/tmp/kikimora-51dbd55-src.tar.gz`
+  (`sha256 10c9c096cda953cff87b4c4e1ff2d1a8a78b5f96766108d3aa63819eb0405d32`)
+  and extracted to `/var/tmp/kikimora-51dbd55`.
+- reason for the branch: `master` at `bfcee05` ships the staged-add tests but not
+  `managed_role_lifecycle.go`/`managed_role_retirement.go`, so its
+  `internal/control` test package cannot compile.
+- commands on `.51`: `go build ./...` (exit 0), `go vet ./...` (`VET_RC=0`),
+  `go test -p=1 -count=1 -timeout=900s ./...` (`TEST_RC=0`, log sha256
+  `4c4076342ead9e85c4b67dbdff08f86cc48a5b212b170553021ee969a24a0334`),
+  `go test -race -p=1 -count=1 ./internal/control` (pass, 80.5 s) and the focused
+  lifecycle/retirement selection (14 tests pass, race+focused log sha256
+  `58b50ff1a9771160a56b7945b7a678ba33686a8068f23866459b3356723ce289`).
+- covered: the nine-cutpoint retirement crash/restart matrix, tombstone retention
+  until the final proof, removal retry identity, retirement admission fencing,
+  desired-state preservation for other roles, and staged-add
+  promotion/rejection.
+- not covered: Qt desktop suites, managed-Leshy netns harness rows,
+  installed-systemd retirement replay, candidate packaging. R8A remains current.

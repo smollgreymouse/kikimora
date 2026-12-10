@@ -39,6 +39,20 @@ acceptance remains open. R8A and Ubuntu production readiness remain open; see th
 latest continuation in
 `docs/toad-steps/08d1-post-c709710-pre-c8r-audit-2026-11-17.md`.
 
+Exact-current-tree Go acceptance (2026-12-10): the implementation head is branch
+`codex/kikimora-r8a-ubuntu-acceptance` at
+`51dbd5537adf0728ffc324f0a1721772c6d0f244`; `master` at `bfcee05` carries the
+staged-add tests but not `managed_role_lifecycle.go`/`managed_role_retirement.go`,
+so the branch, not `master`, is the tree to test. On Ubuntu `.51` the exported
+tree passed `go build ./...`, `go vet ./...`, `go test -p=1 -count=1 ./...` and
+`go test -race ./internal/control`, and the focused lifecycle/retirement
+selection passed 14 tests including the nine-cutpoint
+`TestManagedRoleRetirementCrashRestartMatrix`. Log SHA-256 values are in the
+audit packet. This is Go source acceptance only: the Qt suites, the tracked
+managed-Leshy netns harness, installed-systemd retirement replay and
+candidate packaging were not rerun, so R8A stays current and retirement
+acceptance on the installed `codex-r8a-retirement-smoke` role remains open.
+
 Authoritative reopened packets:
 
 ~~~text
