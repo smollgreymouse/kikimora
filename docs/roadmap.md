@@ -110,30 +110,70 @@ An aborted run leaves runtime dropins under `/run/systemd/system` and the DNS
 stub on `127.0.0.1:15354`; both must be cleared and `systemctl daemon-reload`
 run before a retry.
 
-Purge and the installed GNOME/Wayland journey (2026-12-10): `apt-get purge` on the
-1.5.0 candidate removed every package file (the only survivors are shared
-directories owned by other packages), `/etc/kikimora`, `/var/lib/kikimora`,
-`/run/kikimora`, all three unit files and the CLI links, but the `kikimora` system
-user and group (uid/gid 970) survive because `postrm` never deletes them. The
-journey also needs a candidate that carries the Qt UI, so the W6.6/W6.7 artifact is
-the integrated build `kikimora_1.5.0_amd64.deb` (`4c67d897...`, `KIKIMORA_REQUIRE_UI=1`,
-`/usr/bin/kikimora-ui` inside), not the console-only `9d8c9d11...` package used for
-the earlier install/upgrade. The fresh journey phase now gets as far as launching
-the installed desktop entry inside the active Wayland session and authorizing the
-first run (that verdict holds), then stops at W6.7's autostart row: the Settings
-page tab is exposed with role `PageTab` but with only a `SetFocus` action, so AT-SPI
-cannot activate it and the journey cannot toggle autostart through the UI. That is a
-product accessibility gap, not a driver bug; closing it needs a decision because the
-obvious Qt fix (`Accessible.pressAction`) does not exist on the pinned Qt 6.8.3.
+Package lifecycle (2026-12-10), on `ubuntu2604` (`.51`) against the exact 1.5.0
+candidate:
 
-Three tracked harness defects were fixed to get that far (see the audit packet):
-the journey rejected GNOME's own launch path by requiring the session scope
-(`d0ac3c8`), the artifact directory was root-owned while the AT-SPI driver runs as
-the journey user (`06f2cca`), and the journey's prerequisite recovery directory plus
-GDM autologin had to be re-established before the phase could run at all.
+- **Install and upgrade.** The candidate that W6.6/W6.7 accept is the integrated
+  build `kikimora_1.5.0_amd64.deb` (`1037f396...` after the accessibility fix
+  below, source `dacf060...`, `KIKIMORA_REQUIRE_UI=1`, `/usr/bin/kikimora-ui`
+  inside), not the console-only package. The sanctioned path `.12 -> 1.5.0`
+  upgraded with `dpkg -i` at `UPGRADE_RC=0`: installed core equals the payload,
+  `kikimora-core version` reads 1.5.0, units active with `NRestarts=0`, Core
+  Ready, one generation.
+- **Purge.** `apt-get purge -y kikimora` reduced 84 package entries to 26, and
+  every survivor is a shared parent directory owned by another package. `/etc/
+  kikimora` (including the operator's VPN profiles), `/var/lib/kikimora`, `/run/
+  kikimora`, all three units, the CLI links and `kikimora.desktop` are gone.
+  Residue: the `kikimora` system user and group (uid/gid 970) survive, because
+  `postrm` ships no `userdel`/`groupdel`. Recorded as a finding, not accepted
+  silently: purge either deletes the account or the acceptance states that it
+  remains. A pre-purge snapshot (`kikimora-pre-purge-20261210174759`) keeps the
+  operator data recoverable.
 
-Purge is therefore recorded with its residue, and the 26-step journey remains open;
-R8A remains the cursor.
+W6.7 installed journey (2026-12-10): the first-run and autostart rows of the
+26-step journey now pass end to end on that candidate, through accessible UI
+controls only:
+
+- **fresh** (`harness e3429642...`, log `040c4e6b...`): 10/10 AT-SPI steps green,
+  `verdict: first_run_authorized` - the installed desktop entry launched by
+  GNOME in the active Wayland session, one polkit authorization, the same UI
+  process reconnecting to a Ready core with zero roles, and autostart enabled
+  through the Settings tab. Covers journey rows 1-6 and 25.
+- **post-reboot on** (`harness f8485501...`, log `90534a31...`): after a real
+  reboot GNOME launched the UI from the persisted entry, and the same accessible
+  control disabled autostart.
+- **post-reboot off** (`harness f8485501...`, log `21ad0de2...`): after the next
+  reboot no UI started, and the entry is gone from the user's autostart
+  directory. Covers rows 24-25 in the reverse direction.
+
+Three defects blocked this and were fixed rather than worked around:
+
+- **Product, accessibility** (`dacf060`): the navigation tabs declared role
+  `PageTab`, for which Qt's bridge provides no press action, so an assistive
+  client could focus the Settings tab but never activate it. `KBottomNav` now
+  binds `Accessible.onPressAction` (the documented mechanism, older than the
+  6.8.3 pin, so the pin is untouched) and
+  `AccessibilityUiTest::bottomNavigationTabsExposeAPressAction` presses the tab
+  through `QAccessibleActionInterface` and requires the selection to change.
+- **Harness, wrong role assumption** (`1e5cfc5`): the autostart rows required
+  role `push button`; the dumped live tree shows Qt reports every QML `Button`
+  as `button` and no node in the frame carries `push button`. The steps now
+  accept both spellings while still requiring the exact state name, the press
+  action and the observed state transition.
+- **Harness, reinstall during observation** (`5591737`): the post-reboot row
+  reinstalled the package after GNOME had launched the UI from it, so the
+  running process reported `/usr/bin/kikimora-ui (deleted)`. The fresh phase
+  installs; the post-reboot row now requires the installed version and
+  `dpkg --verify` cleanliness instead of mutating the system it observes.
+
+W6.7 is still not complete. Rows 7-18 (profile A and B, native AWG fixture
+import, role lifecycle, connect/Ready, default selection, A<->B switching with
+the protected handover, safe-reload edit, one rejected edit, live role removal,
+profile rename and removal), rows 19-21 (UI restart, core restart, re-authorized
+reconnect without re-enrolment) and row 26 (final DisconnectAll with no owned
+selected routes left) need a journey phase that drives the GUI against the
+isolated AWG reference-peer fixture. That phase does not exist yet, so R8A
+remains the cursor.
 The managed-Leshy netns rows were then closed on the exact tree (next
 paragraph).
 

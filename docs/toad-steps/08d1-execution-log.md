@@ -12656,3 +12656,23 @@ Ubuntu production readiness remain open.
 - product gap recorded, not patched: role `PageTab` has no invokable action; the
   QML fix (`Accessible.pressAction`) needs Qt 6.9+, the pin is 6.8.3.
 - open: autostart row of W6.7 and the remaining journey phases; R8A remains current.
+
+## W6.7 first-run + autostart rows PASS on the exact candidate - 2026-12-10 (Ubuntu `.51`)
+
+- Product fix `dacf060`: `KBottomNav` binds `Accessible.onPressAction`; new
+  `AccessibilityUiTest::bottomNavigationTabsExposeAPressAction` presses the tab via
+  `QAccessibleActionInterface` and requires the selection to change. 13/13 pass.
+- Harness fix `1e5cfc5`: AT-SPI role for a QML Button is `button`, not
+  `push button` (dump evidence), so the autostart steps take a role tuple.
+- Harness fix `5591737`: the post-reboot row verifies the installed package instead
+  of reinstalling it (which had left the launched UI as `kikimora-ui (deleted)`).
+- Candidate rebuilt at `dacf060`: deb `1037f396...` (tar `28303d0d...`), a11y suite
+  13/13, provenance source `dacf060`, leshy `b87fea8d`.
+- fresh: harness `e3429642...`, log `040c4e6b...`, 10/10 steps,
+  `first_run_authorized`, autostart on through the UI, RC=0.
+- post-reboot on: harness `f8485501...`, log `90534a31...`, RC=0 (GNOME launched the
+  UI at login; autostart disabled through the accessible toggle).
+- post-reboot off: harness `f8485501...`, log `21ad0de2...`, RC=0 (no UI at login,
+  autostart entry gone).
+- Open: journey rows 7-18, 19-21, 26 - they need the GUI phase against the isolated
+  AWG reference-peer fixture. R8A remains the cursor.
