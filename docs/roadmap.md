@@ -81,7 +81,22 @@ The run found a harness defect rather than a product regression: the
 (`/home/<user>/.config/autostart/kikimora.desktop`), so the pixel gate passes
 only for that account. Details, evidence and options are in the audit packet;
 the pinned 6.8.3 lane cannot be re-blessed without a 6.8.3 host, so the fix needs
-an owner decision. Exact-candidate packaging remains open; R8A remains the cursor.
+an owner decision.
+
+Exact-candidate package (2026-12-10): a release package was built from the frozen
+branch SHA `51dbd55` in a clean checkout on `.51` and installed over the
+diagnostic build; `build-info.json` now reads `source_sha 51dbd55`, `leshy_sha
+b87fea8d`, `build_type release`, and the installed `kikimora-core` bytes equal the
+`.deb` payload. Core, Leshy and the DNS unit are active after one controlled
+restart with `NRestarts=0`, Core `Ready`, roles and Leshy config preserved, route
+state unchanged, and a protected pre-install snapshot plus a `dpkg-repack`
+recovery package of the previous build exist in
+`/var/backups/kikimora-pre-candidate-20261210151510`. The install was a version
+downgrade (`1.4.0+diag.20261209.1` -> `1.4.0`), so it proves install and payload
+identity, not an upgrade; purge and a true upgrade stay open. R8A remains the
+cursor.
+
+Purge and a true upgrade remain open; R8A remains the cursor.
 The managed-Leshy netns rows were then closed on the exact tree (next
 paragraph).
 

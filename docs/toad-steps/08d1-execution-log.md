@@ -12599,3 +12599,22 @@ Ubuntu production readiness remain open.
 - logs: `kikimora-ui-build.log` `c9e73673...`, `kikimora-ui-suites-root.log`
   `b2dd3cdf...`, `kikimora-ctest-full.log` `12fbd314...`.
 - not covered: packaging, 6.8.3 lane, Windows/macOS captures.
+
+## Exact-candidate package from the frozen SHA вЂ” 2026-12-10 (Ubuntu `.51`)
+
+- transferred the branch as a `git bundle`, cloned to `/var/tmp/kikimora-cand-src`,
+  clean checkout of `51dbd5537adf0728ffc324f0a1721772c6d0f244`.
+- `build-release.sh` (`KIKIMORA_BUILD_TYPE=release`, leshy bin `ab5b6841...`,
+  `KIKIMORA_LESHY_SHA=b87fea8d...`) produced `kikimora_1.4.0_amd64.deb`
+  `94bb7dd4...` and tar `4edf4a69...`; `SHA256SUMS` verified.
+- payload `build-info.json`: `source_sha 51dbd55`, `leshy_sha b87fea8d`,
+  `build_type release` вЂ” an exact commit, unlike the earlier diagnostic builds.
+- protected snapshot `/var/backups/kikimora-pre-candidate-20261210151510` with
+  `etc`/`var-lib` archives, baseline and a `dpkg-repack` recovery package
+  (`465d9cad...`); `dpkg-repack` had to be installed first.
+- `dpkg -i` = downgrade `1.4.0+diag.20261209.1` -> `1.4.0`, `DPKG_RC=0`; installed
+  core `2f219036...` equals the deb payload, leshy `ab5b6841...` unchanged.
+- units active, `NRestarts=0`, Core `Ready`, roles/Leshy config/routes unchanged
+  after one controlled restart; 746 MiB free on `/`.
+- open: true upgrade (needs a VERSION decision) and purge (destroys role/profile
+  state; needs the snapshot restore exercised). W6.6 install+identity done.
