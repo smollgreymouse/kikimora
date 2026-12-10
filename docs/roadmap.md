@@ -96,6 +96,14 @@ downgrade (`1.4.0+diag.20261209.1` -> `1.4.0`), so it proves install and payload
 identity, not an upgrade; purge and a true upgrade stay open. R8A remains the
 cursor.
 
+
+The installed-systemd retirement harnesses pin the package version
+(`EXPECTED_VERSION = "1.4.0+diag.20261209.1"` in both
+`managed-role-retirement-installed-vm.py` and its replay half), so they now
+refuse to run against the installed `1.4.0` candidate. Candidate-side retirement
+evidence therefore needs either a `VERSION` bump or an expected-version argument
+on those harnesses, which is the same release-identity decision as the upgrade
+row.
 Purge and a true upgrade remain open; R8A remains the cursor.
 The managed-Leshy netns rows were then closed on the exact tree (next
 paragraph).
