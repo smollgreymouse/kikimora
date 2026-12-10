@@ -110,8 +110,30 @@ An aborted run leaves runtime dropins under `/run/systemd/system` and the DNS
 stub on `127.0.0.1:15354`; both must be cleared and `systemctl daemon-reload`
 run before a retry.
 
-Purge and the 26-step installed GNOME/Wayland journey remain open; R8A remains
-the cursor.
+Purge and the installed GNOME/Wayland journey (2026-12-10): `apt-get purge` on the
+1.5.0 candidate removed every package file (the only survivors are shared
+directories owned by other packages), `/etc/kikimora`, `/var/lib/kikimora`,
+`/run/kikimora`, all three unit files and the CLI links, but the `kikimora` system
+user and group (uid/gid 970) survive because `postrm` never deletes them. The
+journey also needs a candidate that carries the Qt UI, so the W6.6/W6.7 artifact is
+the integrated build `kikimora_1.5.0_amd64.deb` (`4c67d897...`, `KIKIMORA_REQUIRE_UI=1`,
+`/usr/bin/kikimora-ui` inside), not the console-only `9d8c9d11...` package used for
+the earlier install/upgrade. The fresh journey phase now gets as far as launching
+the installed desktop entry inside the active Wayland session and authorizing the
+first run (that verdict holds), then stops at W6.7's autostart row: the Settings
+page tab is exposed with role `PageTab` but with only a `SetFocus` action, so AT-SPI
+cannot activate it and the journey cannot toggle autostart through the UI. That is a
+product accessibility gap, not a driver bug; closing it needs a decision because the
+obvious Qt fix (`Accessible.pressAction`) does not exist on the pinned Qt 6.8.3.
+
+Three tracked harness defects were fixed to get that far (see the audit packet):
+the journey rejected GNOME's own launch path by requiring the session scope
+(`d0ac3c8`), the artifact directory was root-owned while the AT-SPI driver runs as
+the journey user (`06f2cca`), and the journey's prerequisite recovery directory plus
+GDM autologin had to be re-established before the phase could run at all.
+
+Purge is therefore recorded with its residue, and the 26-step journey remains open;
+R8A remains the cursor.
 The managed-Leshy netns rows were then closed on the exact tree (next
 paragraph).
 

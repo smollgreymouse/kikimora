@@ -12638,3 +12638,21 @@ Ubuntu production readiness remain open.
 - retry prerequisites recorded: remove `/run/systemd/system/<unit>.d` dropins,
   `systemctl daemon-reload`, kill the stub on port 15354, `reset-failed` if limited.
 - open: purge, W6.7 26-step journey, production DNS, real OpenConnect.
+
+## W6.6 purge acceptance and W6.7 journey attempt — 2026-12-10 (Ubuntu `.51`)
+
+- W6.6/W6.7 candidate is the integrated build (W6.7 needs `/usr/bin/kikimora-ui`):
+  `kikimora_1.5.0_amd64.deb` `4c67d897...`, tar `8eb8ec2f...`, same frozen source
+  `b9a4ab54`, built with `KIKIMORA_REQUIRE_UI=1` on VM Qt 6.10.2.
+- purge: 84 package entries → 26 survivors, all shared directories owned by other
+  packages; `/etc/kikimora`, `/var/lib/kikimora`, `/run/kikimora`, units and links
+  all removed. Residue found: user/group `kikimora` (uid/gid 970) survive, `postrm`
+  has no `userdel`. Pre-purge snapshot `kikimora-pre-purge-20261210174759`.
+- W6.7 fresh: provenance OK, install OK, session captured, AT-SPI 7 steps PASS
+  including `verdict: first_run_authorized`; blocked at `autostart-settings-tab`
+  (Settings tab exposes only `SetFocus`, no press action) → `first_run_unusable`.
+- harness fixes: `d0ac3c8` (accept GNOME's `app-gnome-*.scope` launch instead of the
+  session scope), `06f2cca` (artifact dir owned by the journey user).
+- product gap recorded, not patched: role `PageTab` has no invokable action; the
+  QML fix (`Accessible.pressAction`) needs Qt 6.9+, the pin is 6.8.3.
+- open: autostart row of W6.7 and the remaining journey phases; R8A remains current.
