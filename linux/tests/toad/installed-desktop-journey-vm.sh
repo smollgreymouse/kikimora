@@ -96,6 +96,11 @@ note "source sha: $SOURCE_SHA"
 
 JOURNEY_USER_UID="$(id -u "$JOURNEY_USER")" || fail "user $JOURNEY_USER does not exist"
 RUNTIME_DIR="/run/user/$JOURNEY_USER_UID"
+# The AT-SPI driver runs as $JOURNEY_USER (step 8 runs the journey in the user's
+# own session) and appends at-spi-steps.jsonl inside the artifact directory, so
+# root ownership of that directory aborts the journey with EACCES after the UI is
+# already up. Hand the directory to the journey account.
+chown "$JOURNEY_USER_UID:$JOURNEY_USER_UID" "$ARTIFACT_DIR" 2>/dev/null || true
 
 POLKIT_RULE="/etc/polkit-1/rules.d/49-kikimora-installed-journey.rules"
 USER_AUTOSTART="/home/$JOURNEY_USER/.config/autostart/kikimora.desktop"
