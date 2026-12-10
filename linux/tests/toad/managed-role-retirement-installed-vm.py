@@ -316,9 +316,19 @@ def unit_show(unit: str, properties: list[str]) -> dict[str, str]:
 
 
 def unit_dependencies() -> dict[str, dict[str, str]]:
-    return {
+    """Startup dependency sets with a normalized order.
+
+    systemd reorders the properties it prints after every daemon-reload even
+    when the dependency set is unchanged, so equality must not depend on the
+    printed order.
+    """
+    raw = {
         "core": unit_show("kikimora-core.service", ["Wants", "Before", "After"]),
         "leshy": unit_show("leshy.service", ["Requires", "After", "Before"]),
+    }
+    return {
+        unit: {key: " ".join(sorted(value.split())) for key, value in properties.items()}
+        for unit, properties in raw.items()
     }
 
 
