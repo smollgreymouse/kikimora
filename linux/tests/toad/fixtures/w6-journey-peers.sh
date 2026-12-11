@@ -19,9 +19,24 @@
 #   root  10.99.12.1/30  <->  10.99.12.2/30  ns w67-b  awg w67bwg0 10.78.1.1/24
 #                                                   responder 10.88.0.1:8080 "peer-B"
 #
-# Both client payloads route 10.88.0.0/24 (the same selected destination), so a
-# role switch is provable by which peer answers. The payload never routes
-# 0.0.0.0/0: the host default route and SSH path cannot be captured by accident.
+# Both client payloads carry AllowedIPs 0.0.0.0/0, the server setting a
+# default-route owner needs: the client device encrypts only what its AllowedIPs
+# cover, so a payload limited to 10.88.0.0/24 can never carry a resolved name
+# whatever the core routes. That is safe for the host because the product routes
+# by name in managed mode and installs no route from AllowedIPs: the kernel only
+# ever receives one route per resolved address, through the role's interface,
+# and the endpoint pin (rule 52, table 51890) is looked up before main. The LAN
+# default route and the SSH path therefore stay as they are; a journey harness
+# must assert both rather than trust this comment.
+#
+# 10.88.0.1 stays the shared selected destination of both profiles, so a role
+# switch is provable by which peer answers `--interface` fetches.
+#
+# Leshy routes by name: the default-route row sends a resolved name through the
+# tunnel, never a literal address, and 10.88.0.1 has no name. Each peer
+# therefore also accepts the addresses a public name resolves to and answers
+# any HTTP request on port 80 with its own marker (a DNAT onto the responder),
+# so the same marker answers by name as by address.
 #
 # Usage:
 #   AWG_REF_BIN=/path/amneziawg-go-ref W6_KEYGEN_BIN=/path/w6-awg-keygen \
@@ -67,6 +82,9 @@ TUN_CLIENT_B="10.78.1.2/24"
 
 DESTINATION="10.88.0.1"
 RESPONDER_PORT="8080"
+NAME_HTTP_PORT="80"
+# What the client payloads route: the server-side setting of a default owner.
+PAYLOAD_ALLOWED_IPS="0.0.0.0/0"
 TUNNEL_SUBNET="10.88.0.0/24"
 
 AWG_A="w67awg0"
@@ -195,7 +213,7 @@ PY
 }
 
 write_uapi() {
-    # write_uapi <path> <private hex> <peer public hex> <allowed ips csv> <port>
+    # write_uapi <path> <private hex> <peer public hex> <allowed ips, one per UAPI line> <port>
     #             <params flavour> [endpoint] [keepalive] [preshared hex]
     # A server allows the client's tunnel address; a client allows the
     # destinations it must send through the tunnel. The preshared key must
@@ -236,9 +254,14 @@ i4=$i4
 i5=$i5
 public_key=$pub
 replace_allowed_ips=true
-allowed_ip=$allowed
 persistent_keepalive_interval=$keepalive
 EOF
+    # One UAPI line per allowed address: the reference peer rejects a
+    # comma-separated list on a single line (EINVAL).
+    local entry
+    for entry in ${allowed//,/ }; do
+        printf "allowed_ip=%s\n" "$entry" >>"$path"
+    done
     if [[ -n "$psk" ]]; then
         printf "preshared_key=%s\n" "$psk" >>"$path"
     fi
@@ -265,7 +288,7 @@ write_payload() {
     fi
     W67_LABEL="$label" W67_DESCRIPTION="$description" \
     W67_PRIV="$priv" W67_PUB="$pub" W67_PSK="$psk" \
-    W67_ADDR="$client_ip" W67_ENDPOINT="$endpoint" W67_ALLOWED="$TUNNEL_SUBNET" \
+    W67_ADDR="$client_ip" W67_ENDPOINT="$endpoint" W67_ALLOWED="$PAYLOAD_ALLOWED_IPS" \
     W67_JC="$jc" W67_JMIN="$jmin" W67_JMAX="$jmax" \
     W67_S1="$s1" W67_S2="$s2" W67_S3="$s3" W67_S4="$s4" \
     W67_H1="$h1" W67_H2="$h2" W67_H3="$h3" W67_H4="$h4" \
@@ -358,7 +381,7 @@ setup_peer() {
     write_uapi "$DIR/uapi-$flavour.conf" \
         "$(manifest_field "$DIR/manifest.json" "$flavour" server private_key_hex)" \
         "$(manifest_field "$DIR/manifest.json" "$flavour" client public_key_hex)" \
-        "${client_ip%/*}/32" "$port" "$flavour" "" 0 \
+        "${client_ip%/*}/32,$PAYLOAD_ALLOWED_IPS" "$port" "$flavour" "" 0 \
         "$(manifest_psk "$DIR/manifest.json" "$flavour" hex)"
     uapi_set "$iface" "$DIR/uapi-$flavour.conf" || fail "UAPI configuration failed for $flavour"
     ip -n "$ns" addr add "$tun_peer" dev "$iface"
@@ -366,6 +389,17 @@ setup_peer() {
     # The responder lives on the *same* destination address in both peers; the
     # marker it returns is the only difference.
     ip -n "$ns" addr add "${DESTINATION}/32" dev lo
+    # A resolved name's address is the destination of an ordinary HTTP request;
+    # hand it to the responder so the marker answers by name as well.
+    ip netns exec "$ns" nft -f - >"$DIR/nft-$flavour.log" 2>&1 <<NFT \
+        || fail "cannot install the marker redirection in $ns"
+table ip w67_marker {
+    chain prerouting {
+        type nat hook prerouting priority dstnat; policy accept;
+        iifname "$iface" tcp dport $NAME_HTTP_PORT dnat to $DESTINATION:$RESPONDER_PORT
+    }
+}
+NFT
     start_responder "$ns" "$marker" "$DIR/pid-responder-$flavour"
     echo "$marker" >"$DIR/expect-$flavour.txt"
 }
@@ -416,6 +450,7 @@ EOF
     note "reference peers up: $NS_A, $NS_B"
     note "payloads: $DIR/payload-a.txt, $DIR/payload-b.txt"
     note "destination $DESTINATION:$RESPONDER_PORT with distinct markers peer-A/peer-B"
+    note "any name fetched over HTTP through a peer answers with that peer's marker"
 }
 
 cmd_selftest() {

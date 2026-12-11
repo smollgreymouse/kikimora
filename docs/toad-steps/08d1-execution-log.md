@@ -12808,3 +12808,17 @@ Ubuntu production readiness remain open.
 - Limit: the core creates an empty checkpoint on connect, so the missing-file
   branch is proven only by the unit test. The marker without `--interface`
   remains unobserved and needs a fixture name.
+
+## R8A: the fixture can prove the default-route row by name - 2026-12-11
+
+- A payload with `AllowedIPs = 10.88.0.0/24` cannot carry a resolved name: the
+  client device encrypts only what its AllowedIPs cover (SYN seen on `kk-role-a`,
+  only keepalives at the peer). Not a core defect.
+- Fixture: payloads now carry `0.0.0.0/0` (roadmap decision amended with the
+  reason and the guard), peers accept it and redirect HTTP/80 onto their
+  marker responder, `write_uapi` writes one `allowed_ip` line per entry
+  (a CSV line is rejected with `errno=-22`). `selftest` passes.
+- On `.51`: three public names answer `peer-A` without `--interface`, host
+  default and LAN path identical before/after, no `default` via `kk-role-a`.
+- `role-a.toml` was edited by hand for this proof; profile B comes through the
+  GUI and row 11 is to be repeated on a GUI-imported role.

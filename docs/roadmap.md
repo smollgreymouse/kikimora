@@ -1281,6 +1281,20 @@ Acceptance run (2026-12-08 05:36 UTC, existing Ubuntu VM `.51`):
   exact candidate execution remain open. Real OpenConnect G2 and AmneziaWG G6/G7
   acceptance stay separate.
 
+Amendment (2026-12-11, on the operator's instruction to continue autonomously):
+the client payloads now carry `AllowedIPs = 0.0.0.0/0`. In managed mode the
+default-route row means "resolved names go through the role", and the client
+device encrypts only what its AllowedIPs cover, so a payload limited to
+`10.88.0.0/24` could never carry a resolved name - rows 11-14 had no observable
+marker. This is safe for the host because the product installs no route from
+AllowedIPs and routes by name: on `.51`, with the payload at `0.0.0.0/0`, three
+public names were answered `peer-A` without `--interface`, the host default
+route and the LAN path were byte-identical before and after, and no `default`
+route through `kk-role-a` existed. The peers also answer any HTTP request on
+port 80 with their own marker, so a resolved name and `10.88.0.1:8080` return the
+same answer. Every journey harness that uses the fixture must assert the host
+default route and the LAN path, not rely on this paragraph. The fixture's own
+selftest still proves the handshake against the payload parameters.
 ### 2026-12-08 07:19 UTC — current-snapshot VM UI and resolver audit
 
 - The host unit suites passed on the current dirty source: `go test ./...` from
