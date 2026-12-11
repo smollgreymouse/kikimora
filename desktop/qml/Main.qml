@@ -17,6 +17,16 @@ ApplicationWindow {
     title: "Kikimora"
     color: KikimoraTheme.background
 
+    // The tunnel card is a Rectangle with a MouseArea, so its accessible press
+    // action needs a real handler: without one the action exists and does
+    // nothing. Both paths open the same drawer in the same state.
+    function openProfileDrawer() {
+        profileDrawer.profileName = Core.activeProfile.length > 0
+                ? Core.activeProfile : "default"
+        profileDrawer.roles = Core.roles
+        profileDrawer.open()
+    }
+
     // 09G-W2.6: operation-local feedback of the profile switch. The global
     // last-command strings stay diagnostics-only.
     property string profileSwitchRequestId: ""
@@ -488,6 +498,7 @@ ApplicationWindow {
                                        : KikimoraTheme.surfaceRaised
                                 Accessible.role: Accessible.Button
                                 Accessible.name: "Добавить туннель"
+                                Accessible.onPressAction: window.openProfileDrawer()
 
                                 Text {
                                     anchors.centerIn: parent
@@ -503,12 +514,7 @@ ApplicationWindow {
                                     anchors.fill: parent
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        profileDrawer.profileName = Core.activeProfile.length > 0
-                                                ? Core.activeProfile : "default"
-                                        profileDrawer.roles = Core.roles
-                                        profileDrawer.open()
-                                    }
+                                    onClicked: window.openProfileDrawer()
                                 }
                             }
                         }

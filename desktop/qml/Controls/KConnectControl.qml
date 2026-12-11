@@ -14,6 +14,10 @@ Item {
     Accessible.role: Accessible.Button
     Accessible.name: actionText.length > 0 ? actionText : stateText
     Accessible.description: stateText
+    // A plain Item with a MouseArea exposes no implicit press handling, so the
+    // aggregate connect/disconnect control was unreadable *and* unpokable
+    // through assistive technology. Pressing it must do what clicking does.
+    Accessible.onPressAction: root.activated()
 
     Item {
         objectName: "connectCircleHost"
