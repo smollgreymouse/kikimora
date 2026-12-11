@@ -12695,3 +12695,19 @@ Ubuntu production readiness remain open.
 - Not written yet: the driver for rows 7-18 and the `--phase profiles` wrapper.
   Profile create/import/role rows/connect are reachable by name; rows 15-18 need
   the same live-tree check of the profile and role drawers.
+
+## W6.7 rows 7-18: press handlers fixed, text entry still blocked - 2026-12-11
+
+- `513dbad`: `Main.qml` tunnel card and `KConnectControl` exposed an accessible
+  press action with nothing behind it. One `openProfileDrawer()` now serves the
+  mouse area and the accessible action; `KConnectControl`'s press emits
+  `activated()`. After the fix the profile drawer opens and its fields appear.
+- Text fields expose only `SetFocus`: no editable-text interface, so
+  `setTextContents` raises `NotImplementedError`. `ydotool` 1.0.4 installed and its
+  daemon serves the journey user (`--socket-perm=0666`); `ydotool type` runs, but
+  the keystrokes do not reach the field because the window is never activated
+  (the frame offers no activate action). Next: click the window through the same
+  virtual pointer, then focus and type.
+- Candidates rebuilt from the branch: `9432a41` -> `85f4a41a...` (fresh phase green),
+  `513dbad` -> `5f5626ed...` (installed as 1.5.0 on `.51`).
+- Disk: superseded candidate directories removed, ~440 MiB free.
