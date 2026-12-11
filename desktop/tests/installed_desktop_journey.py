@@ -19,6 +19,16 @@ was updated to require success, no bypass variant was created):
      session (the Unavailable banner leaves the accessibility tree);
   5. the driver exits 0 with the reason first_run_authorized.
 
+The W6.7 profile rows (argv[2] = --profile=<step>) drive one installed-UI
+action per process so the VM harness can verify the core, the kernel and the
+fixture between actions as root:
+
+  import:<role>:<payload-file>   add a tunnel from a `vpn://` payload
+  role-action:<role>:<button>    press the role card's showing button
+  default:<target>               pick `target` in "Маршрут по умолчанию"
+                                 (`direct` selects "Напрямую")
+  role-remove:<role>             delete the role through its detail drawer
+
 Every step is appended as a JSONL record {"step":..., "ok":..., "detail":...}
 to the step log passed as argv[1]; the final reason is always printed to
 stdout so the VM harness can pin the verdict.
@@ -28,6 +38,7 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 
@@ -463,36 +474,388 @@ def run_autostart_journey(target):
              "the installed UI reports autostart %s after the accessible toggle" % target)
 
 
+# ------------------------------------------------------ W6.7 profile rows
+
+DEFAULT_ROUTE_COMBO = "Маршрут по умолчанию"
+DIRECT_OPTION = "Напрямую"
+ADD_TUNNEL = "Добавить туннель"
+ROLE_NAME_FIELD = "Название роли"
+PASTE_BUTTON = "Вставить из буфера"
+ADD_BUTTON = "Добавить"
+REMOVE_ROLE = "Удалить роль…"
+CONFIRM_REMOVE = "Удалить"
+CANCEL_REMOVE = "Отмена"
+REMOVE_DIALOG = "Удалить роль"
+CLOSE_DRAWER = "Закрыть"
+YDOTOOL_SOCKET = os.environ.get("JOURNEY_YDOTOOL_SOCKET", "/tmp/.ydotool_socket")
+TOOL_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin",
+            "YDOTOOL_SOCKET": YDOTOOL_SOCKET}
+
+
+def is_showing(node):
+    try:
+        return node.getState().contains(pyatspi.STATE_SHOWING)
+    except Exception:
+        return False
+
+
+def walk_all(root, max_depth=50):
+    """Depth-first walk that only bounds depth.
+
+    `walk` deduplicates by id(node) when get_path is unavailable; pyatspi
+    objects are short-lived, so two different nodes can share a recycled id
+    and a deep page (a role list under several loaders) loses whole
+    subtrees. The profile rows read live pages, so they take this walk.
+    """
+    if root is None or max_depth < 0:
+        return
+    yield root
+    try:
+        count = root.childCount
+    except Exception:
+        return
+    for index in range(count):
+        try:
+            child = root[index]
+        except Exception:
+            continue
+        for node in walk_all(child, max_depth - 1):
+            yield node
+
+
+def named_nodes(root, name, role=None):
+    """Every node with this exact accessible name, in tree order."""
+    result = []
+    for node in walk_all(root):
+        try:
+            if node.name != name:
+                continue
+            if role is not None and node.getRoleName() not in (role if isinstance(role, tuple) else (role,)):
+                continue
+        except Exception:
+            continue
+        result.append(node)
+    return result
+
+
+def press_named(root, name, role=None):
+    """Press the first node with this name; returns it or None."""
+    for node in named_nodes(root, name, role):
+        try:
+            return node if invoke_action(node, "click") else None
+        except RuntimeError:
+            continue
+    return None
+
+
+def alert_texts(root):
+    """Text an alert or dialog carries: the core's own rejection."""
+    texts = []
+    for node in walk_all(root):
+        try:
+            if node.getRoleName() not in ("alert", "dialog"):
+                continue
+        except Exception:
+            continue
+        text = node_text(node) or node.name
+        if text:
+            texts.append(text)
+    return texts
+
+
+def pressable(node):
+    try:
+        action = node.queryAction()
+        return any(action.getName(i).lower() in ("press", "click", "activate")
+                   for i in range(action.nActions))
+    except Exception:
+        return False
+
+
+def ydotool(*args):
+    subprocess.run(["ydotool", *args], env=TOOL_ENV, check=True, timeout=60,
+                   capture_output=True)
+
+
+def close_role_drawer(app):
+    """Close the role detail drawer if it is open over the main page."""
+    for close in [n for n in named_nodes(app, CLOSE_DRAWER, BUTTON_ROLES) if is_showing(n)]:
+        invoke_action(close, "click")
+    wait_until(
+        lambda: not [n for n in named_nodes(app, CLOSE_DRAWER, BUTTON_ROLES)
+                     if is_showing(n)], 10.0)
+
+
+def wait_role_gone(app, role, timeout):
+    """Wait until no showing node is named after the role."""
+    return wait_until(
+        lambda: not [n for n in named_nodes(app, role) if is_showing(n)], timeout)
+
+
+def profile_step_import(app, window, role, payload_path):
+    """Rows 7-8: add a tunnel from a payload through the drawer."""
+    if not os.path.isfile(payload_path):
+        raise RuntimeError("payload file is missing: %s" % payload_path)
+    if [n for n in named_nodes(app, role) if is_showing(n)]:
+        log_step("profile-import-present", True,
+                 "role %r is already on the main page" % role)
+        return
+    if not named_nodes(app, ROLE_NAME_FIELD):
+        if press_named(window, ADD_TUNNEL) is None:
+            raise RuntimeError("the %r control has no press action; %s"
+                               % (ADD_TUNNEL, describe_named(window, "туннель")))
+    fields = wait_until(lambda: named_nodes(app, ROLE_NAME_FIELD), 10.0)
+    if not fields:
+        raise RuntimeError("the drawer did not expose %r" % ROLE_NAME_FIELD)
+    name_field = fields[0]
+    try:
+        action = name_field.queryAction()
+        focus = [i for i in range(action.nActions) if action.getName(i) == "SetFocus"]
+        if not focus:
+            raise IndexError("no SetFocus action")
+        action.doAction(focus[0])
+    except Exception as error:
+        raise RuntimeError("the role name field cannot take focus: %s" % error)
+    time.sleep(0.3)
+    # Ctrl+A, then the name: the field keeps whatever a previous drawer left.
+    ydotool("key", "29:1", "30:1", "30:0", "29:0")
+    ydotool("type", role)
+    time.sleep(0.5)
+    typed = node_text(name_field)
+    if typed != role:
+        raise RuntimeError("the role name field reads %r, typed %r" % (typed, role))
+
+    # The payload is too long to type: the drawer's own paste button reads the
+    # Wayland clipboard, so the clipboard owner must outlive the press.
+    with open(payload_path, encoding="utf-8") as handle:
+        payload = handle.read().strip()
+    clip_env = dict(TOOL_ENV)
+    for key in ("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"):
+        if os.environ.get(key):
+            clip_env[key] = os.environ[key]
+    clip = subprocess.Popen(["wl-copy"], stdin=subprocess.PIPE, env=clip_env)
+    try:
+        clip.stdin.write(payload.encode())
+        clip.stdin.close()
+        time.sleep(1.5)
+        # The drawer keeps its live and its legacy branch instantiated, so
+        # every control exists twice. The first of each name, in tree order,
+        # is one consistent branch; mixing the two sends an empty name.
+        paste = named_nodes(app, PASTE_BUTTON)
+        if not paste or not invoke_action(paste[0], "click"):
+            raise RuntimeError("no %r action in the drawer" % PASTE_BUTTON)
+        time.sleep(2)
+        add = named_nodes(app, ADD_BUTTON, BUTTON_ROLES)
+        if not add:
+            raise RuntimeError("no %r button in the drawer" % ADD_BUTTON)
+        add = add[0]
+        if not add.getState().contains(pyatspi.STATE_ENABLED):
+            raise RuntimeError("the %r button stays disabled after the paste" % ADD_BUTTON)
+        invoke_action(add, "click")
+        # A managed install stages the add and lists the role only after the
+        # core restarts (the known managed-add gap), so the page is not the
+        # verdict. The core's own refusal reaches the page as an alert that
+        # carries a detail after an em dash; without one the wrapper decides
+        # from the lifecycle record whether the add was staged.
+        refused = wait_until(
+            lambda: [text for text in alert_texts(app) if "\u2014" in text], 15.0)
+        if refused:
+            raise RuntimeError("role %r was refused; alerts: %s; tree: %s"
+                               % (role, refused, dump_tree(window, "import")))
+        listed = [n for n in named_nodes(app, role) if is_showing(n)]
+        log_step("profile-import", True,
+                 "role %r import accepted (%s); alerts: %s"
+                 % (role, "listed on the main page" if listed else "staged, not listed live",
+                    alert_texts(app)))
+    finally:
+        clip.terminate()
+        clip.wait(timeout=5)
+
+
+def profile_step_role_action(app, window, role, button):
+    """Press the role card's showing button (CONNECT, DISCONNECT, RETRY)."""
+    candidates = [n for n in named_nodes(app, button, BUTTON_ROLES) if is_showing(n)]
+    if not candidates:
+        raise RuntimeError("no showing button %r; %s; tree: %s"
+                           % (button, describe_named(window, button),
+                              dump_tree(window, "role-action")))
+    invoke_action(candidates[0], "click")
+    log_step("profile-role-action", True, "pressed %r on %r" % (button, role))
+
+
+def profile_step_role_remove(app, window, role):
+    """Row 18: delete a stopped non-owner role through its detail drawer."""
+    card = [n for n in named_nodes(app, role, BUTTON_ROLES) if is_showing(n)]
+    if not card:
+        raise RuntimeError("no showing card for role %r; %s; tree: %s"
+                           % (role, describe_named(window, role),
+                              dump_tree(window, "role-remove")))
+    invoke_action(card[0], "click")
+    remove = wait_until(lambda: named_nodes(app, REMOVE_ROLE, BUTTON_ROLES), 10.0)
+    if remove is None:
+        close_role_drawer(app)
+    if not remove:
+        raise RuntimeError("the detail drawer of %r offers no %r; tree: %s"
+                           % (role, REMOVE_ROLE, dump_tree(window, "role-remove")))
+    # The drawer loads its sections a moment after it opens, and it keeps the
+    # ones that are scrolled out of view in the tree: they are not SHOWING
+    # but their action is live. A press before the page settled is lost, so
+    # the removal is opened again until its confirmation is on screen.
+    time.sleep(2.5)
+    confirm = []
+    for _ in range(4):
+        for button in named_nodes(app, REMOVE_ROLE, BUTTON_ROLES):
+            if pressable(button):
+                invoke_action(button, "click")
+                break
+        confirm = wait_until(
+            lambda: [n for n in named_nodes(app, CONFIRM_REMOVE, BUTTON_ROLES)
+                     if is_showing(n)], 6.0)
+        if confirm:
+            break
+    if not confirm:
+        raise RuntimeError("the removal dialog of %r shows no %r; tree: %s"
+                           % (role, CONFIRM_REMOVE, dump_tree(window, "role-remove")))
+    invoke_action(confirm[0], "click")
+    gone = wait_until(
+        lambda: not [n for n in named_nodes(app, role) if is_showing(n)], 20.0)
+    if gone:
+        log_step("profile-role-remove", True, "role %r removed through the drawer" % role)
+        return
+    # The core refused (an owner of the default route cannot be retired). The
+    # dialog shows its reason and stays modal: read it, then close it so the
+    # page is usable for the next step.
+    reason = []
+    for dialog in named_nodes(app, REMOVE_DIALOG, "dialog"):
+        for node in walk_all(dialog):
+            text = node_text(node)
+            if text:
+                reason.append(text)
+    alerts = alert_texts(app)
+    tree = dump_tree(window, "role-remove")
+    press_named(app, CANCEL_REMOVE, BUTTON_ROLES)
+    close_role_drawer(app)
+    # The refusal itself is an alert over the page; the dialog only repeats
+    # its own static warning.
+    raise RuntimeError("role %r was not removed; alerts: %s; dialog: %s; tree: %s"
+                       % (role, alerts, reason or "nothing", tree))
+
+
+def profile_step_default(app, window, target):
+    """Row 11: pick a default route in the showing combo.
+
+    Two combos carry the same name - the main page's and the drawer's - and
+    only the showing one is live, so the item is pressed in that combo's own
+    filler.
+    """
+    option = DIRECT_OPTION if target == "direct" else target
+    combos = [n for n in named_nodes(app, DEFAULT_ROUTE_COMBO, "combo box") if is_showing(n)]
+    if not combos:
+        raise RuntimeError("no showing %r combo; tree: %s"
+                           % (DEFAULT_ROUTE_COMBO, dump_tree(window, "default")))
+    # The role detail drawer covers the main page; its combo is not live.
+    close_role_drawer(app)
+    combos = wait_until(
+        lambda: [n for n in named_nodes(app, DEFAULT_ROUTE_COMBO, "combo box")
+                 if is_showing(n)], 10.0)
+    if not combos:
+        raise RuntimeError("no showing %r combo after closing the drawer; tree: %s"
+                           % (DEFAULT_ROUTE_COMBO, dump_tree(window, "default")))
+    combo = combos[0]
+    invoke_action(combo, "click")
+    # The tree keeps a shadow copy of every option from an inactive branch
+    # that carries no action, and the live item need not be SHOWING: the
+    # live one is the pressable item in the combo's own filler (or next to
+    # it), never a bare node elsewhere.
+    items = wait_until(
+        lambda: [n for n in named_nodes(combo.parent, option, "list item")
+                 if pressable(n)]
+        or [n for n in named_nodes(combo.parent.parent, option, "list item")
+            if pressable(n)], 10.0)
+    if not items:
+        raise RuntimeError("the open combo offers no pressable %r item" % option)
+    invoke_action(items[0], "click")
+    log_step("profile-default", True, "selected %r in %r"
+             % (option, DEFAULT_ROUTE_COMBO))
+
+
+def run_profile_step(step):
+    """One W6.7 profile action in the installed UI; the verdict is per step."""
+    kind, _, rest = step.partition(":")
+    app = wait_application(APP_NAME, APP_TIMEOUT)
+    if app is None:
+        raise RuntimeError("the installed UI is not present in AT-SPI")
+    window = wait_until(lambda: find_window(app), WINDOW_TIMEOUT)
+    if window is None:
+        raise RuntimeError("the installed UI exposes no frame window")
+    if kind == "import":
+        role, _, payload = rest.partition(":")
+        if not role or not payload:
+            raise RuntimeError("import needs <role>:<payload-file>")
+        profile_step_import(app, window, role, payload)
+    elif kind == "role-action":
+        role, _, button = rest.partition(":")
+        if not role or not button:
+            raise RuntimeError("role-action needs <role>:<button>")
+        profile_step_role_action(app, window, role, button)
+    elif kind == "default":
+        if not rest:
+            raise RuntimeError("default needs <target>")
+        profile_step_default(app, window, rest)
+    elif kind == "role-remove":
+        if not rest:
+            raise RuntimeError("role-remove needs <role>")
+        profile_step_role_remove(app, window, rest)
+    else:
+        raise RuntimeError("unknown profile step %r" % kind)
+
+
 def _hard_timeout(_signum, _frame):
     raise TimeoutError("journey exceeded the %ss hard deadline" % HARD_DEADLINE)
 
 
+def profile_failure_reason(profile, target):
+    if profile is not None:
+        return "profiles_failed"
+    return "first_run_unusable" if target != "off" else "autostart_failed"
+
+
 def main():
     target = None
+    profile = None
     if len(sys.argv) > 2:
-        if len(sys.argv) != 3 or sys.argv[2] not in ("--autostart=on", "--autostart=off"):
-            print("usage: installed_desktop_journey.py [step-log.jsonl] [--autostart=on|off]",
-                  file=sys.stderr)
-            return 2
-        target = sys.argv[2].split("=", 1)[1]
+        if sys.argv[2].startswith("--profile="):
+            if len(sys.argv) != 3 or not sys.argv[2][len("--profile="):]:
+                print("usage: installed_desktop_journey.py [step-log.jsonl] --profile=<step>",
+                      file=sys.stderr)
+                return 2
+            profile = sys.argv[2][len("--profile="):]
+        else:
+            if len(sys.argv) != 3 or sys.argv[2] not in ("--autostart=on", "--autostart=off"):
+                print("usage: installed_desktop_journey.py [step-log.jsonl] "
+                      "[--autostart=on|off] [--profile=<step>]", file=sys.stderr)
+                return 2
+            target = sys.argv[2].split("=", 1)[1]
     signal.signal(signal.SIGALRM, _hard_timeout)
     signal.alarm(int(HARD_DEADLINE))
     try:
-        if target != "off":
+        if profile is not None:
+            run_profile_step(profile)
+        if target != "off" and profile is None:
             run_journey()
         if target is not None and not _failures:
             run_autostart_journey(target)
     except Exception as error:  # any driver failure is a pinned failure
-        failure_reason = "first_run_unusable" if target != "off" else "autostart_failed"
+        failure_reason = profile_failure_reason(profile, target)
         log_step("driver-exception", False,
                  "%s: journey driver failed: %r" % (failure_reason, error))
     finally:
         signal.alarm(0)
     if _failures:
-        failure_reason = "first_run_unusable" if target != "off" else "autostart_failed"
-        log_step("exit", False, failure_reason)
+        log_step("exit", False, profile_failure_reason(profile, target))
         return EXIT_PINNED_FAILURE
-    success_reason = "first_run_authorized" if target != "off" else "autostart_updated"
+    success_reason = ("profiles_ok" if profile is not None
+                      else "first_run_authorized" if target != "off" else "autostart_updated")
     log_step("exit", True, success_reason)
     return EXIT_AUTHORIZED
 

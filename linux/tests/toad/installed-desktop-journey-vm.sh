@@ -15,6 +15,15 @@
 #   post-reboot — observe the requested autostart state. The on phase toggles
 #                 autostart off through the UI; reboot once more and run the
 #                 off phase to verify that the UI change persists.
+#   profiles   — W6.7 rows 7-11 and 18 against the installed candidate and the
+#                 local AWG fixture (fixtures/w6-journey-peers.sh): import a
+#                 role from a payload, connect it, read the fixture marker by
+#                 address, make it the default route and read the marker by
+#                 name, disconnect it, then remove the stopped non-owner role.
+#                 The phase installs nothing and starts nothing that the
+#                 product needs an operator for: it requires the core to run
+#                 in managed mode (the desktop cannot enable it; `kk start`)
+#                 and enables the DNS integration with `kk dns enable`.
 #
 # Session launch contract (W6.7 step 3): `gtk-launch kikimora` must run in the
 # local active GNOME session so the installed package desktop entry is the one
@@ -34,8 +43,11 @@
 #       --expected-deb-sha256 <64hex> \
 #       --user greymouse \
 #       --artifact-dir /abs/dir \
-#       --phase fresh|post-reboot \
+#       --phase fresh|post-reboot|profiles \
 #       [--autostart off|on]  # post-reboot sequence: on, reboot, then off
+#       [--fixture-dir /abs/dir --awg-ref-bin /abs/bin --awg-keygen-bin /abs/bin]
+#                              # profiles phase: the private fixture directory
+#                              # (0700) and the reference-peer binaries
 set -Eeuo pipefail
 
 CANDIDATE=""
@@ -46,6 +58,9 @@ JOURNEY_USER=""
 ARTIFACT_DIR=""
 PHASE="fresh"
 AUTOSTART="off"
+FIXTURE_DIR=""
+AWG_REF_BIN=""
+AWG_KEYGEN_BIN=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -57,11 +72,14 @@ while [[ $# -gt 0 ]]; do
         --artifact-dir) ARTIFACT_DIR="$2"; shift 2 ;;
         --phase) PHASE="$2"; shift 2 ;;
         --autostart) AUTOSTART="$2"; shift 2 ;;
+        --fixture-dir) FIXTURE_DIR="$2"; shift 2 ;;
+        --awg-ref-bin) AWG_REF_BIN="$2"; shift 2 ;;
+        --awg-keygen-bin) AWG_KEYGEN_BIN="$2"; shift 2 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
-case "$PHASE" in fresh|post-reboot) ;; *) echo "--phase must be fresh|post-reboot" >&2; exit 2 ;; esac
+case "$PHASE" in fresh|post-reboot|profiles) ;; *) echo "--phase must be fresh|post-reboot|profiles" >&2; exit 2 ;; esac
 case "$AUTOSTART" in off|on) ;; *) echo "--autostart must be off|on" >&2; exit 2 ;; esac
 [[ -n "$EXPECTED_VERSION" ]] || { echo "--expected-version is required" >&2; exit 2; }
 case "$JOURNEY_USER" in
@@ -76,6 +94,15 @@ case "$EXPECTED_DEB_SHA256" in *[!0-9a-f]*) echo "--expected-deb-sha256 must be 
 [[ -f "$CANDIDATE" && "$CANDIDATE" = /* ]] || { echo "--candidate must be an absolute file path" >&2; exit 2; }
 [[ -d "$ARTIFACT_DIR" && "$ARTIFACT_DIR" = /* ]] || { echo "--artifact-dir must be an absolute directory" >&2; exit 2; }
 [[ "$(id -u)" -eq 0 ]] || { echo "must run as root" >&2; exit 2; }
+if [[ "$PHASE" == profiles ]]; then
+    # The fixture keeps synthetic key material: a real private directory only.
+    [[ -d "$FIXTURE_DIR" && ! -L "$FIXTURE_DIR" ]] || { echo "--fixture-dir must be a real directory" >&2; exit 2; }
+    [[ "$(stat -c '%a' "$FIXTURE_DIR")" == 700 ]] || { echo "--fixture-dir must be mode 0700" >&2; exit 2; }
+    [[ -x "$AWG_REF_BIN" && -x "$AWG_KEYGEN_BIN" ]] || { echo "--awg-ref-bin and --awg-keygen-bin must be executable" >&2; exit 2; }
+    [[ "$AUTOSTART" == off ]] || { echo "--autostart applies to post-reboot only" >&2; exit 2; }
+else
+    [[ -z "$FIXTURE_DIR$AWG_REF_BIN$AWG_KEYGEN_BIN" ]] || { echo "fixture options apply to --phase profiles only" >&2; exit 2; }
+fi
 
 CANDIDATE="$(readlink -f "$CANDIDATE")"
 ARTIFACT_DIR="$(readlink -f "$ARTIFACT_DIR")"
@@ -112,6 +139,11 @@ cleanup() {
     # Harness hygiene: the launched UI does not survive the harness run.
     # (xdg autostart only fires at session start, so nothing respawns it.)
     pkill -u "$JOURNEY_USER" -x kikimora-ui 2>/dev/null || true
+    if [[ -n "${FIXTURE_DIR:-}" && -d "$FIXTURE_DIR" ]]; then
+        # A failed run must not leave reference peers, links or sockets.
+        AWG_REF_BIN="${AWG_REF_BIN:-}" W6_KEYGEN_BIN="${AWG_KEYGEN_BIN:-}" \
+            bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" down "$FIXTURE_DIR" >>"$ARTIFACT_DIR/fixture.log" 2>&1 || true
+    fi
 }
 trap cleanup EXIT
 
@@ -121,8 +153,10 @@ note "phase=$PHASE autostart=$AUTOSTART user=$JOURNEY_USER candidate=$CANDIDATE"
 # Fail closed unless the operator's protected recovery copy is still present.
 # This checks only the directory entry; it never reads or prints profile data.
 PROTECTED_RECOVERY_DIR="/var/tmp/kikimora-w6-20261207"
-[[ -d "$PROTECTED_RECOVERY_DIR" && ! -L "$PROTECTED_RECOVERY_DIR" ]] \
-    || fail "protected recovery backup is missing or is not a real directory: $PROTECTED_RECOVERY_DIR"
+if [[ "$PHASE" != profiles ]]; then
+    [[ -d "$PROTECTED_RECOVERY_DIR" && ! -L "$PROTECTED_RECOVERY_DIR" ]] \
+        || fail "protected recovery backup is missing or is not a real directory: $PROTECTED_RECOVERY_DIR"
+fi
 
 # ---- step 1: artifact provenance before any install/mutation ----
 actual_deb_sha="$(sha256sum "$CANDIDATE" | cut -d' ' -f1)"
@@ -150,10 +184,306 @@ bi_version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["v
     || fail "build-info source_sha $bi_source != expected $EXPECTED_SOURCE_SHA"
 note "artifact provenance OK: version=$deb_version source=$bi_source leshy=$bi_leshy"
 
+# ---- W6.7 profiles phase: helpers ----------------------------------------
+# Leshy routes by name: a default-route owner carries the addresses a
+# resolved name returns, never a literal address and never the host's default
+# route. The fixture peers answer HTTP on port 80 for any destination with
+# their own marker, so the same marker answers by address and by name.
+PROFILES_NAME="${KIKIMORA_JOURNEY_NAME:-example.com}"
+PROFILES_ROLE="role-a"
+PROFILES_HOST_DEFAULT=""
+PROFILES_HOST_LAN=""
+PROFILES_UI_VERIFIED=0
+
+profiles_snapshot() { kk status --json >"$ARTIFACT_DIR/core-snapshot.json" 2>/dev/null; }
+profiles_json() {
+    # profiles_json <python expression over `s`>: prints its result
+    python3 -c 'import json,sys
+try:
+    s = json.load(open(sys.argv[1]))
+except Exception as error:
+    sys.exit("unreadable core snapshot: %s" % error)
+print(eval(sys.argv[2]))' "$ARTIFACT_DIR/core-snapshot.json" "$1"
+}
+
+profiles_field() {
+    # profiles_field <role> <python expression over `r`>
+    profiles_json "next(($2 for r in s[\"roles\"] if r[\"id\"] == \"$1\"), None)"
+}
+
+profiles_wait_role() {
+    # profiles_wait_role <role> <expression over r> <seconds> <what>
+    local role="$1" expr="$2" tries="$3" what="$4" value=""
+    for _ in $(seq 1 "$tries"); do
+        profiles_snapshot
+        value="$(profiles_field "$role" "str($expr)")"
+        [[ "$value" != "None" ]] && break
+        sleep 1
+    done
+    printf '    %s: %s\n' "$what" "$value" | tee -a "$ARTIFACT_DIR/profiles-steps.log"
+    [[ "$value" != "None" && "$value" != "False" ]] || fail "profiles: $what was not reached (last: $value)"
+}
+
+profiles_row() { printf '\nROW %s\n' "$1" | tee -a "$ARTIFACT_DIR/profiles-steps.log"; }
+profiles_note() { printf '    %s\n' "$*" | tee -a "$ARTIFACT_DIR/profiles-steps.log"; }
+
+profiles_check() {
+    # profiles_check <label> <command...>: record the outcome, fail closed.
+    local label="$1"; shift
+    if "$@" >>"$ARTIFACT_DIR/profiles-checks.log" 2>&1; then
+        printf '    PASS %s\n' "$label" | tee -a "$ARTIFACT_DIR/profiles-steps.log"
+    else
+        printf '    FAIL %s (see profiles-checks.log)\n' "$label" | tee -a "$ARTIFACT_DIR/profiles-steps.log"
+        fail "profiles: $label"
+    fi
+}
+
+profiles_ui_step() {
+    # profiles_ui_step <journey step>: one driver process as the desktop user.
+    local step="$1" rc=0
+    # shellcheck disable=SC2024  # root appends the evidence; the driver runs as the desktop user.
+    sudo -u "$JOURNEY_USER" env "${JOURNEY_ENV[@]}" python3 "$JOURNEY_PY" \
+        "$ARTIFACT_DIR/at-spi-steps.jsonl" "--profile=$step" >>"$JOURNEY_LOG" 2>&1 || rc=$?
+    [[ "$rc" -eq 0 ]] || fail "profiles: the installed UI did not complete '$step' (exit $rc, see $JOURNEY_LOG)"
+    grep -Fq "profiles_ok" "$JOURNEY_LOG" || fail "profiles: '$step' has no profiles_ok verdict"
+    profiles_note "UI: $step"
+}
+
+profiles_launch_ui() {
+    # A UI that survived a core restart keeps a stale tree; start a fresh one
+    # through the desktop entry in the captured session.
+    pkill -u "$JOURNEY_USER" -x kikimora-ui 2>/dev/null || true
+    sleep 2
+    sudo -u "$JOURNEY_USER" env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+        DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+        ${WAYLAND_DISPLAY:+WAYLAND_DISPLAY="$WAYLAND_DISPLAY"} ${USER_DISPLAY:+DISPLAY="$USER_DISPLAY"} \
+        ${USER_XDG_SESSION_TYPE:+XDG_SESSION_TYPE="$USER_XDG_SESSION_TYPE"} \
+        ${USER_XDG_CURRENT_DESKTOP:+XDG_CURRENT_DESKTOP="$USER_XDG_CURRENT_DESKTOP"} \
+        gtk-launch kikimora >/dev/null 2>&1 &
+    for _ in $(seq 1 30); do
+        UI_PID="$(pgrep -u "$JOURNEY_USER" -x kikimora-ui | head -1)" || true
+        [[ -n "$UI_PID" ]] && break
+        sleep 1
+    done
+    [[ -n "$UI_PID" ]] || fail "profiles: gtk-launch kikimora did not start the installed UI"
+    sleep 12
+}
+
+profiles_host_path() {
+    # What must survive the whole phase: the host's own default route and the
+    # path to its underlay gateway. Selected routes and the endpoint rule of
+    # a running role are the product's own and are asserted separately.
+    local gateway
+    gateway="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | head -1)"
+    PROFILES_HOST_DEFAULT="$(ip -4 route show default)"
+    PROFILES_HOST_LAN="$(ip -4 route get "$gateway" 2>/dev/null | head -1)"
+}
+
+profiles_host_path_unchanged() {
+    local gateway
+    gateway="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | head -1)"
+    [[ -n "$PROFILES_HOST_LAN" && "$(ip -4 route show default)" == "$PROFILES_HOST_DEFAULT" \
+        && "$(ip -4 route get "$gateway" 2>/dev/null | head -1)" == "$PROFILES_HOST_LAN" ]]
+}
+
+profiles_rules_unchanged() {
+    # profiles_rules_unchanged <reference rules>
+    [[ "$(ip -4 rule show)" == "$1" ]]
+}
+
+profiles_marker_by_address() {
+    # The role's own interface: proves the tunnel and the peer, independent of
+    # the default-route policy.
+    [[ "$(curl -s -m 8 --interface "kk-$PROFILES_ROLE" "http://$1:$2/")" == "$3" ]]
+}
+
+profiles_name_address() {
+    # Leshy's own listener: what the system resolver would hand out.
+    dig @127.0.0.1 -p 53053 "$PROFILES_NAME" A +short +time=5 +tries=2 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1
+}
+
+run_profiles_journey() {
+    local dest port marker_a marker_b address answer
+    : >"$ARTIFACT_DIR/profiles-steps.log"
+    : >"$ARTIFACT_DIR/profiles-checks.log"
+
+    profiles_row "preconditions"
+    systemctl is-active --quiet kikimora-core.service || fail "profiles: kikimora-core.service is not active"
+    profiles_snapshot
+    # The desktop cannot enable managed routing: `kk start` (root) does. The
+    # phase refuses instead of doing it, so the gap stays visible.
+    [[ "$(profiles_json "s.get(\"managed_mode\")")" == "True" ]] \
+        || fail "profiles: the core is not in managed mode (managed_mode=false); the desktop cannot enable it, run: kk start"
+    [[ "$(profiles_json "len(s.get(\"roles\", []))")" == "0" ]] \
+        || fail "profiles: the install already carries roles; the journey starts from none"
+    profiles_note "managed mode: generation $(profiles_json "s.get(\"mode_generation\")")"
+    kk dns enable >>"$ARTIFACT_DIR/profiles-checks.log" 2>&1 || fail "profiles: kk dns enable failed"
+    profiles_note "DNS integration: $(kk dns status 2>/dev/null | head -1)"
+
+    AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
+        bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" up "$FIXTURE_DIR" >>"$ARTIFACT_DIR/fixture.log" 2>&1 \
+        || fail "profiles: the fixture did not come up (see $ARTIFACT_DIR/fixture.log)"
+    AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
+        bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" selftest "$FIXTURE_DIR" >>"$ARTIFACT_DIR/fixture.log" 2>&1 \
+        || fail "profiles: the fixture selftest failed (see $ARTIFACT_DIR/fixture.log)"
+    profiles_note "fixture up, selftest passed"
+    dest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination"])' "$FIXTURE_DIR/fixture.json")"
+    port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination_port"])' "$FIXTURE_DIR/fixture.json")"
+    marker_a="$(cat "$FIXTURE_DIR/expect-a.txt")"
+    profiles_note "destination $dest:$port, marker A '$marker_a', name $PROFILES_NAME"
+
+    # The driver runs as the desktop user; the payload is synthetic key
+    # material, so it gets a private copy that is removed after the import.
+    local payload="$ARTIFACT_DIR/.payload-a.txt"
+    install -o "$JOURNEY_USER" -g "$JOURNEY_USER" -m 0600 "$FIXTURE_DIR/payload-a.txt" "$payload"
+
+    profiles_host_path
+    PROFILES_INITIAL_RULES="$(ip -4 rule show)"
+    profiles_note "host default route: $PROFILES_HOST_DEFAULT"
+
+    profiles_row "7: import a role from payload A"
+    profiles_ui_step "import:$PROFILES_ROLE:$payload"
+    rm -f "$payload"
+    # A managed install stages the add; only a core startup promotes it
+    # (prepareManagedRoleLifecycleStartup). The role is therefore not listed
+    # after the import, and a second import is refused until the core
+    # restarts. Recorded as an open product gap: the live managed add is
+    # never promoted in-session. The journey promotes it the only way the
+    # product offers and counts that restart separately.
+    local staged=""
+    for _ in $(seq 1 20); do
+        if python3 -c 'import json,sys
+sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2])).get("adds", [])) else 1)' \
+                "$PROFILES_ROLE" /var/lib/kikimora/core/managed-role-lifecycle.json 2>/dev/null; then
+            staged=1; break
+        fi
+        profiles_snapshot
+        [[ "$(profiles_json "len(s.get(\"roles\", []))")" != "0" ]] && break
+        sleep 1
+    done
+    if [[ -n "$staged" ]]; then
+        profiles_note "OPEN GAP: the import is staged and not listed live; the core promotes it only at startup"
+        PROFILES_PROMOTION_RESTARTS=1
+        systemctl restart kikimora-core.service
+    else
+        profiles_note "the role is listed live after the import"
+        PROFILES_PROMOTION_RESTARTS=0
+    fi
+    for _ in $(seq 1 60); do
+        kk status --json 2>/dev/null | grep -q '"startup_ready":true' && break
+        sleep 1
+    done
+    profiles_wait_role "$PROFILES_ROLE" "r[\"state\"]" 30 "role state after the import"
+    [[ "$(profiles_field "$PROFILES_ROLE" "r[\"protocol\"]")" == "amneziawg2" ]] || fail "profiles: imported role is not amneziawg2"
+    [[ "$(profiles_field "$PROFILES_ROLE" "r.get(\"desired_enabled\")")" == "False" ]] || fail "profiles: an imported role is desired before CONNECT"
+    [[ "$(profiles_field "$PROFILES_ROLE" "(r.get(\"configured\") or {}).get(\"awg\", {}).get(\"allowed_ips\")")" == "['0.0.0.0/0']" ]] \
+        || fail "profiles: the imported role does not carry the payload's AllowedIPs"
+    PROFILES_BASE_RESTARTS="$(systemctl show kikimora-core -p NRestarts --value)"
+    # The UI reconnects to the restarted core on its own; give it a moment.
+    sleep 8
+
+    profiles_row "8: CONNECT"
+    profiles_ui_step "role-action:$PROFILES_ROLE:CONNECT"
+    profiles_wait_role "$PROFILES_ROLE" "(r[\"state\"], (r.get(\"publication\") or {}).get(\"published\")) if r[\"state\"] == \"Ready\" and (r.get(\"publication\") or {}).get(\"published\") else None" 90 "state, publication published"
+
+    profiles_row "9: the tunnel carries data"
+    sleep 5
+    profiles_check "marker by address through the role interface" \
+        profiles_marker_by_address "$dest" "$port" "$marker_a"
+    profiles_check "host default route is not the tunnel" \
+        bash -c '! ip -4 route show default | grep -q " kk-"'
+
+    PROFILES_READY_RULES="$(ip -4 rule show)"
+
+    profiles_row "10: the role becomes the default route"
+    profiles_ui_step "default:$PROFILES_ROLE"
+    profiles_wait_role "$PROFILES_ROLE" "s[\"bypass_mode\"] if s[\"bypass_mode\"] == \"$PROFILES_ROLE\" and s[\"profile_defaults\"].get(\"default\") == \"$PROFILES_ROLE\" and not s[\"composition_transition\"][\"active\"] else None" 30 "bypass mode, profile default"
+    address="$(profiles_name_address)"
+    [[ -n "$address" ]] || fail "profiles: $PROFILES_NAME did not resolve through Leshy"
+    profiles_note "$PROFILES_NAME resolves to $address"
+    for _ in $(seq 1 10); do
+        ip -4 route get "$address" | grep -q "dev kk-$PROFILES_ROLE" && break
+        sleep 1
+    done
+    profiles_check "the resolved address routes through the role interface" \
+        bash -c "ip -4 route get $address | grep -q 'dev kk-$PROFILES_ROLE'"
+    answer="$(curl -s -m 8 "http://$PROFILES_NAME/")"
+    profiles_note "http://$PROFILES_NAME/ answered '${answer}'"
+    [[ "$answer" == "$marker_a" ]] || fail "profiles: the name did not return marker '$marker_a' through the default route (got '$answer')"
+    profiles_check "host default route and LAN path unchanged while the role owns the default" profiles_host_path_unchanged
+    profiles_check "ip rules unchanged by the default-route change" profiles_rules_unchanged "$PROFILES_READY_RULES"
+    profiles_check "no default route points into the tunnel" bash -c '! ip -4 route show table all | grep "^default" | grep -q " kk-"'
+
+    profiles_row "11: DISCONNECT releases the default route"
+    profiles_ui_step "role-action:$PROFILES_ROLE:DISCONNECT"
+    profiles_snapshot
+    profiles_wait_role "$PROFILES_ROLE" "s[\"bypass_mode\"] if s[\"bypass_mode\"] == \"direct\" and r[\"state\"] == \"Stopped\" and not r.get(\"desired_enabled\") else None" 60 "bypass mode, role state"
+    profiles_check "no selected route is registered" \
+        bash -c "! grep -q '\"prefix\"' /var/lib/kikimora/toads/$PROFILES_ROLE/selected-routes.json 2>/dev/null && ! kk status --json | grep -q '\"registered\":[1-9]'"
+    profiles_check "the role interface is gone" bash -c "! ip link show dev kk-$PROFILES_ROLE"
+    profiles_check "the endpoint rule is gone" bash -c '! ip -4 rule show | grep -q 51890'
+    profiles_check "the generated config has no zone" bash -c "! grep -q '^\[\[zones\]\]' /etc/kikimora/leshy/config.toml"
+    address="$(profiles_name_address)"
+    [[ -n "$address" ]] || fail "profiles: $PROFILES_NAME stopped resolving after the disconnect"
+    profiles_check "the resolved address no longer uses the tunnel" \
+        bash -c "! ip -4 route get $address | grep -q ' kk-'"
+    profiles_check "host default route and LAN path unchanged after the disconnect" profiles_host_path_unchanged
+
+    profiles_row "18: remove the stopped non-owner role"
+    # The saved profile preference still names the role; an owner cannot be
+    # retired, so the preference goes back to direct first.
+    profiles_ui_step "default:direct"
+    profiles_wait_role "$PROFILES_ROLE" "s[\"bypass_mode\"] if s[\"bypass_mode\"] == \"direct\" and s[\"profile_defaults\"].get(\"default\") == \"direct\" else None" 30 "bypass mode, profile default"
+    profiles_ui_step "role-remove:$PROFILES_ROLE"
+    local gone=""
+    for _ in $(seq 1 30); do
+        profiles_snapshot
+        [[ "$(profiles_json "len(s.get(\"roles\", []))")" == "0" ]] && { gone=1; break; }
+        sleep 1
+    done
+    [[ -n "$gone" ]] || fail "profiles: the role is still loaded after its removal"
+    profiles_check "no role configuration remains" bash -c "! ls /etc/kikimora/toads/*.toml"
+    # The live removal stops at resources_clean; the final retirement proofs
+    # (the Leshy reload and the marker rewrite) are replayed by the next core
+    # start. One controlled start completes them.
+    profiles_note "retirement reached resources_clean; one controlled core start finalizes it"
+    profiles_check "no core restart happened during rows 8-18" \
+        bash -c '[[ "$(systemctl show kikimora-core -p NRestarts --value)" == "$PROFILES_BASE_RESTARTS" ]]'
+    systemctl restart kikimora-core.service
+    for _ in $(seq 1 60); do
+        kk status --json 2>/dev/null | grep -q '"startup_ready":true' && break
+        sleep 1
+    done
+    PROFILES_BASE_RESTARTS="$(systemctl show kikimora-core -p NRestarts --value)"
+    profiles_check "no selected-route record remains" \
+        bash -c '! grep -l "\"prefix\"" /var/lib/kikimora/toads/*/selected-routes.json 2>/dev/null | grep -q .'
+    profiles_check "the committed marker lists no zone" python3 -c \
+        'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["managed_zones"] == [] else 1)' \
+        /etc/kikimora/toads/leshy-managed.json
+    profiles_check "no retirement is pending" bash -c '! test -e /var/lib/kikimora/core/managed-role-lifecycle.json'
+    profiles_check "the core holds no route-authority error" bash -c "! kk status --json | grep -q '\"route_authority_error\":\"'"
+    profiles_check "the core is active after the finalizing start" systemctl is-active --quiet kikimora-core.service
+
+    profiles_row "teardown"
+    bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" down "$FIXTURE_DIR" >>"$ARTIFACT_DIR/fixture.log" 2>&1 \
+        || fail "profiles: the fixture left something behind (see $ARTIFACT_DIR/fixture.log)"
+    profiles_check "no role interface remains" bash -c '! ip -o link show | grep -q ": kk-"'
+    profiles_check "no fixture route remains" bash -c '! ip -4 route show | grep -E "10\.99\.1[12]\."'
+    profiles_check "no endpoint rule remains" bash -c '! ip -4 rule show | grep -q 51890'
+    profiles_check "no park row remains" bash -c '! ip -4 route show table all type unreachable | grep -q .'
+    profiles_check "host default route and LAN path are the ones the phase started with" profiles_host_path_unchanged
+    profiles_check "ip rules are the ones the phase started with" profiles_rules_unchanged "$PROFILES_INITIAL_RULES"
+    profiles_snapshot
+    cp "$ARTIFACT_DIR/core-snapshot.json" "$ARTIFACT_DIR/core-snapshot-final.json"
+    printf 'profiles_journey_complete\n' | tee -a "$ARTIFACT_DIR/profiles-steps.log"
+}
+
 # ---- step 4: clean product state, install the exact candidate ----
 # Stop first: a running core would make prerm set the upgrade restart marker
 # and postinst would start the service again — that would defeat JRN-09.
-systemctl stop kikimora-core.service leshy.service 2>/dev/null || true
+if [[ "$PHASE" != profiles ]]; then
+    systemctl stop kikimora-core.service leshy.service 2>/dev/null || true
+fi
 # Fresh-phase hygiene only: a stale UI from a previous run must not be
 # mistaken for the journey launch. The post-reboot rows OBSERVE the
 # session, so killing the autostarted UI here would fake their result.
@@ -179,10 +509,19 @@ fi
 # /usr/bin/kikimora-ui under the process GNOME just launched, which leaves that
 # process pointing at "kikimora-ui (deleted)". Verify the installed package
 # instead, at least as strictly as installing it again would.
-if [[ "$PHASE" == "fresh" ]]; then
+if [[ "$PHASE" == "profiles" ]]; then
+    # The profiles phase drives what is installed; reinstalling would replace
+    # the UI binary under the session and restart the core under observation.
+    installed_version="$(dpkg-query -W -f='${Version}' kikimora 2>/dev/null || true)"
+    [[ "$installed_version" == "$EXPECTED_VERSION" ]] \
+        || fail "profiles: installed kikimora version ${installed_version:-none} != expected $EXPECTED_VERSION"
+    dpkg --verify kikimora >"$ARTIFACT_DIR/verify.log" 2>&1 \
+        || fail "profiles: installed files differ from the candidate package (see $ARTIFACT_DIR/verify.log)"
+    note "profiles: candidate $EXPECTED_VERSION is installed and verified (no reinstall)"
+elif [[ "$PHASE" == "fresh" ]]; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "$CANDIDATE" \
         >"$ARTIFACT_DIR/install.log" 2>&1 || fail "candidate install failed (see $ARTIFACT_DIR/install.log)"
-else
+elif [[ "$PHASE" == "post-reboot" ]]; then
     installed_version="$(dpkg-query -W -f='${Version}' kikimora 2>/dev/null || true)"
     [[ "$installed_version" == "$EXPECTED_VERSION" ]] \
         || fail "post-reboot: installed kikimora version ${installed_version:-none} != expected $EXPECTED_VERSION"
@@ -320,6 +659,22 @@ A11Y_TOOLKIT="$(sudo -u "$JOURNEY_USER" env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
 
 # ---- dependency preflight ----
 command -v gtk-launch >/dev/null || fail "gtk-launch missing (install desktop-file-utils)"
+if [[ "$PHASE" == profiles ]]; then
+    command -v dig >/dev/null || fail "dig missing (install dnsutils)"
+    command -v curl >/dev/null || fail "curl missing"
+    command -v ydotool >/dev/null || fail "ydotool missing"
+    command -v wl-copy >/dev/null || fail "wl-copy missing (install wl-clipboard)"
+    [[ -x "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" ]] || fail "fixture script missing: $SCRIPT_DIR/fixtures/w6-journey-peers.sh"
+    # The name field is typed through ydotool; the daemon is a harness
+    # prerequisite of this disposable VM lane, like python3-pyatspi.
+    if [[ ! -S /tmp/.ydotool_socket ]]; then
+        ydotoold --socket-path=/tmp/.ydotool_socket --socket-perm=0666 &
+        YDOTOOLD_PID=$!
+        trap 'kill "$YDOTOOLD_PID" 2>/dev/null || true' EXIT
+        for _ in $(seq 1 20); do [[ -S /tmp/.ydotool_socket ]] && break; sleep 0.2; done
+        [[ -S /tmp/.ydotool_socket ]] || fail "ydotoold did not create /tmp/.ydotool_socket"
+    fi
+fi
 command -v gdbus >/dev/null || fail "gdbus missing"
 sudo -u "$JOURNEY_USER" env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
@@ -340,7 +695,9 @@ note "core service state: $(systemctl is-active kikimora-core.service 2>/dev/nul
 
 # ---- steps 6-7: the UI process in the local active session ----
 UI_PID=""
-if [[ "$PHASE" == "fresh" ]]; then
+if [[ "$PHASE" == profiles ]]; then
+    profiles_launch_ui
+elif [[ "$PHASE" == "fresh" ]]; then
     # GNOME invokes the exact gtk-launch command from the temporary trigger.
     for _ in $(seq 1 60); do
         UI_PID="$(pgrep -u "$JOURNEY_USER" -x kikimora-ui | head -1)" || true
@@ -443,6 +800,15 @@ if [[ -n "$UI_PID" ]]; then
         || fail "the UI process XDG paths do not resolve kikimora.desktop"
     [[ "$(readlink -f "$PROC_DESKTOP")" == "$(readlink -f /usr/share/applications/kikimora.desktop)" ]] \
         || fail "the UI process XDG paths resolve $PROC_DESKTOP instead of the candidate desktop entry"
+    if [[ "$PHASE" == profiles ]]; then
+        # Launched by gtk-launch from this harness into the captured session
+        # environment: the unit is the harness's own, so only the process
+        # identity and the session environment are proven above.
+        printf 'ui_pid=%s\nui_exe=%s\nsession_id=%s\nresolved_desktop=%s\n' \
+            "$UI_PID" "$UI_EXE" "$SESSION_ID" "$PROC_DESKTOP" >>"$ARTIFACT_DIR/desktop-launch.txt"
+        note "profiles: installed /usr/bin/kikimora-ui pid $UI_PID runs with the session environment"
+        PROFILES_UI_VERIFIED=1
+    else
     SESSION_SCOPE="$(loginctl show-session "$SESSION_ID" -p Scope --value)"
     [[ -n "$SESSION_SCOPE" ]] || fail "loginctl returned no scope for the active session"
     PROC_CGROUP="$(tr '\n' ' ' < "/proc/$UI_PID/cgroup")"
@@ -463,6 +829,7 @@ if [[ -n "$UI_PID" ]]; then
         "$UI_PID" "$UI_EXE" "$SESSION_ID" "$SESSION_SCOPE" "$PROC_DESKTOP" \
         >>"$ARTIFACT_DIR/desktop-launch.txt"
     note "installed /usr/bin/kikimora-ui pid $UI_PID is in local Wayland session $SESSION_ID ($SESSION_SCOPE)"
+    fi
 fi
 
 # ---- step 8: the AT-SPI journey as the same user with the same session ----
@@ -481,7 +848,10 @@ JOURNEY_ENV=(
 if [[ -n "$WAYLAND_DISPLAY" ]]; then JOURNEY_ENV+=("WAYLAND_DISPLAY=$WAYLAND_DISPLAY"); fi
 if [[ -n "$USER_DISPLAY" ]]; then JOURNEY_ENV+=("DISPLAY=$USER_DISPLAY"); fi
 if [[ -n "$USER_XDG_CURRENT_DESKTOP" ]]; then JOURNEY_ENV+=("XDG_CURRENT_DESKTOP=$USER_XDG_CURRENT_DESKTOP"); fi
-if [[ "$PHASE" == "fresh" ]]; then
+if [[ "$PHASE" == profiles ]]; then
+    JOURNEY_RC=0
+    run_profiles_journey || JOURNEY_RC=$?
+elif [[ "$PHASE" == "fresh" ]]; then
     JOURNEY_RC=0
     # The journey runs as the desktop user; the log redirect must also be
     # written by that user, or root's shell would create a root-owned file. The
@@ -535,7 +905,12 @@ systemctl status kikimora-core.service --no-pager >"$ARTIFACT_DIR/core-status.lo
 cp "$POLKIT_RULE" "$ARTIFACT_DIR/polkit-rule.used" 2>/dev/null || true
 
 # ---- step 11: verdict ----
-if [[ "$PHASE" == "fresh" ]]; then
+if [[ "$PHASE" == profiles ]]; then
+    [[ "$JOURNEY_RC" -eq 0 ]] || fail "the profiles journey failed (exit $JOURNEY_RC, see $JOURNEY_LOG and $ARTIFACT_DIR/profiles-steps.log)"
+    grep -q "profiles_journey_complete" "$ARTIFACT_DIR/profiles-steps.log" \
+        || fail "the profiles journey did not reach its last assertion"
+    note "profiles journey: rows 7-11 and 18 passed on the installed candidate"
+elif [[ "$PHASE" == "fresh" ]]; then
     if [[ "$JOURNEY_RC" -ne 0 ]]; then
         fail "the journey did not authorize the first run (exit $JOURNEY_RC, see $JOURNEY_LOG)"
     fi
