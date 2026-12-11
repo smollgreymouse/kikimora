@@ -689,8 +689,7 @@ func (m *Manager) prepareProfileDefaultReloadPermit(
 		oldInvocationID: oldInvocationID, startupRecovery: startupRecovery,
 		expiresAt: time.Now().Add(leshyReloadPermitLifetime),
 	}
-	permit.marker = *committed.Marker
-	permit.marker.ManagedZones = append([]string(nil), committed.Marker.ManagedZones...)
+	permit.marker = permitMarker(*committed.Marker)
 	permit.markerSHA256 = markerSHA256
 	if err := m.validateProfileDefaultReloadPermit(ctx, permit); err != nil {
 		return nil, fmt.Errorf("validate profile-default permit before publication: %w", err)

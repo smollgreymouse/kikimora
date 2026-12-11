@@ -344,7 +344,7 @@ func (m *Manager) prepareManagedRoleRetirementReloadPermit(ctx context.Context, 
 		desired:              durableDesired,
 		expiresAt:            time.Now().Add(leshyReloadPermitLifetime),
 	}
-	permit.marker.ManagedZones = append([]string(nil), committed.Marker.ManagedZones...)
+	permit.marker = permitMarker(*committed.Marker)
 	if err := m.validateManagedRoleRetirementReloadPermit(ctx, permit); err != nil {
 		return nil, fmt.Errorf("validate managed-role retirement permit before publication: %w", err)
 	}
