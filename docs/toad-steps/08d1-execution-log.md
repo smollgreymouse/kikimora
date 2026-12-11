@@ -12711,3 +12711,23 @@ Ubuntu production readiness remain open.
 - Candidates rebuilt from the branch: `9432a41` -> `85f4a41a...` (fresh phase green),
   `513dbad` -> `5f5626ed...` (installed as 1.5.0 on `.51`).
 - Disk: superseded candidate directories removed, ~440 MiB free.
+
+## W6.7 rows 7-14: UI input path proven, fixture handshake blocked - 2026-12-11
+
+- Window exposure is the gate: `--background` autostart serves the accessible
+  tree but paints nothing and swallows keys; a normal start works, and the
+  in-app `Показать окно` press re-activates a hidden window. Stock GNOME has no
+  tray icon, so the background start leaves no way back to the window.
+- Text entry through the bridge is `SetFocus` + `ydotool type`; the payload goes
+  in through the drawer's `Вставить из буфера` with a backgrounded `wl-copy`.
+  The drawer instantiates live and legacy branches, so the last `Добавить` /
+  `Вставить из буфера` node is the right one - the first sends an empty name and
+  the core rejects it with `invalid tunnel name ""`.
+- Rows 7-9 green through the installed UI: `role-a: Stopped (amneziawg2)`, then
+  `CONNECT` -> `Recovering (amneziawg2) - awaiting AWG2 handshake`.
+- Rows 10-14 blocked: `tcpdump -i w67ah udp port 51831` sees no packets, and
+  `kk connect role-a` on the CLI fails the same way, so the tunnel never sends an
+  initiation. `10.99.11.2` does not answer while `10.99.11.1` pings - fixture
+  side, not UI side.
+- `513dbad` (dead press actions) and the diagnostics above are the day's product
+  and harness input; no gate was relaxed.
