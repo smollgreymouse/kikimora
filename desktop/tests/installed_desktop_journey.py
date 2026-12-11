@@ -577,6 +577,11 @@ def ydotool(*args):
                    capture_output=True)
 
 
+def drawer_showing(app):
+    """True while a role detail drawer is on screen (its close button shows)."""
+    return [n for n in named_nodes(app, CLOSE_DRAWER, BUTTON_ROLES) if is_showing(n)]
+
+
 def close_role_drawer(app):
     """Close the role detail drawer if it is open over the main page."""
     for close in [n for n in named_nodes(app, CLOSE_DRAWER, BUTTON_ROLES) if is_showing(n)]:
@@ -690,13 +695,19 @@ def profile_step_role_remove(app, window, role):
         raise RuntimeError("no showing card for role %r; %s; tree: %s"
                            % (role, describe_named(window, role),
                               dump_tree(window, "role-remove")))
-    invoke_action(card[0], "click")
-    remove = wait_until(lambda: named_nodes(app, REMOVE_ROLE, BUTTON_ROLES), 10.0)
-    if remove is None:
-        close_role_drawer(app)
-    if not remove:
-        raise RuntimeError("the detail drawer of %r offers no %r; tree: %s"
-                           % (role, REMOVE_ROLE, dump_tree(window, "role-remove")))
+    # The tree keeps a stale copy of every drawer control after it closed, so
+    # the removal button's presence says nothing. The drawer is open when its
+    # own close button is on screen; a card press while it is still closing
+    # reopens nothing, so the card is pressed again until it is.
+    drawer_open = []
+    for _ in range(3):
+        invoke_action(card[0], "click")
+        drawer_open = wait_until(lambda: drawer_showing(app), 8.0)
+        if drawer_open:
+            break
+    if not drawer_open:
+        raise RuntimeError("the detail drawer of %r did not open; tree: %s"
+                           % (role, dump_tree(window, "role-remove")))
     # The drawer loads its sections a moment after it opens, and it keeps the
     # ones that are scrolled out of view in the tree: they are not SHOWING
     # but their action is live. A press before the page settled is lost, so
