@@ -32,6 +32,7 @@ const (
 	leshyReloadPermitProfileDefaultForward
 	leshyReloadPermitProfileDefaultRollback
 	leshyReloadPermitManagedRoleRetirement
+	leshyReloadPermitBypassOwnerWithoutRecords
 )
 
 type leshyReloadPermit struct {
@@ -98,6 +99,8 @@ func leshyReloadPermitKindName(kind leshyReloadPermitKind) string {
 		return "profile-default-rollback"
 	case leshyReloadPermitManagedRoleRetirement:
 		return "managed-role-retirement"
+	case leshyReloadPermitBypassOwnerWithoutRecords:
+		return "bypass-owner-without-records"
 	default:
 		return "none"
 	}
@@ -1626,6 +1629,9 @@ func (m *Manager) bindLeshyReloadPermit(attemptID, invocationID, jobID string) e
 }
 
 func (m *Manager) validateLeshyReloadPermit(permit *leshyReloadPermit) error {
+	if permit != nil && permit.kind == leshyReloadPermitBypassOwnerWithoutRecords {
+		return m.validateBypassOwnerWithoutRecordsReloadPermit(permit)
+	}
 	if permit != nil && permit.kind == leshyReloadPermitManagedRoleRetirement {
 		if err := m.validateManagedRoleRetirementReloadPermit(context.Background(), permit); err != nil {
 			return err

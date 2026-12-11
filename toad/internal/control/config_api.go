@@ -1992,10 +1992,8 @@ func (m *Manager) applyBypassModeForProfilePolicyLocked(
 		return errors.Join(fmt.Errorf("write the generated router configuration: %w", err), rollback, recoveryErr)
 	}
 	reloadLeshy := m.reloadLeshy
-	// Only a journaled handover takes the handover reload: its permit is
-	// bound to exactly that journal.
-	if handover && m.hasDurableBypassHandover() {
-		reloadLeshy = m.reloadLeshyForBypassHandover
+	if handover {
+		reloadLeshy = m.reloadLeshyForBypassTransition
 	} else if directOwnerProfileTransition {
 		reloadLeshy = func(reloadCtx context.Context) error {
 			return m.reloadLeshyForDirectOwnerConnectRole(reloadCtx, false)
@@ -2067,8 +2065,8 @@ func (m *Manager) rollbackBypassPolicyLocked(ctx context.Context, previous strin
 		errs = append(errs, fmt.Errorf("restore the generated router configuration: %w", err))
 	}
 	reloadLeshy := m.reloadLeshy
-	if handover && m.hasDurableBypassHandover() {
-		reloadLeshy = m.reloadLeshyForBypassHandover
+	if handover {
+		reloadLeshy = m.reloadLeshyForBypassTransition
 	}
 	if err := reloadLeshy(ctx); err != nil {
 		errs = append(errs, fmt.Errorf("restore the Leshy reload: %w", err))
@@ -2180,18 +2178,12 @@ func (m *Manager) reloadLeshy(ctx context.Context) error {
 	if m.reloadHook != nil {
 		return m.reloadHook(ctx)
 	}
-	if m.ordinaryReloadHook != nil {
-		return m.ordinaryReloadHook(ctx)
-	}
 	return config.ReloadLeshy(ctx)
 }
 
 // hasDurableBypassHandover reports whether the active owner transition has
 // the journal the handover reload permit requires. A managed owner with no
-// bypass record has nothing to protect and writes no journal; its
-// default-route change is an ordinary one. Choosing the handover reload
-// without the journal failed the change, failed its rollback the same way
-// and quarantined the policy authority until the next core start.
+// bypass record has nothing to protect and writes no journal.
 func (m *Manager) hasDurableBypassHandover() bool {
 	m.mu.Lock()
 	operationID := m.bypassTransition.OperationID

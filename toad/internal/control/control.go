@@ -401,9 +401,6 @@ type Manager struct {
 	runtimePathsClosed bool
 	// reloadHook overrides the Leshy restart for tests; empty means the real one.
 	reloadHook func(context.Context) error
-	// ordinaryReloadHook overrides only the plain reloadLeshy, so a test can
-	// keep the journaled handover reload real.
-	ordinaryReloadHook func(context.Context) error
 	// leshyReloadPermit is a private, one-attempt exception for the strict
 	// Leshy ExecStartPre gate while a journaled owner handover reloads the
 	// router. It never changes public route authority.
