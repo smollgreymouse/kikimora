@@ -12776,3 +12776,20 @@ Ubuntu production readiness remain open.
 - The preference now commits but no route follows: the committed Leshy config
   has no bypass zone, table 51890 keeps `unreachable default`, and plain traffic
   still uses the LAN gateway. Next work item.
+
+## R8A: row 11 - the render was never broken - 2026-12-11
+
+- The journal disproves the zero-zone premise: the transaction rendered one
+  zone at 13:50:15; the later zero-zone and local-mode configs came from the
+  lab's own hand renders. A core restart restored the managed render.
+- Leshy is DNS-driven: no default route exists in any mode, so a literal-IP
+  `curl` without `--interface` is not a valid row-11 assertion. Table 51890's
+  `unreachable default` is the endpoint pin's guard.
+- The VM had DNS integration disabled. After `kk dns enable` a public name gets
+  a core-owned `zone:"bypass"` route via `kk-role-a` (15 registered, 15 active)
+  and its traffic is seen leaving the tunnel.
+- The default owner cannot be disconnected bare; the row must use
+  `disconnect-and-direct`.
+- Product gaps recorded: no desktop action for system DNS; the marker has no
+  name. Still owed: a build with `9f55b331`, removal of the hand-written
+  checkpoint, a clean re-run of the row.

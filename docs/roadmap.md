@@ -18,6 +18,17 @@ Production acceptance may be restored only after the W0-W6 remediation packet
 is executed and both the old safety gates and the new real installed-desktop
 journey gate are green on the same artifact SHA.
 
+Latest R8A continuation (2026-12-11): the W6.7 journey is driven through row 11
+on Ubuntu `.51` against the local AWG fixture. Rows 7-10 are green through the
+real UI. The row-11 blocker was re-read and found not to be a core defect: the
+transaction's Leshy render carries the bypass zone, and the zero-zone config came
+from hand renders in the lab. Leshy routes by DNS with no default route, and the
+VM had DNS integration disabled; after `kk dns enable` a public name receives a
+core-owned bypass route through `kk-role-a`. The installed core still predates
+`9f55b33` and carries a hand-written selected-route checkpoint, so row 11 has no
+clean-state evidence yet, rows 12-21 and 26 are open, and two product gaps are
+recorded (no desktop action for system DNS; the marker address has no name).
+R8A remains the cursor.
 Latest R8A continuation (2026-12-09): `CreateOpenConnectTunnel → ok` durably
 stages a managed role; Core promotes it at startup, so the prior harness's
 immediate-snapshot assertion was wrong. After Asa's review and fresh user
