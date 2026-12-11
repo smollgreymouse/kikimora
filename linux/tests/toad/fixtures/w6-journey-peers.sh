@@ -359,7 +359,7 @@ setup_peer() {
         "$(manifest_field "$DIR/manifest.json" "$flavour" server private_key_hex)" \
         "$(manifest_field "$DIR/manifest.json" "$flavour" client public_key_hex)" \
         "${client_ip%/*}/32" "$port" "$flavour" "" 0 \
-        "$(manifest_field "$DIR/manifest.json" "$flavour" preshared_key_hex)"
+        "$(manifest_psk "$DIR/manifest.json" "$flavour" hex)"
     uapi_set "$iface" "$DIR/uapi-$flavour.conf" || fail "UAPI configuration failed for $flavour"
     ip -n "$ns" addr add "$tun_peer" dev "$iface"
     ip -n "$ns" link set "$iface" up
@@ -445,7 +445,7 @@ cmd_selftest() {
         "$(manifest_field "$DIR/manifest.json" a client private_key_hex)" \
         "$(manifest_field "$DIR/manifest.json" a server public_key_hex)" \
         "$TUNNEL_SUBNET" 51999 a "10.99.14.2:$ENDPOINT_PORT_A" 1 \
-        "$(manifest_field "$DIR/manifest.json" a preshared_key_hex)"
+        "$(manifest_psk "$DIR/manifest.json" a hex)"
     uapi_set "$AWG_C" "$DIR/uapi-selftest.conf" || fail "selftest UAPI configuration failed"
     ip -n "$NS_C" addr add "$TUN_CLIENT_A" dev "$AWG_C"
     ip -n "$NS_C" link set "$AWG_C" up
