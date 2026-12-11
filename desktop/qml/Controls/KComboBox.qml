@@ -81,15 +81,6 @@ ColumnLayout {
         delegate: ItemDelegate {
             width: combo.width
             text: String(modelData)
-            // Same reason as the control: an option must be selectable without
-            // a pointer. Pressing it is exactly what clicking it does.
-            Accessible.role: Accessible.ListItem
-            Accessible.name: String(modelData)
-            Accessible.onPressAction: {
-                combo.currentIndex = index
-                combo.activated(index)
-                combo.popup.close()
-            }
             contentItem: Text {
                 text: parent.text
                 color: KikimoraTheme.textPrimary
@@ -115,6 +106,28 @@ ColumnLayout {
                 radius: KikimoraTheme.radiusSmall
                 color: KikimoraTheme.surface
                 border.color: KikimoraTheme.border
+            }
+        }
+    }
+
+    // Qt renders the option list in a Popup, and popup items never reach the
+    // accessible tree, so a delegate cannot be selected without a pointer.
+    // These shadow items carry the same options as accessible list items:
+    // assistive technology reads them as the combo's choices and selects one
+    // with the same effect as a click. They are invisible and take no room.
+    Repeater {
+        model: combo.count
+
+        Item {
+            visible: false
+            width: 0
+            height: 0
+            Accessible.role: Accessible.ListItem
+            Accessible.name: String(combo.textAt(index))
+            Accessible.onPressAction: {
+                combo.currentIndex = index
+                combo.activated(index)
+                combo.popup.close()
             }
         }
     }
