@@ -12822,3 +12822,24 @@ Ubuntu production readiness remain open.
   default and LAN path identical before/after, no `default` via `kk-role-a`.
 - `role-a.toml` was edited by hand for this proof; profile B comes through the
   GUI and row 11 is to be repeated on a GUI-imported role.
+
+## R8A: tracked profiles harness; rows 7-10 green, four defects - 2026-12-11
+
+- `79a7bc1`: `--profile=<step>` in the journey driver and `--phase profiles`
+  in the VM wrapper (rows 7-11, 18, fixture up/selftest/down, host-path and
+  no-leftover assertions). Driver `cb8755f8...`, wrapper `ec74239e...`.
+- On `.51`, deb `e69da4fa...` from `7040ff377`: rows 7-10 pass - import from
+  payload A, CONNECT to Ready + published, marker `peer-A` by address, role as
+  default, `http://example.com/` answers `peer-A` without `--interface`.
+- `7040ff3` fixes the core that could not start after the last managed role
+  was retired (nil versus empty zone list in the retirement permit). Two new
+  tests fail before and pass after; the package replayed the stuck retirement
+  on `.51`.
+- Open: a live import is promoted only by a core start; the default-route
+  change fails after a core restart (`the active owner handover has no
+  matching durable journal`); a refused retirement leaves half a role and a
+  quarantine that zero records cannot clear; the park row that caused the
+  quarantine is not isolated. The phase is not green end to end.
+- Harness notes: `walk` loses subtrees on deep pages (`walk_all` added for
+  profile steps); repeated core restarts hit systemd's start limit
+  (`systemctl reset-failed` before each controlled start).

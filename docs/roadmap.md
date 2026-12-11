@@ -28,10 +28,18 @@ core-owned bypass route through `kk-role-a`. The package was then rebuilt from `
 and installed on `.51` (deb `8443bf4d...`, installed core bytes equal the
 payload), the hand-written checkpoint is gone, and row 11 is green from a clean
 state through the real UI with DNS integration enabled: the default owner puts a
-resolved name through `kk-role-a` and `DISCONNECT` releases it. Rows 12-21 and
-26 are open, the marker is not observable without `--interface` until the
-fixture gives it a name, and two product gaps are recorded (no desktop action
-for system DNS; managed startup likewise). R8A remains the cursor.
+resolved name through `kk-role-a` and `DISCONNECT` releases it. The fixture payloads now carry
+`AllowedIPs = 0.0.0.0/0` (decision amended below), so a resolved name returns
+the peer's marker. The W6.7 profile rows have a tracked harness since
+`79a7bc1` (`--phase profiles`): on `.51`, rows 7-10 pass on the package built
+from `7040ff377` - import, CONNECT, marker by address, the role as default and
+`peer-A` by name. `7040ff3` fixes a core that could not start after its last
+managed role was retired. The phase is not green end to end: a live import is
+promoted only by a core start, the default-route change fails after a core
+restart (`the active owner handover has no matching durable journal`), and a
+refused retirement leaves half a role behind. Rows 11 (restart scenario),
+12-21 and 26 are open, and two desktop gaps are recorded (no action for system
+DNS; managed startup likewise). R8A remains the cursor.
 Latest R8A continuation (2026-12-09): `CreateOpenConnectTunnel → ok` durably
 stages a managed role; Core promotes it at startup, so the prior harness's
 immediate-snapshot assertion was wrong. After Asa's review and fresh user
