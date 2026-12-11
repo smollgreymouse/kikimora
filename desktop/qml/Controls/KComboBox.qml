@@ -38,7 +38,18 @@ ColumnLayout {
         // Fixed control heights match the KButton metric (40) so combo+button
         // rows stay on one line; titleMode uses the taller title row (44).
         Layout.preferredHeight: root.titleMode ? 44 : 40
+        Accessible.role: Accessible.ComboBox
         Accessible.name: root.label.length > 0 ? root.label : root.accessibleName
+        // Qt Quick Controls 2 ships no accessible implementation for ComboBox,
+        // so without this the control is a name with no action: assistive
+        // technology could read the current profile but never change it. The
+        // press action opens the list; the delegates below carry the options.
+        Accessible.onPressAction: {
+            if (combo.popup.visible)
+                combo.popup.close()
+            else
+                combo.popup.open()
+        }
         onActivated: function(index) { root.activated(index) }
         indicator: Text {
             x: combo.width - width - 14
@@ -70,6 +81,15 @@ ColumnLayout {
         delegate: ItemDelegate {
             width: combo.width
             text: String(modelData)
+            // Same reason as the control: an option must be selectable without
+            // a pointer. Pressing it is exactly what clicking it does.
+            Accessible.role: Accessible.ListItem
+            Accessible.name: String(modelData)
+            Accessible.onPressAction: {
+                combo.currentIndex = index
+                combo.activated(index)
+                combo.popup.close()
+            }
             contentItem: Text {
                 text: parent.text
                 color: KikimoraTheme.textPrimary
