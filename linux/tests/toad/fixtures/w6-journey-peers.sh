@@ -196,11 +196,14 @@ PY
 
 write_uapi() {
     # write_uapi <path> <private hex> <peer public hex> <allowed ips csv> <port>
-    #             <params flavour> [endpoint]
+    #             <params flavour> [endpoint] [keepalive] [preshared hex]
     # A server allows the client's tunnel address; a client allows the
-    # destinations it must send through the tunnel.
+    # destinations it must send through the tunnel. The preshared key must
+    # match the payload: a client that carries PresharedKey against a peer
+    # without it completes the handshake exchange but cannot decrypt the
+    # response, so it reports a handshake that never settles.
     local path="$1" priv="$2" pub="$3" allowed="$4" port="$5" flavour="$6"
-    local endpoint="${7:-}" keepalive="${8:-0}"
+    local endpoint="${7:-}" keepalive="${8:-0}" psk="${9:-}"
     local jc jmin jmax s1 s2 s3 s4 h1 h2 h3 h4 i1 i2 i3 i4 i5
     if [[ "$flavour" == "a" ]]; then
         jc=4; jmin=40; jmax=80; s1=15; s2=16; s3=17; s4=18
@@ -236,6 +239,9 @@ replace_allowed_ips=true
 allowed_ip=$allowed
 persistent_keepalive_interval=$keepalive
 EOF
+    if [[ -n "$psk" ]]; then
+        printf "preshared_key=%s\n" "$psk" >>"$path"
+    fi
     if [[ -n "$endpoint" ]]; then
         printf "endpoint=%s\n" "$endpoint" >>"$path"
     fi
@@ -352,7 +358,8 @@ setup_peer() {
     write_uapi "$DIR/uapi-$flavour.conf" \
         "$(manifest_field "$DIR/manifest.json" "$flavour" server private_key_hex)" \
         "$(manifest_field "$DIR/manifest.json" "$flavour" client public_key_hex)" \
-        "${client_ip%/*}/32" "$port" "$flavour"
+        "${client_ip%/*}/32" "$port" "$flavour" "" 0 \
+        "$(manifest_field "$DIR/manifest.json" "$flavour" preshared_key_hex)"
     uapi_set "$iface" "$DIR/uapi-$flavour.conf" || fail "UAPI configuration failed for $flavour"
     ip -n "$ns" addr add "$tun_peer" dev "$iface"
     ip -n "$ns" link set "$iface" up
@@ -437,7 +444,8 @@ cmd_selftest() {
     write_uapi "$DIR/uapi-selftest.conf" \
         "$(manifest_field "$DIR/manifest.json" a client private_key_hex)" \
         "$(manifest_field "$DIR/manifest.json" a server public_key_hex)" \
-        "$TUNNEL_SUBNET" 51999 a "10.99.14.2:$ENDPOINT_PORT_A" 1
+        "$TUNNEL_SUBNET" 51999 a "10.99.14.2:$ENDPOINT_PORT_A" 1 \
+        "$(manifest_field "$DIR/manifest.json" a preshared_key_hex)"
     uapi_set "$AWG_C" "$DIR/uapi-selftest.conf" || fail "selftest UAPI configuration failed"
     ip -n "$NS_C" addr add "$TUN_CLIENT_A" dev "$AWG_C"
     ip -n "$NS_C" link set "$AWG_C" up
