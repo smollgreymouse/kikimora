@@ -24,11 +24,14 @@ real UI. The row-11 blocker was re-read and found not to be a core defect: the
 transaction's Leshy render carries the bypass zone, and the zero-zone config came
 from hand renders in the lab. Leshy routes by DNS with no default route, and the
 VM had DNS integration disabled; after `kk dns enable` a public name receives a
-core-owned bypass route through `kk-role-a`. The installed core still predates
-`9f55b33` and carries a hand-written selected-route checkpoint, so row 11 has no
-clean-state evidence yet, rows 12-21 and 26 are open, and two product gaps are
-recorded (no desktop action for system DNS; the marker address has no name).
-R8A remains the cursor.
+core-owned bypass route through `kk-role-a`. The package was then rebuilt from `f4f37ae27`
+and installed on `.51` (deb `8443bf4d...`, installed core bytes equal the
+payload), the hand-written checkpoint is gone, and row 11 is green from a clean
+state through the real UI with DNS integration enabled: the default owner puts a
+resolved name through `kk-role-a` and `DISCONNECT` releases it. Rows 12-21 and
+26 are open, the marker is not observable without `--interface` until the
+fixture gives it a name, and two product gaps are recorded (no desktop action
+for system DNS; managed startup likewise). R8A remains the cursor.
 Latest R8A continuation (2026-12-09): `CreateOpenConnectTunnel → ok` durably
 stages a managed role; Core promotes it at startup, so the prior harness's
 immediate-snapshot assertion was wrong. After Asa's review and fresh user

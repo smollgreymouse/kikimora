@@ -12793,3 +12793,18 @@ Ubuntu production readiness remain open.
 - Product gaps recorded: no desktop action for system DNS; the marker has no
   name. Still owed: a build with `9f55b331`, removal of the hand-written
   checkpoint, a clean re-run of the row.
+
+## R8A: row 11 green on the f4f37ae build - 2026-12-11
+
+- Rebuilt the package in the clean clone on `.51` from `f4f37ae27` (Go
+  binaries from the tree; installed `leshy` and `kikimora-ui` reused, those
+  trees being unchanged since `513dbad`): deb `8443bf4d...`, installed core
+  bytes equal the payload, units active, `NRestarts=0`.
+- Row 11 from a clean state through the UI, DNS integration on: `Напрямую`
+  drains 15 routes; disconnect removes the role's interface and checkpoint;
+  `role-a` in the combo commits without any hand-written checkpoint and puts
+  the resolved name through `kk-role-a`; `DISCONNECT` releases everything and
+  the name goes back through the LAN gateway.
+- Limit: the core creates an empty checkpoint on connect, so the missing-file
+  branch is proven only by the unit test. The marker without `--interface`
+  remains unobserved and needs a fixture name.
