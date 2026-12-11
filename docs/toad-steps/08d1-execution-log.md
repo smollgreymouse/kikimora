@@ -12676,3 +12676,22 @@ Ubuntu production readiness remain open.
   autostart entry gone).
 - Open: journey rows 7-18, 19-21, 26 - they need the GUI phase against the isolated
   AWG reference-peer fixture. R8A remains the cursor.
+
+## W6.7 rows 7-18 groundwork - 2026-12-11 (Ubuntu `.51`)
+
+- Fixture `linux/tests/toad/fixtures/w6-journey-peers.sh` (`17536f4`): two AWG
+  reference peers in namespaces `w67-a`/`w67-b` on isolated /30 veths, same
+  destination `10.88.0.1:8080` with markers `peer-A`/`peer-B`, `vpn://` payloads
+  for profiles A and B, keys from `w6-awg-keygen`, peers from pinned
+  `amneziawg-go` (module `v3.1.20260828`). `selftest` proves the payload
+  parameters handshake (client on its own /30 inside peer A fetched `peer-A`);
+  `down` fails on any surviving namespace, link or socket.
+- Combo accessibility (`499197d`, `ec2e3a5`): both combos were names with no
+  actions (Qt Quick Controls 2 has no ComboBox a11y implementation), blocking
+  journey rows 11 and 14. Fixed with a control-level press action plus one
+  invisible `ListItem` per option (popup items never reach the tree).
+  Verified live: `combo box | 'Профиль' | ['Press']` and
+  `list item | 'Напрямую' | ['Press']`; a11y 13/13, behavior 46/46.
+- Not written yet: the driver for rows 7-18 and the `--phase profiles` wrapper.
+  Profile create/import/role rows/connect are reachable by name; rows 15-18 need
+  the same live-tree check of the profile and role drawers.
