@@ -12731,3 +12731,20 @@ Ubuntu production readiness remain open.
   side, not UI side.
 - `513dbad` (dead press actions) and the diagnostics above are the day's product
   and harness input; no gate was relaxed.
+
+## R8A: on-link endpoint pin (88ad1d4) unblocks the fixture wiring - 2026-12-11
+
+- Root cause of the dead handshake: the endpoint was pinned `via 192.168.1.1`
+  although the peer lives on a locally attached veth, so the handshake left
+  through the LAN gateway. Zero packets on `w67ah`, CLI failed like the UI.
+- `88ad1d4` keeps the local interface and drops the gateway when a configured
+  prefix contains the endpoint; other endpoints keep the underlay gateway and
+  the fail-closed lookup check still refuses a tampered route. Unit tests cover
+  IPv4, IPv6, the mapped form and invalid rows.
+- Verified with only the core binary swapped on `.51`: `10.99.11.2 dev w67ah
+  proto static scope link metric 1`, traffic in both directions, peer completes
+  its handshake and its counters grow.
+- Open: the client still reports `awaiting AWG2 handshake`; `kk-role-a` shows
+  `RX 0 / dropped 223`, the TUN is held by the toad process and there is no UAPI
+  socket for it, so incoming tunnel packets are dropped before the handshake can
+  finish. Rows 10-14 stay unproven until that is fixed.
