@@ -9,24 +9,29 @@ import (
 )
 
 // reloadLeshyForBypassTransition picks the Leshy reload for an armed default
-// route owner transition. A journaled handover takes the handover reload. A
-// managed owner without any bypass record has nothing to transfer, so no
-// journal is written and no handover permit can be issued; yet the fence
-// still closes route admission, so the ordinary reload cannot pass the Leshy
-// startup gate. That change takes a permit bound to the live transition.
-// Outside managed mode the gate is open and the ordinary reload is enough.
+// route transition. A journaled handover takes the handover reload. A managed
+// transition without a journal takes a permit bound to the live transition:
+// either the previous owner is a role without any bypass record (nothing to
+// transfer, so no journal is written and no handover permit can be issued),
+// or there is no previous owner at all and only the preference moves. In both
+// cases the fence still closes route admission, so the ordinary reload cannot
+// pass the Leshy startup gate. Outside managed mode the gate is open and the
+// ordinary reload is enough.
 func (m *Manager) reloadLeshyForBypassTransition(ctx context.Context) error {
 	if m.hasDurableBypassHandover() {
 		return m.reloadLeshyForBypassHandover(ctx)
 	}
-	if m.Snapshot().ManagedMode {
-		return m.reloadLeshyForBypassOwnerWithoutRecords(ctx)
+	snapshot := m.Snapshot()
+	if !snapshot.StartupReady || !snapshot.ManagedMode || snapshot.RouteAuthorityReady {
+		// A running core whose admission is not fenced, or any core that is
+		// still starting, reloads the ordinary way, as before.
+		return m.reloadLeshy(ctx)
 	}
-	return m.reloadLeshy(ctx)
+	return m.reloadLeshyForBypassOwnerWithoutRecords(ctx)
 }
 
-// reloadLeshyForBypassOwnerWithoutRecords restarts Leshy for a live owner
-// transition whose source role owns no bypass record (R8A, row 11 after a
+// reloadLeshyForBypassOwnerWithoutRecords restarts Leshy for a live managed
+// owner transition that has no handover journal (R8A, row 11 after a
 // disconnect, 2026-12-11). The ordinary reload left the gate at
 // "permit-absent" for the whole systemd timeout, the rollback failed the same
 // way and the policy authority stayed quarantined until the next core start.
@@ -91,7 +96,11 @@ func (m *Manager) prepareBypassOwnerWithoutRecordsReloadPermit() (*leshyReloadPe
 	if strictOwner == "" {
 		strictOwner = config.BypassDirect
 	}
-	if strictOwner != transition.From && strictOwner != transition.To {
+	previousOwner := transition.From
+	if previousOwner == "" {
+		previousOwner = config.BypassDirect
+	}
+	if strictOwner != previousOwner && strictOwner != transition.To {
 		return nil, fmt.Errorf("the durable default-route owner %q is neither side of the active owner transition", strictOwner)
 	}
 	configFileIdentity, err := m.readStartupFileIdentity(configPath)

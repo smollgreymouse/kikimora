@@ -154,3 +154,40 @@ func TestBypassOwnerWithoutRecordsRollbackReloadsThroughItsOwnPermit(t *testing.
 	}
 	assertOwnerChangeClean(t, manager, "one")
 }
+
+// The preference of the active profile moves while the effective owner is
+// already direct: there is no previous owner, so the change is no handover
+// and never writes a journal. The fence is armed all the same, and the
+// ordinary reload of this most ordinary change was refused by the gate
+// exactly like the handover one (R8A, row 11 after a disconnect).
+func TestProfileDefaultFromNoOwnerChangesThroughItsOwnPermit(t *testing.T) {
+	manager, leshy := managedOwnerWithoutRecords(t)
+	manager.configDir = t.TempDir()
+	// An all-off runtime policy leaves the preference on the role while the
+	// effective owner is direct.
+	if err := manager.setEffectiveBypassModeForProfilePolicyLocked(context.Background(), "default", config.BypassDirect); err != nil {
+		t.Fatalf("runtime-only direct policy: %v", err)
+	}
+	// The all-off policy is published and proven, as a completed
+	// DisconnectAll leaves it.
+	manager.mu.Lock()
+	manager.desiredDefaultPolicyRequired = true
+	manager.desiredDefaultPolicyProven = true
+	manager.desiredDefaultPolicyProofState = manager.desiredDefaultPolicyProofStateLocked()
+	manager.mu.Unlock()
+	leshy.restarted = false
+	leshy.calls = 0
+	leshy.refusals = 0
+	leshy.kinds = nil
+
+	if err := manager.SetProfileDefault(context.Background(), "default", config.BypassDirect); err != nil {
+		t.Fatalf("SetProfileDefault(direct) with no previous owner: %v", err)
+	}
+	if leshy.calls != 1 || leshy.refusals != 0 {
+		t.Fatalf("Leshy reloads = %d with %d gate refusals, want 1 and 0", leshy.calls, leshy.refusals)
+	}
+	if len(leshy.kinds) != 1 || leshy.kinds[0] != "bypass-owner-without-records" {
+		t.Fatalf("gate permits consumed = %v, want one bypass-owner-without-records", leshy.kinds)
+	}
+	assertOwnerChangeClean(t, manager, config.BypassDirect)
+}

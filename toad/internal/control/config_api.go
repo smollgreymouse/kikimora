@@ -1992,12 +1992,12 @@ func (m *Manager) applyBypassModeForProfilePolicyLocked(
 		return errors.Join(fmt.Errorf("write the generated router configuration: %w", err), rollback, recoveryErr)
 	}
 	reloadLeshy := m.reloadLeshy
-	if handover {
-		reloadLeshy = m.reloadLeshyForBypassTransition
-	} else if directOwnerProfileTransition {
+	if directOwnerProfileTransition {
 		reloadLeshy = func(reloadCtx context.Context) error {
 			return m.reloadLeshyForDirectOwnerConnectRole(reloadCtx, false)
 		}
+	} else if m.bypassTransitionActive() {
+		reloadLeshy = m.reloadLeshyForBypassTransition
 	}
 	if err := reloadLeshy(ctx); err != nil {
 		if directOwnerProfileTransition {
@@ -2065,7 +2065,7 @@ func (m *Manager) rollbackBypassPolicyLocked(ctx context.Context, previous strin
 		errs = append(errs, fmt.Errorf("restore the generated router configuration: %w", err))
 	}
 	reloadLeshy := m.reloadLeshy
-	if handover {
+	if m.bypassTransitionActive() {
 		reloadLeshy = m.reloadLeshyForBypassTransition
 	}
 	if err := reloadLeshy(ctx); err != nil {
