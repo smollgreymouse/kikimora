@@ -394,3 +394,49 @@ func dir2(t *testing.T) string {
 	t.Helper()
 	return t.TempDir()
 }
+
+// A peer that already sits in a locally attached subnet must be routed on-link:
+// pinning it through the underlay gateway sends the handshake to the default
+// router, and the role then waits for a handshake that never arrives.
+func TestConnectedInterfaceForPinsLocalEndpointsOnLink(t *testing.T) {
+	prefixes := []ifacePrefix{
+		{IfIndex: 2, Prefix: netip.MustParsePrefix("192.168.1.51/24")},
+		{IfIndex: 7, Prefix: netip.MustParsePrefix("10.99.11.0/30")},
+		{IfIndex: 9, Prefix: netip.MustParsePrefix("2001:db8:11::/64")},
+	}
+	cases := []struct {
+		name    string
+		addr    string
+		want    int
+		wantHit bool
+	}{
+		{"ipv4 same subnet", "10.99.11.2", 7, true},
+		{"ipv4 underlay subnet", "192.168.1.236", 2, true},
+		{"ipv4 elsewhere", "203.0.113.9", 0, false},
+		{"ipv6 same subnet", "2001:db8:11::2", 9, true},
+		{"ipv6 elsewhere", "2001:db8:99::2", 0, false},
+		{"mapped ipv4 is unmapped first", "::ffff:10.99.11.2", 7, true},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			addr := netip.MustParseAddr(test.addr)
+			index, ok := connectedInterfaceFor(addr, prefixes)
+			if ok != test.wantHit || index != test.want {
+				t.Fatalf("connectedInterfaceFor(%s) = (%d, %v), want (%d, %v)",
+					test.addr, index, ok, test.want, test.wantHit)
+			}
+		})
+	}
+}
+
+// Loopback is not a local network for a tunnel endpoint: it would publish a pin
+// for an address that can never carry the handshake to a remote peer.
+func TestConnectedInterfaceForIgnoresInvalidPrefixes(t *testing.T) {
+	prefixes := []ifacePrefix{
+		{IfIndex: 0, Prefix: netip.MustParsePrefix("10.99.11.0/30")},
+		{IfIndex: 5, Prefix: netip.Prefix{}},
+	}
+	if index, ok := connectedInterfaceFor(netip.MustParseAddr("10.99.11.2"), prefixes); ok || index != 0 {
+		t.Fatalf("invalid prefixes matched: (%d, %v)", index, ok)
+	}
+}

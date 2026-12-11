@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -693,7 +694,15 @@ func (d *recoveryDriver) ApplyEndpoint(ctx context.Context, role string) (retErr
 		if err != nil {
 			return fmt.Errorf("prepare endpoint route lookup for %q: %w", role, err)
 		}
-		policy.Routes = append(policy.Routes, endpoint.Route{Prefix: prefix, Gateway: path.Gateway, IfIndex: path.IfIndex, Metric: 1, Lookup: &lookup})
+		route := endpoint.Route{Prefix: prefix, Gateway: path.Gateway, IfIndex: path.IfIndex, Metric: 1, Lookup: &lookup}
+		// An endpoint that already sits in a locally attached subnet must be
+		// pinned on-link. Pinning it through the underlay gateway sends the
+		// handshake to the default router, which cannot deliver it to a peer in
+		// the same segment, and the role then waits for a handshake forever.
+		if index, ok := connectedInterfaceFor(address.Addr(), localInterfacePrefixes()); ok {
+			route = endpoint.Route{Prefix: prefix, IfIndex: index, Metric: 1, Lookup: &lookup}
+		}
+		policy.Routes = append(policy.Routes, route)
 	}
 	if err := d.services.Routes.ReconcileEndpointPolicy(ctx, policy); err != nil {
 		return err
@@ -1342,4 +1351,64 @@ func (d *recoveryDriver) releaseManagedSelected(ctx context.Context, role string
 		Families:   product.Validation.Families,
 	}, d.manager.selectedRoutes.ParkingState(role), product.Validation)
 	return errs
+}
+
+// ifacePrefix is one address configured on one interface, reduced to what the
+// endpoint pin needs: the index to route through and the network it covers.
+type ifacePrefix struct {
+	IfIndex int
+	Prefix  netip.Prefix
+}
+
+// connectedInterfaceFor reports the interface that already owns a prefix
+// containing addr. A hit means the endpoint is reachable by direct delivery and
+// needs no gateway. Loopback and default routes are not prefixes, so they never
+// match here.
+func connectedInterfaceFor(addr netip.Addr, prefixes []ifacePrefix) (int, bool) {
+	addr = addr.Unmap()
+	for _, candidate := range prefixes {
+		prefix := candidate.Prefix.Masked()
+		if !prefix.IsValid() || candidate.IfIndex <= 0 {
+			continue
+		}
+		if prefix.Addr().Is6() != addr.Is6() {
+			continue
+		}
+		if prefix.Contains(addr) {
+			return candidate.IfIndex, true
+		}
+	}
+	return 0, false
+}
+
+// localInterfacePrefixes lists the interface prefixes of this host. Failures are
+// not fatal: without the list the endpoint falls back to the underlay gateway,
+// which is what every non-local endpoint needs anyway.
+func localInterfacePrefixes() []ifacePrefix {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	prefixes := make([]ifacePrefix, 0, len(interfaces))
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addresses, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, address := range addresses {
+			network, ok := address.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(network.String())
+			if err != nil {
+				continue
+			}
+			prefixes = append(prefixes, ifacePrefix{IfIndex: iface.Index, Prefix: prefix})
+		}
+	}
+	return prefixes
 }
