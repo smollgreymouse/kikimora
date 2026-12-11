@@ -12761,3 +12761,18 @@ Ubuntu production readiness remain open.
   gateway; switching that combo is the next UI row.
 - Driver note: two combo boxes share the `Маршрут по умолчанию` prefix and only
   the list items of the active branch expose `Press`.
+
+## R8A: row 11 - a missing checkpoint blocked the default route (9f55b331) - 2026-12-11
+
+- Driving `Маршрут по умолчанию` from the UI needs the showing combo and the
+  item in its own filler; the drawer's combo carries the same name.
+- Managed mode comes from `kk start` (root) only: `managed_mode=false` refuses
+  every direct-to-owner `SetProfileDefault`.
+- `verifyStartupAllOffBypassAbsence` failed with ENOENT for a role without
+  `selected-routes.json`, so the first default-route change to such a role could
+  never succeed. Fixed in `9f55b331` (missing file = no entries; the kernel
+  snapshot still accounts every row) with a new test, plus a stronger existing
+  test that had only passed through that error.
+- The preference now commits but no route follows: the committed Leshy config
+  has no bypass zone, table 51890 keeps `unreachable default`, and plain traffic
+  still uses the LAN gateway. Next work item.
