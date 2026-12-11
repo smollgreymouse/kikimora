@@ -12748,3 +12748,16 @@ Ubuntu production readiness remain open.
   `RX 0 / dropped 223`, the TUN is held by the toad process and there is no UAPI
   socket for it, so incoming tunnel packets are dropped before the handshake can
   finish. Rows 10-14 stay unproven until that is fixed.
+
+## R8A: fixture preshared key fixed, the tunnel is green (509e29d) - 2026-12-11
+
+- The peer config never carried `preshared_key` while the payload does, so the
+  handshake completed on the wire and could not be decrypted. `509e29d` writes
+  the manifest key for peers A/B and for the selftest client.
+- With that, on the installed 1.5.0: selftest returns `peer-A`, the role reaches
+  `Ready (amneziawg2)`, publication reports `published: true` for `kk-role-a`,
+  and `curl --interface kk-role-a http://10.88.0.1:8080` answers `peer-A`.
+- The profile still defaults to `Напрямую`, so plain traffic keeps the LAN
+  gateway; switching that combo is the next UI row.
+- Driver note: two combo boxes share the `Маршрут по умолчанию` prefix and only
+  the list items of the active branch expose `Press`.
