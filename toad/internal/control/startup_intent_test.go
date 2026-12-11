@@ -210,16 +210,63 @@ func TestStartupAllOffAbsenceProofRejectsForeignRouteRow(t *testing.T) {
 	manager, fake := allOffStartupManager(t)
 	stateDir, _, _ := prepareAllOffHandoverJournal(t, manager, fake, "", false)
 	restoreAllOffHandoverState(t, manager, stateDir)
+	// Only a park row or a row that may be a selected-writer is ambiguous
+	// ownership; a bare foreign route is not a candidate and is skipped by
+	// the proof. The earlier body seeded a foreign row, so this test could
+	// only have passed because the missing checkpoint aborted the proof
+	// first (fixed in the same change).
 	prefix := netip.MustParsePrefix("203.0.113.214/32")
+	park := routing.SelectedParkIdentity{
+		Kind:     routing.SelectedParkUnreachable,
+		Table:    routing.ManagedSelectedRouteTable,
+		Protocol: selectedRouteProtocol,
+		Metric:   routing.ManagedParkMetric,
+	}
 	fake.mu.Lock()
 	fake.rows[prefix.String()] = []routing.SelectedKernelRow{{
-		Kind: routing.SelectedKernelForeign, Description: "unrelated owner occupies the all-off prefix",
+		Kind: routing.SelectedKernelPark, Park: park, Description: "unowned unreachable park",
 	}}
 	fake.mu.Unlock()
 	if err := manager.selectedRoutes.verifyStartupAllOffBypassAbsence(
 		context.Background(), []string{"one", "two"}, startupHandoverActivation, 1,
 	); err == nil {
 		t.Fatal("all-off startup accepted a foreign selected-route row")
+	}
+}
+
+func TestStartupAllOffAbsenceProofAcceptsRoleWithoutCheckpoint(t *testing.T) {
+	// A managed role that never owned a selected route has no
+	// selected-routes.json at all. Refusing that state made the first
+	// default-route change to such a role impossible: the core answered
+	// "found existing bypass route ownership: ... no such file or directory"
+	// while the role owned nothing.
+	manager, fake := allOffStartupManager(t)
+	stateDir, _, _ := prepareAllOffHandoverJournal(t, manager, fake, "", false)
+	restoreAllOffHandoverState(t, manager, stateDir)
+	if err := manager.selectedRoutes.verifyStartupAllOffBypassAbsence(
+		context.Background(), []string{"one", "two"}, startupHandoverActivation, 1,
+	); err != nil {
+		t.Fatalf("a role without a selected-route checkpoint was rejected: %v", err)
+	}
+
+	// The absent checkpoint must not hide live ownership: an unowned park row
+	// in the managed table still fails the proof.
+	prefix := netip.MustParsePrefix("203.0.113.215/32")
+	park := routing.SelectedParkIdentity{
+		Kind:     routing.SelectedParkUnreachable,
+		Table:    routing.ManagedSelectedRouteTable,
+		Protocol: selectedRouteProtocol,
+		Metric:   routing.ManagedParkMetric,
+	}
+	fake.mu.Lock()
+	fake.rows[prefix.String()] = []routing.SelectedKernelRow{{
+		Kind: routing.SelectedKernelPark, Park: park, Description: "unaccounted park next to a missing checkpoint",
+	}}
+	fake.mu.Unlock()
+	if err := manager.selectedRoutes.verifyStartupAllOffBypassAbsence(
+		context.Background(), []string{"one", "two"}, startupHandoverActivation, 1,
+	); err == nil {
+		t.Fatal("a missing checkpoint hid an unaccounted selected-route row")
 	}
 }
 

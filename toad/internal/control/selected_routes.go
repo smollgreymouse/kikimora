@@ -1483,6 +1483,16 @@ func (m *SelectedRouteManager) verifyStartupAllOffBypassAbsence(ctx context.Cont
 			return fmt.Errorf("role %q has no selected-route checkpoint path", role)
 		}
 		checkpoint, err := routing.ReadSelectedRoutesCheckpoint(filepath.Join(dir, "selected-routes.json"))
+		if errors.Is(err, fs.ErrNotExist) {
+			// A managed role that never owned a selected route has no
+			// checkpoint yet: nothing it owns can linger as synthetic bypass
+			// ownership, and it contributes no entries to account for. The
+			// kernel snapshot below still has to account for every row it
+			// finds, so a missing file never hides live ownership. This is
+			// the same rule drainEmptySelectedCheckpoints applies when it
+			// removes an emptied checkpoint ("missing files are fine").
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("read the all-off bypass checkpoint for %q: %w", role, err)
 		}
