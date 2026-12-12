@@ -486,6 +486,17 @@ REMOVE_ROLE = "Удалить роль…"
 CONFIRM_REMOVE = "Удалить"
 CANCEL_REMOVE = "Отмена"
 REMOVE_DIALOG = "Удалить роль"
+PROFILE_COMBO = "Профиль"
+CREATE_PROFILE = "Создать профиль"
+PROFILE_NAME_FIELD = "Название профиля"
+PROFILE_CREATE_SUBMIT = "Создать"
+PROFILE_SETTINGS_COMBO = "Профиль для настроек"
+PROFILE_DEFAULT_COMBO = "Маршрут по умолчанию для профиля "
+RENAME_PROFILE = "Переименовать"
+RENAME_DIALOG = "Переименовать профиль"
+DELETE_PROFILE = "Удалить"
+DELETE_DIALOG = "Удалить профиль"
+CONFIRM_DELETE_PROFILE = "Удалить"
 CLOSE_DRAWER = "Закрыть"
 YDOTOOL_SOCKET = os.environ.get("JOURNEY_YDOTOOL_SOCKET", "/tmp/.ydotool_socket")
 TOOL_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -597,6 +608,86 @@ def wait_role_gone(app, role, timeout):
         lambda: not [n for n in named_nodes(app, role) if is_showing(n)], timeout)
 
 
+def type_into_field(field, value, what):
+    """Focus a text field, select all of its content and type the value."""
+    try:
+        action = field.queryAction()
+        focus = [i for i in range(action.nActions) if action.getName(i) == "SetFocus"]
+        if not focus:
+            raise IndexError("no SetFocus action")
+        action.doAction(focus[0])
+    except Exception as error:
+        raise RuntimeError("%s cannot take focus: %s" % (what, error))
+    time.sleep(0.3)
+    # Ctrl+A, then the value: the field keeps whatever a previous dialog left.
+    ydotool("key", "29:1", "30:1", "30:0", "29:0")
+    ydotool("type", value)
+    time.sleep(0.5)
+    typed = node_text(field)
+    if typed != value:
+        raise RuntimeError("%s reads %r, typed %r" % (what, typed, value))
+
+
+def select_combo_item(combo, option, step):
+    """Open a combo and press one option in its own filler.
+
+    The tree keeps a shadow copy of every option from an inactive branch that
+    carries no action, and the live item need not be SHOWING: the live one is
+    the pressable item in the combo's own filler (or next to it), never a bare
+    node elsewhere.
+    """
+    invoke_action(combo, "click")
+    items = wait_until(
+        lambda: [n for n in named_nodes(combo.parent, option, "list item") if pressable(n)]
+        or [n for n in named_nodes(combo.parent.parent, option, "list item") if pressable(n)],
+        10.0)
+    if not items:
+        raise RuntimeError("the open combo offers no pressable %r item; tree: %s"
+                           % (option, dump_tree(combo, step)))
+    invoke_action(items[0], "click")
+
+
+def showing_combo(app, name, step):
+    """The one combo of this name that is on screen."""
+    combos = wait_until(
+        lambda: [n for n in named_nodes(app, name, "combo box") if is_showing(n)], 10.0)
+    if not combos:
+        raise RuntimeError("no showing %r combo; tree: %s" % (name, dump_tree(app, step)))
+    return combos[0]
+
+
+def drawer_combo(app, name):
+    """A combo of the open drawer, on screen or in its scrolled-out content.
+
+    The drawer keeps sections that do not report SHOWING, and their actions
+    are live; the tree also keeps a stale copy of a closed drawer's combos,
+    so only the one whose parent is the drawer panel counts.
+    """
+    combos = [n for n in named_nodes(app, name, "combo box")
+              if n.parent is not None and n.parent.getRoleName() == "panel"]
+    showing = [n for n in combos if is_showing(n)]
+    if not showing and not combos:
+        raise RuntimeError("the drawer exposes no %r combo" % name)
+    return (showing or combos)[0]
+
+
+def refused_by_core(app, seconds=15.0):
+    """The core's own refusal: an alert whose detail follows an em dash."""
+    return wait_until(lambda: [text for text in alert_texts(app) if "\u2014" in text], seconds)
+
+
+def check_nodes(app, name):
+    """The showing check boxes of this name (a role option in a list)."""
+    result = []
+    for node in named_nodes(app, name):
+        try:
+            if "check" in node.getRoleName() and is_showing(node):
+                result.append(node)
+        except Exception:
+            continue
+    return result
+
+
 def profile_step_import(app, window, role, payload_path):
     """Rows 7-8: add a tunnel from a payload through the drawer."""
     if not os.path.isfile(payload_path):
@@ -612,23 +703,7 @@ def profile_step_import(app, window, role, payload_path):
     fields = wait_until(lambda: named_nodes(app, ROLE_NAME_FIELD), 10.0)
     if not fields:
         raise RuntimeError("the drawer did not expose %r" % ROLE_NAME_FIELD)
-    name_field = fields[0]
-    try:
-        action = name_field.queryAction()
-        focus = [i for i in range(action.nActions) if action.getName(i) == "SetFocus"]
-        if not focus:
-            raise IndexError("no SetFocus action")
-        action.doAction(focus[0])
-    except Exception as error:
-        raise RuntimeError("the role name field cannot take focus: %s" % error)
-    time.sleep(0.3)
-    # Ctrl+A, then the name: the field keeps whatever a previous drawer left.
-    ydotool("key", "29:1", "30:1", "30:0", "29:0")
-    ydotool("type", role)
-    time.sleep(0.5)
-    typed = node_text(name_field)
-    if typed != role:
-        raise RuntimeError("the role name field reads %r, typed %r" % (typed, role))
+    type_into_field(fields[0], role, "the role name field")
 
     # The payload is too long to type: the drawer's own paste button reads the
     # Wayland clipboard, so the clipboard owner must outlive the press.
@@ -752,42 +827,186 @@ def profile_step_role_remove(app, window, role):
                        % (role, alerts, reason or "nothing", tree))
 
 
-def profile_step_default(app, window, target):
-    """Row 11: pick a default route in the showing combo.
+def profile_step_default(app, window, target, combo_name=DEFAULT_ROUTE_COMBO):
+    """Pick a default route in the showing combo.
 
     Two combos carry the same name - the main page's and the drawer's - and
     only the showing one is live, so the item is pressed in that combo's own
     filler.
     """
     option = DIRECT_OPTION if target == "direct" else target
-    combos = [n for n in named_nodes(app, DEFAULT_ROUTE_COMBO, "combo box") if is_showing(n)]
-    if not combos:
-        raise RuntimeError("no showing %r combo; tree: %s"
-                           % (DEFAULT_ROUTE_COMBO, dump_tree(window, "default")))
     # The role detail drawer covers the main page; its combo is not live.
     close_role_drawer(app)
-    combos = wait_until(
-        lambda: [n for n in named_nodes(app, DEFAULT_ROUTE_COMBO, "combo box")
-                 if is_showing(n)], 10.0)
-    if not combos:
-        raise RuntimeError("no showing %r combo after closing the drawer; tree: %s"
-                           % (DEFAULT_ROUTE_COMBO, dump_tree(window, "default")))
-    combo = combos[0]
-    invoke_action(combo, "click")
-    # The tree keeps a shadow copy of every option from an inactive branch
-    # that carries no action, and the live item need not be SHOWING: the
-    # live one is the pressable item in the combo's own filler (or next to
-    # it), never a bare node elsewhere.
-    items = wait_until(
-        lambda: [n for n in named_nodes(combo.parent, option, "list item")
-                 if pressable(n)]
-        or [n for n in named_nodes(combo.parent.parent, option, "list item")
-            if pressable(n)], 10.0)
-    if not items:
-        raise RuntimeError("the open combo offers no pressable %r item" % option)
-    invoke_action(items[0], "click")
-    log_step("profile-default", True, "selected %r in %r"
-             % (option, DEFAULT_ROUTE_COMBO))
+    select_combo_item(showing_combo(app, combo_name, "default"), option, "default")
+    log_step("profile-default", True, "selected %r in %r" % (option, combo_name))
+
+
+def profile_step_create_profile(app, window, name, roles):
+    """Row 12: create a profile from the roles checked in its dialog."""
+    if press_named(window, CREATE_PROFILE) is None:
+        raise RuntimeError("no %r button on the main page; tree: %s"
+                           % (CREATE_PROFILE, dump_tree(window, "profile-create")))
+    fields = wait_until(
+        lambda: [n for n in named_nodes(app, PROFILE_NAME_FIELD) if is_showing(n)
+                 and "text" in n.getRoleName()], 10.0)
+    if not fields:
+        raise RuntimeError("the profile dialog did not expose %r" % PROFILE_NAME_FIELD)
+    type_into_field(fields[0], name, "the profile name field")
+    for role in roles:
+        boxes = check_nodes(app, role)
+        if not boxes:
+            raise RuntimeError("the profile dialog offers no role %r; tree: %s"
+                               % (role, dump_tree(window, "profile-create")))
+    for role in roles:
+        for box in check_nodes(app, role):
+            if not box.getState().contains(pyatspi.STATE_CHECKED):
+                # A check row carries its own press action; its generic
+                # "toggle" would only flip the state it reports.
+                invoke_action(box, "click")
+    checked = wait_until(
+        lambda: all(b.getState().contains(pyatspi.STATE_CHECKED)
+                    for role in roles for b in check_nodes(app, role)), 5.0)
+    if not checked:
+        raise RuntimeError("the profile dialog did not check %s; tree: %s"
+                           % (roles, dump_tree(window, "profile-create")))
+    submit = [n for n in named_nodes(app, PROFILE_CREATE_SUBMIT, BUTTON_ROLES)
+              if is_showing(n)]
+    if not submit:
+        raise RuntimeError("no %r button in the profile dialog" % PROFILE_CREATE_SUBMIT)
+    invoke_action(submit[0], "click")
+    if refused_by_core(app):
+        raise RuntimeError("profile %r was refused; alerts: %s; tree: %s"
+                           % (name, alert_texts(app), dump_tree(window, "profile-create")))
+    # The tunnel drawer keeps its own "Создать" (the OpenConnect form), so
+    # the dialog is gone when its name field is.
+    closed = wait_until(
+        lambda: not [n for n in named_nodes(app, PROFILE_NAME_FIELD)
+                     if is_showing(n) and "text" in n.getRoleName()], 15.0)
+    if not closed:
+        raise RuntimeError("the profile dialog stayed open for %r; alerts: %s; tree: %s"
+                           % (name, alert_texts(app), dump_tree(window, "profile-create")))
+    log_step("profile-create", True, "profile %r created with roles %s" % (name, roles))
+
+
+def profile_step_switch(app, window, name):
+    """Row 14: switch the active profile in one combo action."""
+    close_role_drawer(app)
+    select_combo_item(showing_combo(app, PROFILE_COMBO, "profile-switch"),
+                      name, "profile-switch")
+    if refused_by_core(app):
+        raise RuntimeError("the switch to %r was refused; alerts: %s" % (name, alert_texts(app)))
+    log_step("profile-switch", True, "selected profile %r in %r" % (name, PROFILE_COMBO))
+
+
+def profile_step_profile_default(app, window, profile, target):
+    """Row 13: store a profile's default preference from the profile drawer.
+
+    The drawer serves every profile, active or not: its settings combo picks
+    the profile, and the drawer's own default-route combo carries that
+    profile's name.
+    """
+    option = DIRECT_OPTION if target == "direct" else target
+    open_profile_drawer(app, window, "profile-profile-default")
+    select_drawer_profile(app, profile, "profile-profile-default")
+    select_combo_item(
+        drawer_combo(app, PROFILE_DEFAULT_COMBO + profile), option, "profile-profile-default")
+    if refused_by_core(app):
+        raise RuntimeError("the default %r for profile %r was refused; alerts: %s"
+                           % (option, profile, alert_texts(app)))
+    log_step("profile-profile-default", True,
+             "selected %r for profile %r in the drawer" % (option, profile))
+
+
+def open_profile_drawer(app, window, step):
+    """Open the profile drawer: the one with the settings combo on top."""
+    if named_nodes(app, PROFILE_SETTINGS_COMBO):
+        return
+    # A role detail drawer covers the page and has no settings combo.
+    close_role_drawer(app)
+    if press_named(window, ADD_TUNNEL) is None:
+        raise RuntimeError("the %r control has no press action; %s"
+                           % (ADD_TUNNEL, describe_named(window, PROFILE_SETTINGS_COMBO)))
+    if not wait_until(lambda: named_nodes(app, PROFILE_SETTINGS_COMBO), 10.0):
+        raise RuntimeError("the profile drawer did not open; tree: %s"
+                           % dump_tree(window, step))
+
+
+def select_drawer_profile(app, profile, step):
+    """Pick a profile, active or not, in the drawer's settings combo."""
+    select_combo_item(showing_combo(app, PROFILE_SETTINGS_COMBO, step), profile, step)
+    time.sleep(1.0)
+
+
+def dialog_named(app, title):
+    return [n for n in named_nodes(app, title, "dialog") if is_showing(n)]
+
+
+def press_in_dialog(app, dialog, name):
+    """Press the one button of this name that belongs to the open dialog."""
+    for node in walk_all(dialog):
+        try:
+            if node.getRoleName() in BUTTON_ROLES and node.name == name and pressable(node):
+                invoke_action(node, "click")
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def profile_step_rename_profile(app, window, profile, new_name):
+    """Row 18: rename a profile through the drawer's lifecycle controls."""
+    open_profile_drawer(app, window, "profile-rename")
+    select_drawer_profile(app, profile, "profile-rename")
+    renamed = [n for n in named_nodes(app, RENAME_PROFILE, BUTTON_ROLES)
+               if n.parent is not None and n.parent.getRoleName() == "panel"]
+    if not renamed or not pressable(renamed[0]):
+        raise RuntimeError("the profile drawer offers no %r for %r; tree: %s"
+                           % (RENAME_PROFILE, profile, dump_tree(window, "profile-rename")))
+    invoke_action(renamed[0], "click")
+    dialog = wait_until(lambda: dialog_named(app, RENAME_DIALOG), 8.0)
+    if not dialog:
+        raise RuntimeError("the rename dialog of %r did not open; tree: %s"
+                           % (profile, dump_tree(window, "profile-rename")))
+    fields = [n for n in walk_all(dialog[0])
+              if n.getRoleName() in ("text", "entry") and is_showing(n)]
+    if not fields:
+        raise RuntimeError("the rename dialog of %r exposes no name field" % profile)
+    type_into_field(fields[0], new_name, "the profile rename field")
+    if not press_in_dialog(app, dialog[0], RENAME_PROFILE):
+        raise RuntimeError("the rename dialog of %r has no %r" % (profile, RENAME_PROFILE))
+    if refused_by_core(app):
+        raise RuntimeError("renaming %r to %r was refused; alerts: %s"
+                           % (profile, new_name, alert_texts(app)))
+    closed = wait_until(lambda: not dialog_named(app, RENAME_DIALOG), 15.0)
+    if not closed:
+        raise RuntimeError("the rename dialog of %r stayed open; tree: %s"
+                           % (profile, dump_tree(window, "profile-rename")))
+    log_step("profile-rename", True, "profile %r renamed to %r" % (profile, new_name))
+
+
+def profile_step_remove_profile(app, window, profile):
+    """Row 18: delete an inactive profile through the drawer."""
+    open_profile_drawer(app, window, "profile-remove")
+    select_drawer_profile(app, profile, "profile-remove")
+    deletes = [n for n in named_nodes(app, DELETE_PROFILE, BUTTON_ROLES)
+               if n.parent is not None and n.parent.getRoleName() == "panel"]
+    if not deletes or not pressable(deletes[0]):
+        raise RuntimeError("the profile drawer offers no %r for %r; tree: %s"
+                           % (DELETE_PROFILE, profile, dump_tree(window, "profile-remove")))
+    invoke_action(deletes[0], "click")
+    dialog = wait_until(lambda: dialog_named(app, DELETE_DIALOG), 8.0)
+    if not dialog:
+        raise RuntimeError("the delete dialog of %r did not open; tree: %s"
+                           % (profile, dump_tree(window, "profile-remove")))
+    if not press_in_dialog(app, dialog[0], CONFIRM_DELETE_PROFILE):
+        raise RuntimeError("the delete dialog of %r has no %r" % (profile, CONFIRM_DELETE_PROFILE))
+    if refused_by_core(app):
+        raise RuntimeError("removing %r was refused; alerts: %s" % (profile, alert_texts(app)))
+    closed = wait_until(lambda: not dialog_named(app, DELETE_DIALOG), 15.0)
+    if not closed:
+        raise RuntimeError("the delete dialog of %r stayed open; tree: %s"
+                           % (profile, dump_tree(window, "profile-remove")))
+    log_step("profile-remove", True, "profile %r removed through the drawer" % profile)
 
 
 def run_profile_step(step):
@@ -817,6 +1036,30 @@ def run_profile_step(step):
         if not rest:
             raise RuntimeError("role-remove needs <role>")
         profile_step_role_remove(app, window, rest)
+    elif kind == "profile-create":
+        name, _, roles = rest.partition(":")
+        roles = [role for role in roles.split(",") if role]
+        if not name or not roles:
+            raise RuntimeError("profile-create needs <name>:<role>[,<role>...]")
+        profile_step_create_profile(app, window, name, roles)
+    elif kind == "profile-switch":
+        if not rest:
+            raise RuntimeError("profile-switch needs <profile>")
+        profile_step_switch(app, window, rest)
+    elif kind == "profile-default":
+        profile, _, target = rest.partition(":")
+        if not profile or not target:
+            raise RuntimeError("profile-default needs <profile>:<target>")
+        profile_step_profile_default(app, window, profile, target)
+    elif kind == "profile-rename":
+        profile, _, new_name = rest.partition(":")
+        if not profile or not new_name:
+            raise RuntimeError("profile-rename needs <profile>:<new-name>")
+        profile_step_rename_profile(app, window, profile, new_name)
+    elif kind == "profile-remove":
+        if not rest:
+            raise RuntimeError("profile-remove needs <profile>")
+        profile_step_remove_profile(app, window, rest)
     else:
         raise RuntimeError("unknown profile step %r" % kind)
 
