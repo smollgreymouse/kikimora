@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -193,7 +194,9 @@ func (m *Manager) retireManagedRoleWithProofMode(ctx context.Context, name strin
 		m.policyMu.Unlock()
 		return false, nil
 	}
-	if err := m.reprovePolicyAuthorityLocked(ctx); err != nil {
+	// Leshy was just restarted on the retirement permit for these exact
+	// bytes; the source-policy proof does not repeat that restart.
+	if err := m.reprovePolicyAuthorityLoadedLocked(ctx, m.takeRetirementReloadSHA256()); err != nil {
 		m.policyMu.Unlock()
 		return false, m.failManagedRoleRetirement(name, retirement.OperationID,
 			fmt.Errorf("retired role %q, but source-policy proof remains incomplete: %w", name, err))
@@ -527,8 +530,73 @@ func (m *Manager) finishManagedRoleRetirementLockedMode(
 	if deferLeshyReload {
 		return nil
 	}
-	if err := m.reloadLeshy(ctx); err != nil {
+	if err := m.reloadLeshyForManagedRoleRetirement(ctx); err != nil {
 		return fmt.Errorf("reload Leshy after role retirement: %w", err)
+	}
+	return nil
+}
+
+// takeRetirementReloadSHA256 hands the digest of the configuration bytes that
+// the last permitted retirement reload loaded to the proof that follows it.
+func (m *Manager) takeRetirementReloadSHA256() *[sha256.Size]byte {
+	m.leshyStartupMu.Lock()
+	defer m.leshyStartupMu.Unlock()
+	loaded := m.retirementReloadSHA256
+	m.retirementReloadSHA256 = nil
+	return loaded
+}
+
+// reloadLeshyForManagedRoleRetirement restarts Leshy for a live managed role
+// removal on the retirement permit. The removal fences route authority, so
+// the ordinary reload met a closed startup gate (R8A, W6.7 row 17, traced on
+// the lab VM 2026-12-12: "permit-absent" until systemd gave up). The removal
+// then stopped at resources_clean with the TOML already gone, stayed pending
+// until the next core start, and refused every further removal meanwhile.
+func (m *Manager) reloadLeshyForManagedRoleRetirement(ctx context.Context) error {
+	// A hook without a service observer is a pure stub: nothing models the
+	// unit, so there is nothing to permit. With an observer the test models
+	// the service, and the hook only stands in for the restart.
+	if m.reloadHook != nil && m.startupLeshyObserver() == nil {
+		return m.reloadHook(ctx)
+	}
+	mode := retirementReloadLive
+	if m.reloadHook != nil {
+		mode = retirementReloadInjected
+	}
+	permit, err := m.prepareManagedRoleRetirementReloadPermit(ctx, mode)
+	if err != nil {
+		return err
+	}
+	defer m.revokeLeshyReloadPermit(permit.attemptID)
+	m.leshyStartupMu.Lock()
+	if m.leshyReloadPermit != nil && time.Now().Before(m.leshyReloadPermit.expiresAt) {
+		m.leshyStartupMu.Unlock()
+		return fmt.Errorf("another Leshy startup permit is still active")
+	}
+	m.leshyReloadPermit = permit
+	m.leshyStartupMu.Unlock()
+	if m.reloadHook != nil {
+		// The hook stands in for the restart only: the permit is published
+		// first, so a test hook meets the same gate the real ExecStartPre
+		// helper does. The service itself is the test's to describe.
+		if err := m.reloadHook(ctx); err != nil {
+			return err
+		}
+	} else if err := config.ReloadLeshy(ctx); err != nil {
+		return err
+	} else if err := m.verifyLeshyReload(permit); err != nil {
+		return err
+	}
+	if err := m.validateManagedRoleRetirementReloadPermit(ctx, permit); err != nil {
+		return err
+	}
+	// A pure stub says nothing about the service, so only a permitted reload
+	// proves which bytes Leshy runs.
+	if m.startupLeshyObserver() != nil || m.reloadHook == nil {
+		digest := permit.configSHA256
+		m.leshyStartupMu.Lock()
+		m.retirementReloadSHA256 = &digest
+		m.leshyStartupMu.Unlock()
 	}
 	return nil
 }

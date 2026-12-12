@@ -68,6 +68,19 @@ func (m *Manager) leshyPolicyFingerprintLocked() ([sha256.Size]byte, error) {
 // ResumeManagedRoleRetirements performs the destructive metadata cleanup early
 // in startup, but retains each resources_clean tombstone until Leshy has
 // confirmed the final policy and desired/default state has been restored.
+// retirementReloadMode says which Leshy restart a retirement permit covers.
+type retirementReloadMode int
+
+const (
+	// retirementReloadInjected: a test hook stands in for the restart.
+	retirementReloadInjected retirementReloadMode = iota
+	// retirementReloadStartup: the queued start job of a core that is
+	// still starting binds the permit through the authenticated peer.
+	retirementReloadStartup
+	// retirementReloadLive: a running core restarts Leshy itself.
+	retirementReloadLive
+)
+
 func (m *Manager) FinalizeManagedRoleRetirements(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -98,7 +111,11 @@ func (m *Manager) FinalizeManagedRoleRetirements(ctx context.Context) error {
 		}
 	}
 
-	permit, err := m.prepareManagedRoleRetirementReloadPermit(ctx, reloadHook == nil)
+	mode := retirementReloadStartup
+	if reloadHook != nil {
+		mode = retirementReloadInjected
+	}
+	permit, err := m.prepareManagedRoleRetirementReloadPermit(ctx, mode)
 	if err != nil {
 		return fmt.Errorf("prepare the final managed-role Leshy proof: %w", err)
 	}
@@ -182,10 +199,11 @@ func (m *Manager) FinalizeManagedRoleRetirements(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) prepareManagedRoleRetirementReloadPermit(ctx context.Context, startupGate bool) (*leshyReloadPermit, error) {
+func (m *Manager) prepareManagedRoleRetirementReloadPermit(ctx context.Context, mode retirementReloadMode) (*leshyReloadPermit, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	startupGate := mode == retirementReloadStartup
 	if startupGate {
 		snapshot := m.Snapshot()
 		if snapshot.StartupReady || !snapshot.ManagedMode || snapshot.RouteAuthorityReady {
@@ -284,7 +302,10 @@ func (m *Manager) prepareManagedRoleRetirementReloadPermit(ctx context.Context, 
 	var binaryIdentity startupFileIdentity
 	oldInvocationID, expectedJobID := "", ""
 	bindInvocationOnPeer := false
-	if startupGate {
+	// A real restart, or a test that models the service through an observer,
+	// is verified against the exact files and the exact service, whether the
+	// core is starting or running.
+	if mode != retirementReloadInjected || m.startupLeshyObserver() != nil {
 		currentIdentity, err = m.readStartupFileIdentity(configPath)
 		if err != nil || currentIdentity.SHA256 != configSHA256 {
 			if err != nil {
@@ -294,7 +315,7 @@ func (m *Manager) prepareManagedRoleRetirementReloadPermit(ctx context.Context, 
 		}
 		service, err = m.readStartupLeshyServiceIdentity()
 		if err != nil {
-			return nil, fmt.Errorf("read Leshy service before retirement startup permit: %w", err)
+			return nil, fmt.Errorf("read Leshy service before retirement permit: %w", err)
 		}
 		if service.BinaryPath == "" || service.ConfigPath != configPath {
 			return nil, fmt.Errorf("Leshy service identity does not match the final retirement config")
@@ -302,6 +323,19 @@ func (m *Manager) prepareManagedRoleRetirementReloadPermit(ctx context.Context, 
 		if err := validateStartupLeshyExecStart(service, nil); err != nil {
 			return nil, err
 		}
+		binaryIdentity, err = m.readStartupFileIdentity(service.BinaryPath)
+		if err != nil {
+			return nil, fmt.Errorf("identify Leshy executable for retirement permit: %w", err)
+		}
+	}
+	if mode == retirementReloadLive && service.InvocationID == "" {
+		return nil, fmt.Errorf("running Leshy service has no invocation identity")
+	}
+	if mode != retirementReloadStartup {
+		// The restart must create a new invocation of the running service.
+		oldInvocationID = service.InvocationID
+	}
+	if startupGate {
 		jobID, jobType, jobActive, jobErr := m.readStartupLeshyUnitJob()
 		if jobErr != nil {
 			return nil, fmt.Errorf("read queued Leshy job for retirement startup permit: %w", jobErr)
@@ -309,10 +343,6 @@ func (m *Manager) prepareManagedRoleRetirementReloadPermit(ctx context.Context, 
 		oldInvocationID, expectedJobID, bindInvocationOnPeer, err = startupRecoveryPermitIdentity(service, jobID, jobType, jobActive)
 		if err != nil {
 			return nil, fmt.Errorf("classify Leshy startup state for retirement permit: %w", err)
-		}
-		binaryIdentity, err = m.readStartupFileIdentity(service.BinaryPath)
-		if err != nil {
-			return nil, fmt.Errorf("identify Leshy executable for retirement permit: %w", err)
 		}
 	}
 	attemptID, err := NewProfileSwitchID()

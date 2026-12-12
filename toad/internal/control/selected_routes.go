@@ -2628,6 +2628,14 @@ func (m *Manager) ReprovePolicyAuthority(ctx context.Context) error {
 // caller holds policyMu, so a managed lifecycle operation can verify source
 // policy and desired/default state before releasing its durable fence.
 func (m *Manager) reprovePolicyAuthorityLocked(ctx context.Context) error {
+	return m.reprovePolicyAuthorityLoadedLocked(ctx, nil)
+}
+
+// reprovePolicyAuthorityLoadedLocked reapplies and proves the source policy.
+// When Leshy was just restarted on a permit for exactly these configuration
+// bytes, the restart is not repeated: the running service already carries
+// them. The caller holds policyMu.
+func (m *Manager) reprovePolicyAuthorityLoadedLocked(ctx context.Context, loadedSHA256 *[sha256.Size]byte) error {
 	m.mu.Lock()
 	profileCommitUnresolved := m.profileCompositionNeedsRestart
 	m.mu.Unlock()
@@ -2649,8 +2657,10 @@ func (m *Manager) reprovePolicyAuthorityLocked(ctx context.Context) error {
 	if err := m.regenerateLeshyConfigPolicyLocked(); err != nil {
 		return fmt.Errorf("reprove policy authority: %w", err)
 	}
-	if err := m.reloadLeshy(ctx); err != nil {
-		return fmt.Errorf("reprove policy authority: %w", err)
+	if !m.leshyRunsConfigBytesLocked(loadedSHA256) {
+		if err := m.reloadLeshy(ctx); err != nil {
+			return fmt.Errorf("reprove policy authority: %w", err)
+		}
 	}
 	m.mu.Lock()
 	owners := make([]string, 0, len(m.bypassRecoveryOwners))
@@ -2674,6 +2684,16 @@ func (m *Manager) reprovePolicyAuthorityLocked(ctx context.Context) error {
 	// domains require their own recovery or a startup reconstruction.
 	m.clearPolicyAuthorityDomainAfterProofLocked(policyAuthoritySourcePolicy)
 	return nil
+}
+
+// leshyRunsConfigBytesLocked reports whether Leshy was restarted on exactly
+// the bytes of the generated configuration. The caller holds policyMu.
+func (m *Manager) leshyRunsConfigBytesLocked(loadedSHA256 *[sha256.Size]byte) bool {
+	if loadedSHA256 == nil {
+		return false
+	}
+	current, err := fileSHA256(m.leshyConfigFile())
+	return err == nil && current == *loadedSHA256
 }
 
 // modeTransitionNameLocked reports the transition journal phase for

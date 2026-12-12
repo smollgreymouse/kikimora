@@ -4,6 +4,7 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -406,6 +407,10 @@ type Manager struct {
 	// router. It never changes public route authority.
 	leshyStartupMu                  sync.Mutex
 	leshyReloadPermit               *leshyReloadPermit
+	// retirementReloadSHA256 is the configuration digest a permitted live
+	// retirement reload loaded; the source-policy proof right after it reads
+	// it instead of repeating the restart. Guarded by leshyStartupMu.
+	retirementReloadSHA256          *[sha256.Size]byte
 	verifiedLeshyStartupPolicyProof *verifiedLeshyStartupPolicyProof
 	leshyStartupObserver            StartupLeshyObserver
 	leshyStartupTraceMu             sync.Mutex
