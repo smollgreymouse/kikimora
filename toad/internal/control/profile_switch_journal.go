@@ -1279,6 +1279,37 @@ func persistedDesiredStatesEqual(left, right PersistedDesiredState) bool {
 	return true
 }
 
+// allOffDurableDesiredReconciled repairs a durable desired state that lacks
+// roles a startup promotion added after it was written. The all-off drain
+// still holds for them when every role the durable state names matches the
+// in-memory one and every extra in-memory role is disabled; the repaired
+// state is the in-memory one. A core that once promoted a staged add without
+// this entry could not start again at all (R8A, W6.7 row 12, 2026-12-12).
+func allOffDurableDesiredReconciled(durable, desired PersistedDesiredState) (PersistedDesiredState, bool) {
+	repaired := clonePersistedDesiredState(desired)
+	if repaired.ActiveProfile == "" {
+		repaired.ActiveProfile = "default"
+	}
+	durableProfile := durable.ActiveProfile
+	if durableProfile == "" {
+		durableProfile = "default"
+	}
+	if durableProfile != repaired.ActiveProfile {
+		return durable, false
+	}
+	for role, enabled := range durable.Roles {
+		if desired.Roles[role] != enabled {
+			return durable, false
+		}
+	}
+	for role, enabled := range desired.Roles {
+		if _, present := durable.Roles[role]; !present && enabled {
+			return durable, false
+		}
+	}
+	return repaired, true
+}
+
 // validateProfileSwitchIdentity verifies the journal against the state that is
 // actually on disk: both profiles must exist in the composition, and every
 // non-direct default must name a loaded role that belongs to its profile.

@@ -1012,8 +1012,21 @@ func (m *Manager) prepareLeshyAllOffReloadPermit(ctx context.Context, startupOnl
 		return nil, fmt.Errorf("load durable desired state for the all-off startup permit: %w", err)
 	}
 	durableDesired = clonePersistedDesiredState(durableDesired)
-	if !desiredStateAllOff(durableDesired) || !persistedDesiredStatesEqual(durableDesired, desired) {
+	if !desiredStateAllOff(durableDesired) || !desiredStateAllOff(desired) {
 		return nil, fmt.Errorf("durable desired state does not match the in-memory all-off policy")
+	}
+	if !persistedDesiredStatesEqual(durableDesired, desired) {
+		// A role promoted by an earlier start may be missing from the durable
+		// state. Disabled as every all-off role must be, it does not weaken
+		// the drain: the durable state is completed with it.
+		repaired, ok := allOffDurableDesiredReconciled(durableDesired, desired)
+		if !ok {
+			return nil, fmt.Errorf("durable desired state does not match the in-memory all-off policy")
+		}
+		if err := store.Save(ctx, repaired); err != nil {
+			return nil, fmt.Errorf("complete the durable desired state for the all-off startup permit: %w", err)
+		}
+		durableDesired = repaired
 	}
 	configuredOwner, err := config.ReadBypassModeStrict(m.bypassPath())
 	if err != nil {
