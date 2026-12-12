@@ -378,7 +378,9 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
     [[ "$(profiles_field "$PROFILES_ROLE" "r.get(\"desired_enabled\")")" == "False" ]] || fail "profiles: an imported role is desired before CONNECT"
     [[ "$(profiles_field "$PROFILES_ROLE" "(r.get(\"configured\") or {}).get(\"awg\", {}).get(\"allowed_ips\")")" == "['0.0.0.0/0']" ]] \
         || fail "profiles: the imported role does not carry the payload's AllowedIPs"
-    PROFILES_BASE_RESTARTS="$(systemctl show kikimora-core -p NRestarts --value)"
+    # The systemd invocation changes on every start, automatic or manual;
+    # NRestarts counts automatic ones only.
+    PROFILES_BASE_INVOCATION="$(systemctl show kikimora-core -p InvocationID --value)"
     # The UI reconnects to the restarted core on its own; give it a moment.
     sleep 8
 
@@ -447,8 +449,10 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
     # (the Leshy reload and the marker rewrite) are replayed by the next core
     # start. One controlled start completes them.
     profiles_note "retirement reached resources_clean; one controlled core start finalizes it"
-    profiles_check "no core restart happened during rows 8-18" \
-        bash -c '[[ "$(systemctl show kikimora-core -p NRestarts --value)" == "$PROFILES_BASE_RESTARTS" ]]'
+    local invocation_after
+    invocation_after="$(systemctl show kikimora-core -p InvocationID --value)"
+    profiles_note "core invocation before rows 8-18: $PROFILES_BASE_INVOCATION, after: $invocation_after"
+    profiles_check "no core restart happened during rows 8-18" test "$invocation_after" = "$PROFILES_BASE_INVOCATION"
     systemctl restart kikimora-core.service
     for _ in $(seq 1 60); do
         kk status --json 2>/dev/null | grep -q '"startup_ready":true' && break
