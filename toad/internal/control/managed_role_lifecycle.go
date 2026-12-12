@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -336,6 +337,17 @@ func (m *Manager) commitStagedManagedRoleAddsAfterLifecycleReplay(stateDir strin
 	}
 	for role := range roleZones {
 		m.SetManagedSelectedRole(role, true)
+	}
+	// The same contract as a live add: a promoted role joins the durable
+	// desired state, explicitly false. The all-off drain replayed after this
+	// promotion compares the in-memory desired set with the durable one, and
+	// a role missing from the latter made the core refuse to start (R8A,
+	// W6.7 row 12 after a DISCONNECT, 2026-12-12).
+	m.mu.Lock()
+	desired := m.desiredStateLocked()
+	m.mu.Unlock()
+	if err := m.saveDesiredSnapshot(context.Background(), desired); err != nil {
+		return fmt.Errorf("persist the promoted roles in the desired state: %w", err)
 	}
 	m.mu.Lock()
 	m.startupCommitted = state

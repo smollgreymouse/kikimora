@@ -405,8 +405,8 @@ type Manager struct {
 	// leshyReloadPermit is a private, one-attempt exception for the strict
 	// Leshy ExecStartPre gate while a journaled owner handover reloads the
 	// router. It never changes public route authority.
-	leshyStartupMu                  sync.Mutex
-	leshyReloadPermit               *leshyReloadPermit
+	leshyStartupMu    sync.Mutex
+	leshyReloadPermit *leshyReloadPermit
 	// retirementReloadSHA256 is the configuration digest a permitted live
 	// retirement reload loaded; the source-policy proof right after it reads
 	// it instead of repeating the restart. Guarded by leshyStartupMu.
