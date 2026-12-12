@@ -17,6 +17,11 @@ Item {
     Accessible.name: root.label
     Accessible.checkable: true
     Accessible.checked: root.checked
+    // The row is its own accessible control: an assistive tool presses it as a
+    // user clicks the MouseArea. Without this action the checkable interface
+    // only flips the state it reports, and the value never moves (R8A, W6.7
+    // row 12, 2026-12-12).
+    Accessible.onPressAction: root.toggled(!root.checked)
 
     RowLayout {
         anchors.fill: parent

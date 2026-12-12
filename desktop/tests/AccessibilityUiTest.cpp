@@ -71,6 +71,7 @@ private slots:
     void profileSelectorAndRoleListArePresent();
     void roleRowsExposeAccessibleButtonNames();
     void profileAndImportFieldsExposeAccessibleNames();
+    void profileRoleOptionPressActionTogglesTheTick();
 
     void geometryAtReferenceSizes();
     void tabMovesFocusToARealControl();
@@ -162,6 +163,41 @@ void AccessibilityUiTest::bottomNavigationTabsExposeAPressAction()
 
     actions->doAction(QAccessibleActionInterface::pressAction());
     QTRY_COMPARE_WITH_TIMEOUT(fixture.root->property("selectedTab").toInt(), 1, 1000);
+}
+
+void AccessibilityUiTest::profileRoleOptionPressActionTogglesTheTick()
+{
+    UiTest::UiTestFixture<FakeCoreBackend> fixture;
+    QVERIFY(fixture.root);
+
+    auto *openButton = visualByName(fixture.window->contentItem(), QStringLiteral("createProfileButton"));
+    auto *dialog = fixture.root->findChild<QObject *>(QStringLiteral("createProfileDialog"));
+    QVERIFY(openButton);
+    QVERIFY(dialog);
+    QMetaObject::invokeMethod(openButton, "clicked");
+    QTRY_VERIFY_WITH_TIMEOUT(dialog->property("opened").toBool(), 1000);
+
+    // The dialog lists every role as a check row; the first stands for all.
+    const auto options = visualAllByName(fixture.window->contentItem(), QStringLiteral("profileRoleOption"));
+    QVERIFY2(!options.isEmpty(), "the profile dialog lists no role option");
+    QQuickItem *option = options.first();
+    QAccessibleInterface *iface = accessibleFor(option);
+    QVERIFY2(iface, "a role option has no accessibility interface");
+    QCOMPARE(iface->role(), QAccessible::CheckBox);
+    QAccessibleActionInterface *actions = iface->actionInterface();
+    QVERIFY2(actions, "a role option exposes no accessible action");
+
+    // Before the fix the only action was the generic toggle of the checkable
+    // interface: it reported the row as ticked while the dialog's selection
+    // stayed empty, so the profile was created without the role.
+    actions->doAction(QAccessibleActionInterface::pressAction());
+    QTRY_VERIFY_WITH_TIMEOUT(option->property("checked").toBool(), 1000);
+    QVERIFY2(!dialog->property("selectedRoles").toMap().isEmpty(),
+             "the ticked role option did not reach the profile dialog's selection");
+
+    actions->doAction(QAccessibleActionInterface::pressAction());
+    QTRY_VERIFY_WITH_TIMEOUT(!option->property("checked").toBool(), 1000);
+    QVERIFY(dialog->property("selectedRoles").toMap().isEmpty());
 }
 
 void AccessibilityUiTest::safetyBannerIsAnAlertWithText()
