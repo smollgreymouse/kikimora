@@ -18,28 +18,30 @@ Production acceptance may be restored only after the W0-W6 remediation packet
 is executed and both the old safety gates and the new real installed-desktop
 journey gate are green on the same artifact SHA.
 
-Latest R8A continuation (2026-12-11): the W6.7 journey is driven through row 11
-on Ubuntu `.51` against the local AWG fixture. Rows 7-10 are green through the
-real UI. The row-11 blocker was re-read and found not to be a core defect: the
-transaction's Leshy render carries the bypass zone, and the zero-zone config came
-from hand renders in the lab. Leshy routes by DNS with no default route, and the
-VM had DNS integration disabled; after `kk dns enable` a public name receives a
-core-owned bypass route through `kk-role-a`. The package was then rebuilt from `f4f37ae27`
-and installed on `.51` (deb `8443bf4d...`, installed core bytes equal the
-payload), the hand-written checkpoint is gone, and row 11 is green from a clean
-state through the real UI with DNS integration enabled: the default owner puts a
-resolved name through `kk-role-a` and `DISCONNECT` releases it. The fixture payloads now carry
-`AllowedIPs = 0.0.0.0/0` (decision amended below), so a resolved name returns
-the peer's marker. The W6.7 profile rows have a tracked harness since
-`79a7bc1` (`--phase profiles`): on `.51`, rows 7-10 pass on the package built
-from `7040ff377` - import, CONNECT, marker by address, the role as default and
-`peer-A` by name. `7040ff3` fixes a core that could not start after its last
-managed role was retired. The phase is not green end to end: a live import is
-promoted only by a core start, the default-route change fails after a core
-restart (`the active owner handover has no matching durable journal`), and a
-refused retirement leaves half a role behind. Rows 11 (restart scenario),
-12-21 and 26 are open, and two desktop gaps are recorded (no action for system
-DNS; managed startup likewise). R8A remains the cursor.
+Latest R8A continuation (2026-12-12): the W6.7 journey is driven through
+row 11 and row 18 on Ubuntu `.51` against the local AWG fixture. The fixture
+payloads carry `AllowedIPs = 0.0.0.0/0`, so a public name returns the peer's
+marker; DNS integration is opt-in (`kk dns enable`). The W6.7 profile rows
+have a tracked harness since `79a7bc1` (`--phase profiles`). On `.51`, on the
+package built from `a3deca56` (deb `93b205b9...`), the phase is green end to
+end for the first time: rows 7-11 and 18 pass through the real UI (import,
+CONNECT, marker by address, the role as default with `peer-A` by name,
+DISCONNECT releasing the default, removal of the stopped non-owner role) with
+25 checks, including the finalizing start and the no-leftover assertions.
+Defect 3 is fixed (`b5c50da`, `a3deca5`): a default-route transition without
+a handover journal - the previous owner holds no bypass record, or there is no
+previous owner - now reloads Leshy on a permit bound to the live transition;
+before, the startup gate refused the ordinary reload, the rollback failed the
+same way and the policy authority was quarantined until the next core start.
+`d6f624c` was an incomplete first fix for it and is superseded. The phase is
+green with one logged product gap and known limits: a live import is promoted
+only by a core start; a live removal stops at `resources_clean` and is
+finalized by the next core start; a refused retirement leaves half a role and
+a quarantine that zero records cannot clear, and the park row that triggered
+it is not isolated; a default-route change while the core is starting is not
+covered. Rows 11 in its restart scenario and 12-21 and 26 remain open, and two
+desktop gaps are recorded (no action for system DNS; managed startup
+likewise). R8A remains the cursor.
 Latest R8A continuation (2026-12-09): `CreateOpenConnectTunnel → ok` durably
 stages a managed role; Core promotes it at startup, so the prior harness's
 immediate-snapshot assertion was wrong. After Asa's review and fresh user

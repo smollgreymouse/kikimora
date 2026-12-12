@@ -12843,3 +12843,41 @@ Ubuntu production readiness remain open.
 - Harness notes: `walk` loses subtrees on deep pages (`walk_all` added for
   profile steps); repeated core restarts hit systemd's start limit
   (`systemctl reset-failed` before each controlled start).
+
+## R8A: defect 3 fixed, --phase profiles green end to end - 2026-12-11/12
+
+- `d6f624c` (2026-12-11): a managed owner without bypass records was moved
+  to the ordinary Leshy reload. Insufficient - see below; recorded here
+  because it shipped and was installed on `.51` (deb `78c74796...`).
+- Trace on `.51` with the lab debug drop-in (`KIKIMORA_DEBUG_LOG`, removed
+  after): Ready owner with records, `Напрямую` passes in 1.5 s on a
+  `bypass-handover` permit. Ready owner, `DISCONNECT`, `Напрямую`: the gate
+  answers `ready=false reason=permit-absent` at once and again at the 45 s
+  timeout; `SetProfileDefault` fails after 60 s, the rollback fails the same
+  way, `route_authority_error: the default-route rollback is unproved`.
+- `e9e644c`: the driver opens the role drawer by its showing close button
+  (the AT-SPI tree keeps stale copies of a closed drawer).
+- `b5c50da`: permit kind `bypass-owner-without-records` for an armed
+  transition without a handover journal; the `ordinaryReloadHook` seam is
+  gone and the tests ask the real gate. First live check on `.51` showed the
+  original failure is the second journal-less case (no previous owner).
+- `a3deca5`: any armed transition of a running managed core without a
+  journal takes the new permit. Red on `b5c50da`, green with the fix;
+  `./internal/control/` and `./internal/config/` pass in full (58.8 s).
+- On `.51`, package `a3deca56` (deb `93b205b9...`, leshy `b87fea8d...`,
+  wrapper `ab59bc4a...`, driver `735bbe19...`): owner Ready, `DISCONNECT`,
+  `Напрямую` completes with `route_authority_ready: true`.
+- `2d5a6dc`: the phase's own restart check compared `NRestarts` with an
+  empty string (a harness variable read inside single quotes) and always
+  failed; it now compares the core unit `InvocationID` and logs both.
+- `--phase profiles` on the same package: `profiles_journey_complete`,
+  `HARNESS_RC=0`, 25 checks PASS, invocation identical before and after rows
+  8-18, including the checks after the finalizing start (marker lists no
+  zone, no retirement pending, no route-authority error, no leftover route,
+  rule or park row).
+- `OPEN GAP` logged by the phase on every run: the import is staged and
+  listed only after a core start.
+- Lab note: the VM root disk filled up during the reruns (221M free, then
+  0); two regenerable Go build caches (`/root/.cache/go-build` 1.2G,
+  `/home/greymouse/.cache/go-build` 903M) were removed, 2.1G free after.
+  No Leshy build cache was found on the VM root disk.
