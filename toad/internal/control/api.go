@@ -298,6 +298,18 @@ func subscriptionFingerprint(snapshot Snapshot) string {
 	if defaultsJSON, err := json.Marshal(snapshot.ProfileDefaults); err == nil {
 		parts = append(parts, string(defaultsJSON))
 	}
+	// The gates a client closes its mutations on are client state as much as
+	// a role row is. A client that reconnected during a core startup holds the
+	// early snapshot; when startup and the route authority become ready nothing
+	// it renders has moved, and without these parts it never learned that its
+	// buttons may enable again.
+	parts = append(parts, strconv.FormatBool(snapshot.StartupReady),
+		strconv.FormatBool(snapshot.ManagedMode),
+		strconv.FormatBool(snapshot.RouteAuthorityReady), snapshot.RouteAuthorityError,
+		snapshot.ModeTransition, strconv.FormatUint(snapshot.ModeGeneration, 10),
+		strconv.FormatBool(snapshot.CompositionTransition.Active),
+		snapshot.CompositionTransition.Kind, snapshot.CompositionTransition.From,
+		snapshot.CompositionTransition.To)
 	return strings.Join(parts, "\x1f")
 }
 
