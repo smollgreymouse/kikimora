@@ -767,8 +767,12 @@ run_role_config_recovery_journey() {
     AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
         bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" selftest "$FIXTURE_DIR" \
         >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: fixture selftest failed"
-    profiles_check "fixture endpoints stay pinned to the physical underlay" \
-        bash -c 'ip -4 route get 10.99.11.2 | grep -q "table 51890" && ip -4 route get 10.99.11.2 | grep -q " via " && ! ip -4 route get 10.99.11.2 | grep -q "w67" && ip -4 route get 10.99.12.2 | grep -q "table 51890" && ip -4 route get 10.99.12.2 | grep -q " via " && ! ip -4 route get 10.99.12.2 | grep -q "w67"'
+    # Recovery may intentionally leave every role stopped. Before CONNECT,
+    # each fixture endpoint must use the physical main-route path and never an
+    # AWG interface. The connected-role checks below additionally require the
+    # strict endpoint-policy table pin (51890).
+    profiles_check "stopped fixture endpoints use the physical underlay" \
+        bash -c 'ip -4 route get 10.99.11.2 | grep -q " via " && ! ip -4 route get 10.99.11.2 | grep -q " dev w67" && ip -4 route get 10.99.12.2 | grep -q " via " && ! ip -4 route get 10.99.12.2 | grep -q " dev w67"'
 
     # Existing Toad sockets can already have conntrack entries for the
     # configured endpoint before the fixture installs its local NAT. Restart
@@ -818,6 +822,19 @@ run_role_config_recovery_journey() {
         profiles_role_unchanged "$PROFILES_ROLE_B" "$role_b_state" "$role_b_desired"
     profiles_ui_step "role-action:$PROFILES_ROLE:CONNECT"
     profiles_wait_role "$PROFILES_ROLE" "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" 90 "role A Ready before connected edit"
+    profiles_check "connected role A endpoint is policy-pinned through the physical underlay" \
+        bash -c 'ip -4 route get 10.99.11.2 | grep -q "table 51890" && ip -4 route get 10.99.11.2 | grep -q " via " && ! ip -4 route get 10.99.11.2 | grep -q " dev w67"'
+    role_b_state="$(profiles_field "$PROFILES_ROLE_B" 'r.get("state")')"
+    role_b_desired="$(profiles_field "$PROFILES_ROLE_B" 'r.get("desired_enabled")')"
+    if [[ "$role_b_state" == Ready && "$role_b_desired" == True ]]; then
+        profiles_check "connected role B endpoint is policy-pinned through the physical underlay" \
+            bash -c 'ip -4 route get 10.99.12.2 | grep -q "table 51890" && ip -4 route get 10.99.12.2 | grep -q " via " && ! ip -4 route get 10.99.12.2 | grep -q " dev w67"'
+    elif [[ "$role_b_state" == Stopped && "$role_b_desired" == False ]]; then
+        profiles_check "stopped role B endpoint uses the physical underlay" \
+            bash -c 'ip -4 route get 10.99.12.2 | grep -q " via " && ! ip -4 route get 10.99.12.2 | grep -q " dev w67"'
+    else
+        fail "role-config: role B has no proven connected or stopped endpoint state"
+    fi
     profiles_check "role A reaches its matching fixture marker before connected edit" \
         profiles_marker_by_address "$dest" "$port" "$marker_a"
     profiles_check "per-role connect leaves role B unchanged" \
