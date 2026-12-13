@@ -194,6 +194,99 @@ func TestOfflineInterruptedRoleUpdateDisconnectAllCompletesWithDirectOwnerWithou
 	}
 }
 
+func TestFreshPreparedNonDirectDisconnectAllStopCanBeReplaced(t *testing.T) {
+	manager, update, _, _ := prepareOfflineRoleUpdateRecovery(t)
+	store := FileDesiredStateStore{Path: filepath.Join(manager.stateDir, "desired.json")}
+	previous := PersistedDesiredState{
+		Schema: DesiredStateSchema, ActiveProfile: "default",
+		Roles: map[string]bool{"lab": true},
+	}
+	target := clonePersistedDesiredState(previous)
+	target.Roles["lab"] = false
+	if err := store.Save(context.Background(), target); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteProfileDefaults(manager.configDir, config.ProfileDefaults{
+		Profiles: map[string]string{"default": "lab"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteBypassMode(manager.bypassPath(), "lab"); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetDesiredStateStore(store)
+	manager.mu.Lock()
+	manager.activeProfile = "default"
+	manager.profileDefaults = map[string]string{"default": "lab"}
+	manager.bypassMode = "lab"
+	manager.bypassModeLoaded = true
+	manager.configuredBypassOwner = "lab"
+	manager.managedActivationID = update.ActivationID
+	manager.modeGeneration = update.ModeGeneration
+	manager.mu.Unlock()
+
+	journalID, err := NewProfileSwitchID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestID, err := NewProfileSwitchID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := ProfileSwitchJournal{
+		Operation: ProfileSwitchOperation, Intent: ProfileSwitchIntentDisconnectAll,
+		Schema: ProfileSwitchJournalSchema, Phase: ProfileSwitchPrepared, ID: journalID,
+		FromProfile: "default", ToProfile: "default", FromDefault: "lab", ToDefault: config.BypassDirect,
+		ConfiguredDefault: "lab", PreviousDesired: previous, TargetDesired: target,
+		StopRequest: &ProfileSwitchStopRequest{
+			ID: requestID, SwitchID: journalID, ActivationID: update.ActivationID,
+			ModeGeneration: update.ModeGeneration, Intent: "all_off",
+			InterruptedRoleUpdate: &InterruptedRoleUpdate{
+				ID: update.ID, Role: update.Role, Token: update.Token,
+				ActivationID: update.ActivationID, ModeGeneration: update.ModeGeneration,
+			},
+		},
+	}
+	if err := WriteProfileSwitchJournal(manager.stateDir, journal); err != nil {
+		t.Fatalf("write the pre-cancellation DisconnectAll reservation: %v", err)
+	}
+	if err := RecoverRoleConfigUpdateJournal(manager.stateDir, manager.configDir, manager.secretsDir); err != nil {
+		t.Fatalf("restore the exact original config under the prepared stop: %v", err)
+	}
+	if err := manager.LoadPendingStopRequest(); err != nil {
+		t.Fatalf("restore the exact pending StopRequest: %v", err)
+	}
+	if err := manager.validateFreshPreparedStopRequestForReplacement(context.Background(), journal); err != nil {
+		t.Fatalf("accept the untouched non-direct prepared reservation: %v", err)
+	}
+
+	for _, mutate := range []struct {
+		name string
+		edit func(*ProfileSwitchJournal)
+	}{
+		{name: "phase advanced", edit: func(candidate *ProfileSwitchJournal) {
+			candidate.Phase = ProfileSwitchBypassInProgress
+		}},
+		{name: "roles already released", edit: func(candidate *ProfileSwitchJournal) {
+			candidate.RolesReleased = true
+		}},
+		{name: "bypass proof already started", edit: func(candidate *ProfileSwitchJournal) {
+			candidate.BypassHandover = &BypassHandoverJournal{}
+		}},
+		{name: "configured owner changed", edit: func(candidate *ProfileSwitchJournal) {
+			candidate.ConfiguredDefault = config.BypassDirect
+		}},
+	} {
+		t.Run(mutate.name, func(t *testing.T) {
+			candidate := journal
+			mutate.edit(&candidate)
+			if err := manager.validateFreshPreparedStopRequestForReplacement(context.Background(), candidate); err == nil {
+				t.Fatal("replacement accepted a reservation that was no longer fresh")
+			}
+		})
+	}
+}
+
 func TestQueueInterruptedRoleUpdateDisconnectAllRefusesAmbiguousPolicyAndBadUndo(t *testing.T) {
 	t.Run("non-direct saved default", func(t *testing.T) {
 		manager, _, _, _ := prepareOfflineRoleUpdateRecovery(t)

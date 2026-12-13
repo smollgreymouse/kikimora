@@ -522,6 +522,133 @@ func (m *Manager) validateDirectNoHandoverStopRequestForReplacement(
 	return nil
 }
 
+// validateFreshPreparedStopRequestForReplacement permits replacing only the
+// untouched reservation written before an active connected-role update is
+// cancelled. A prepared journal without route proof is safe here because this
+// path requires the exact linked undo record, unchanged configured owner and
+// profile preference, and either durable side of the all-off intent. The
+// successor still performs the ordinary selected-route handover and release
+// proof; this validator grants no route-write authority.
+func (m *Manager) validateFreshPreparedStopRequestForReplacement(
+	ctx context.Context,
+	journal ProfileSwitchJournal,
+) error {
+	if journal.Operation != ProfileSwitchOperation || journal.Intent != ProfileSwitchIntentDisconnectAll ||
+		journal.Phase != ProfileSwitchPrepared || journal.RolesReleased ||
+		journal.BypassHandover != nil || journal.DrainReceipt != nil || journal.CheckpointCleanup != nil {
+		return fmt.Errorf("journal is not an untouched prepared DisconnectAll reservation")
+	}
+	if journal.FromDefault == "" || journal.FromDefault == config.BypassDirect ||
+		journal.ToDefault != config.BypassDirect || journal.ConfiguredDefault != journal.FromDefault ||
+		!desiredStateAllOff(journal.TargetDesired) {
+		return fmt.Errorf("prepared DisconnectAll does not preserve the current owner and all-off target")
+	}
+	profile := journal.FromProfile
+	if profile == "" || journal.ToProfile != profile ||
+		journal.PreviousDesired.ActiveProfile != profile || journal.TargetDesired.ActiveProfile != profile {
+		return fmt.Errorf("prepared DisconnectAll profile identity is inconsistent")
+	}
+	request := journal.StopRequest
+	if request == nil || request.ID == "" || request.SwitchID != journal.ID || request.Intent != "all_off" ||
+		request.InterruptedRoleUpdate == nil {
+		return fmt.Errorf("prepared DisconnectAll has no linked role-update StopRequest")
+	}
+	ref := request.InterruptedRoleUpdate
+	if !journal.PreviousDesired.Roles[ref.Role] {
+		return fmt.Errorf("prepared DisconnectAll previous intent did not enable the interrupted role")
+	}
+	if len(journal.TargetDesired.Roles) != len(journal.PreviousDesired.Roles) {
+		return fmt.Errorf("prepared DisconnectAll target changed the role inventory")
+	}
+	for role := range journal.PreviousDesired.Roles {
+		if _, ok := journal.TargetDesired.Roles[role]; !ok {
+			return fmt.Errorf("prepared DisconnectAll target changed the role inventory")
+		}
+	}
+
+	m.mu.Lock()
+	stateDir := m.stateDir
+	configDir := m.configDir
+	store := m.desiredStore
+	activationID := m.managedActivationID
+	modeGeneration := m.modeGeneration
+	activeProfile := m.activeProfile
+	effectiveOwner := m.effectiveBypassModeLocked()
+	pending := m.pendingStopRequest
+	var pendingPrevious *PersistedDesiredState
+	if m.pendingStopPrevious != nil {
+		previous := clonePersistedDesiredState(*m.pendingStopPrevious)
+		pendingPrevious = &previous
+	}
+	defaults := make(map[string]string, len(m.profileDefaults))
+	for name, owner := range m.profileDefaults {
+		defaults[name] = owner
+	}
+	m.mu.Unlock()
+	if stateDir == "" || store == nil {
+		return fmt.Errorf("prepared DisconnectAll has no durable recovery owners")
+	}
+	if activeProfile != profile || effectiveOwner != journal.FromDefault {
+		return fmt.Errorf("prepared DisconnectAll no longer matches the active profile and effective owner")
+	}
+	strictOwner, err := config.ReadBypassModeStrict(m.bypassPath())
+	if err != nil {
+		return fmt.Errorf("read the strict owner for prepared DisconnectAll recovery: %w", err)
+	}
+	if strictOwner == "" {
+		strictOwner = config.BypassDirect
+	}
+	if strictOwner != journal.FromDefault {
+		return fmt.Errorf("the configured owner changed before prepared DisconnectAll replacement")
+	}
+	if configDir == "" {
+		return fmt.Errorf("prepared DisconnectAll has no profile-default directory")
+	}
+	persistedDefaults, err := config.ReadProfileDefaults(configDir)
+	if err != nil {
+		return fmt.Errorf("read saved profile defaults for prepared DisconnectAll: %w", err)
+	}
+	if !sameStringMap(defaults, persistedDefaults.Profiles) {
+		return fmt.Errorf("saved profile defaults changed before prepared DisconnectAll replacement")
+	}
+	savedOwner := persistedDefaults.Profiles[profile]
+	if savedOwner == "" {
+		savedOwner = config.BypassDirect
+	}
+	if savedOwner != journal.ConfiguredDefault {
+		return fmt.Errorf("prepared DisconnectAll owner differs from the saved profile preference")
+	}
+	if request.ActivationID != activationID || request.ModeGeneration != modeGeneration ||
+		ref.ActivationID != activationID || ref.ModeGeneration != modeGeneration ||
+		pending == nil || pending.ID != request.ID || pending.SwitchID != request.SwitchID ||
+		pending.ActivationID != request.ActivationID || pending.ModeGeneration != request.ModeGeneration ||
+		pending.Intent != request.Intent ||
+		!sameInterruptedRoleUpdateReference(pending.InterruptedRoleUpdate, ref) || pendingPrevious == nil ||
+		!persistedDesiredStatesEqual(*pendingPrevious, journal.PreviousDesired) {
+		return fmt.Errorf("prepared DisconnectAll is not the exact stop request restored by startup")
+	}
+	durable, err := store.Load(ctx)
+	if err != nil {
+		return fmt.Errorf("read durable state for prepared DisconnectAll: %w", err)
+	}
+	if !persistedDesiredStatesEqual(durable, journal.PreviousDesired) &&
+		!persistedDesiredStatesEqual(durable, journal.TargetDesired) {
+		return fmt.Errorf("prepared DisconnectAll durable state matches neither transaction side")
+	}
+	update, exists, err := readRoleConfigUpdateJournal(stateDir)
+	if err != nil {
+		return err
+	}
+	if !exists || !interruptedRoleUpdateMatches(*ref, update) ||
+		(update.Phase != roleConfigUpdateRollbackUnknown && update.Phase != roleConfigUpdateRollbackStopped) {
+		return fmt.Errorf("prepared DisconnectAll does not own the current interrupted role update")
+	}
+	if err := validateRoleUpdateOriginalImages(stateDir, update); err != nil {
+		return fmt.Errorf("validate the linked interrupted role-update images: %w", err)
+	}
+	return nil
+}
+
 func sameInterruptedRoleUpdateReference(left, right *InterruptedRoleUpdate) bool {
 	if left == nil || right == nil {
 		return left == nil && right == nil

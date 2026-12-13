@@ -606,12 +606,18 @@ func (m *Manager) runProfileSwitch(ctx context.Context, options applyProfileSwit
 			}
 			if old.DrainReceipt == nil {
 				if old.BypassHandover == nil {
-					if err := m.validateDirectNoHandoverStopRequestForReplacement(ctx, old); err != nil {
+					var proofErr error
+					if old.Phase == ProfileSwitchPrepared && old.FromDefault != config.BypassDirect {
+						proofErr = m.validateFreshPreparedStopRequestForReplacement(ctx, old)
+					} else {
+						proofErr = m.validateDirectNoHandoverStopRequestForReplacement(ctx, old)
+					}
+					if proofErr != nil {
 						m.policyMu.Unlock()
 						m.mu.Lock()
 						m.clearCompositionTransitionLocked(plan.transitionID)
 						m.mu.Unlock()
-						return fmt.Errorf("profile-switch journal %s has no durable all-off drain receipt and is not a proven direct no-handover stop: %w", old.ID, err)
+						return fmt.Errorf("profile-switch journal %s has no durable all-off drain receipt and is not a proven replaceable stop: %w", old.ID, proofErr)
 					}
 				} else {
 					if m.selectedRoutes == nil {

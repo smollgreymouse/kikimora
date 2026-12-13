@@ -989,6 +989,22 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
     if not active_save:
         raise RuntimeError("no enabled dirty Apply in the active role drawer; tree: %s"
                            % dump_tree(window, "role-config-active-apply"))
+    pre_apply_generation = None
+    if not expect_rejection:
+        status = subprocess.run(["kk", "status", "--json"], check=True,
+                                capture_output=True, text=True, timeout=5)
+        before = json.loads(status.stdout)
+        previous = next((item for item in before.get("roles", [])
+                         if item.get("id") == role), None)
+        if previous is None:
+            raise RuntimeError("Core status has no role %r before Apply" % role)
+        try:
+            pre_apply_generation = int(previous.get("generation", 0))
+        except (TypeError, ValueError):
+            pre_apply_generation = 0
+        if pre_apply_generation <= 0:
+            raise RuntimeError("Core status has no usable process generation for %r before Apply"
+                               % role)
     invoke_action(active_save[0], "click")
     if expect_rejection:
         rejected = wait_until(
@@ -1006,10 +1022,12 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
                  "%s edit for %r was rejected: %s" % (field, role, rejected))
         close_role_drawer(app)
         return
-    # Apply returns before Core finishes replacing a live role. The typed
-    # field is only a draft, so require the authoritative configured value.
+    # Apply returns before Core finishes replacing a live role. The configured
+    # value can appear while the previous process is still Ready, so require a
+    # strictly newer authoritative generation as well as the requested value.
     deadline = time.monotonic() + 45.0
     snapshot = None
+    observed = None
     while time.monotonic() < deadline:
         try:
             status = subprocess.run(["kk", "status", "--json"], check=True,
@@ -1020,14 +1038,21 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
             configured = (current or {}).get("configured") or {}
             actual = (configured.get("display_name") if field == "display" else
                       (configured.get("awg") or {}).get("endpoint"))
-            if actual == value and current.get("state") == "Ready":
+            try:
+                generation = int((current or {}).get("generation", 0))
+            except (TypeError, ValueError):
+                generation = 0
+            observed = (actual, (current or {}).get("state"), generation)
+            if (current is not None and actual == value and current.get("state") == "Ready"
+                    and generation > pre_apply_generation):
                 break
         except (OSError, subprocess.SubprocessError, ValueError):
             pass
         time.sleep(1.0)
     else:
-        raise RuntimeError("Core status did not confirm %s=%r in Ready for %r; tree: %s"
-                           % (field, value, role, dump_tree(window, "role-config-applied")))
+        raise RuntimeError("Core status did not confirm %s=%r in Ready on a generation newer than %d for %r; observed=%r; tree: %s"
+                           % (field, value, pre_apply_generation, role, observed,
+                              dump_tree(window, "role-config-applied")))
     log_step("profile-role-config", True,
              "%s for %r updated through the live role configuration form" % (field, role))
     close_role_drawer(app)
