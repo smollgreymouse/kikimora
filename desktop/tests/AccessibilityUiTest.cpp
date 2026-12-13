@@ -71,6 +71,7 @@ private slots:
     void profileSelectorAndRoleListArePresent();
     void roleRowsExposeAccessibleButtonNames();
     void profileAndImportFieldsExposeAccessibleNames();
+    void profileDrawerHasAccessibleCloseButton();
     void profileRoleOptionPressActionTogglesTheTick();
 
     void geometryAtReferenceSizes();
@@ -304,6 +305,33 @@ void AccessibilityUiTest::profileAndImportFieldsExposeAccessibleNames()
     verifyName(QStringLiteral("roleNameField"), QStringLiteral("Название роли"));
     verifyName(QStringLiteral("importField"),
                QStringLiteral("Данные для импорта туннеля"));
+}
+
+void AccessibilityUiTest::profileDrawerHasAccessibleCloseButton()
+{
+    UiTest::UiTestFixture<FakeCoreBackend> fixture;
+    QVERIFY(fixture.root);
+
+    QObject *profileDrawer = fixture.root->findChild<QObject *>(
+        QStringLiteral("profileDrawer"));
+    QVERIFY(profileDrawer);
+    QVERIFY(QMetaObject::invokeMethod(profileDrawer, "open"));
+    QTRY_VERIFY_WITH_TIMEOUT(profileDrawer->property("opened").toBool(), 1000);
+
+    QQuickItem *close = visualByName(fixture.window->contentItem(),
+                                     QStringLiteral("closeProfileDrawerButton"));
+    QVERIFY2(close, "the open profile drawer has no close button");
+    QAccessibleInterface *iface = accessibleFor(close);
+    QVERIFY2(iface, "the profile drawer close button has no accessibility interface");
+    QCOMPARE(iface->role(), QAccessible::Button);
+    QCOMPARE(iface->text(QAccessible::Name), QStringLiteral("Закрыть настройки профиля"));
+
+    QAccessibleActionInterface *actions = iface->actionInterface();
+    QVERIFY2(actions, "the profile drawer close button exposes no accessible action");
+    QVERIFY2(actions->actionNames().contains(QAccessibleActionInterface::pressAction()),
+             "an assistive tool cannot press the profile drawer close button");
+    actions->doAction(QAccessibleActionInterface::pressAction());
+    QTRY_VERIFY_WITH_TIMEOUT(!profileDrawer->property("opened").toBool(), 1000);
 }
 
 void AccessibilityUiTest::assertGeometryAt(int width, int height)

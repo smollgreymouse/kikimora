@@ -99,6 +99,27 @@ KDrawer {
     signal profileRenamed(string from, string to)
     signal profileRemoved(string name)
 
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: 8
+
+        Text {
+            Layout.fillWidth: true
+            text: "Настройки профиля"
+            color: KikimoraTheme.textPrimary
+            font.pixelSize: 16
+            font.weight: Font.DemiBold
+        }
+
+        KButton {
+            objectName: "closeProfileDrawerButton"
+            Layout.preferredHeight: 36
+            text: "Закрыть"
+            accessibleText: "Закрыть настройки профиля"
+            onClicked: root.close()
+        }
+    }
+
     KComboBox {
         objectName: "profileDrawerProfileSelector"
         comboObjectName: "profileDrawerProfileCombo"

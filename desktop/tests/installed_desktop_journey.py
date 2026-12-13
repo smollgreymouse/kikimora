@@ -497,6 +497,7 @@ CREATE_PROFILE = "Создать профиль"
 PROFILE_NAME_FIELD = "Название профиля"
 PROFILE_CREATE_SUBMIT = "Создать"
 PROFILE_SETTINGS_COMBO = "Профиль для настроек"
+PROFILE_DRAWER_CLOSE = "Закрыть настройки профиля"
 PROFILE_DEFAULT_COMBO = "Маршрут по умолчанию для профиля "
 RENAME_PROFILE = "Переименовать"
 RENAME_DIALOG = "Переименовать профиль"
@@ -677,20 +678,18 @@ def close_role_drawer(app):
 
 
 def close_profile_drawer(app):
-    """Dismiss the profile drawer that "Добавить туннель" leaves over the page.
-
-    The drawer has no close button: it answers only Escape and a press
-    outside, and the lab Wayland session delivers no pointer events. It
-    stays open after a staged import, when the role never appears on the
-    page, and covers every main page control (lab VM 2026-12-12, row 12:
-    "the profile dialog did not expose 'Название профиля'").
-    """
+    """Close the profile drawer through its accessible button."""
     if not [n for n in named_nodes(app, PROFILE_SETTINGS_COMBO) if is_showing(n)]:
         return
-    ydotool("key", "1:1", "1:0")
+    close = [n for n in named_nodes(app, PROFILE_DRAWER_CLOSE, BUTTON_ROLES)
+             if is_showing(n)]
+    if not close:
+        raise RuntimeError("the profile drawer has no accessible close button")
+    if not invoke_action(close[0], "click"):
+        raise RuntimeError("the accessible profile drawer close button has no press action")
     if not wait_until(lambda: not [n for n in named_nodes(app, PROFILE_SETTINGS_COMBO)
                                    if is_showing(n)], 10.0):
-        raise RuntimeError("the profile drawer did not close on Escape")
+        raise RuntimeError("the profile drawer did not close from its accessible button")
 
 
 def wait_role_gone(app, role, timeout):
