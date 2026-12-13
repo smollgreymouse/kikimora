@@ -2,24 +2,32 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — exact Apply check 2026-12-13
+## R8A current status — validation ownership fix, exact run pending 2026-12-14
 
-Последнее installed acceptance состояние: exact-кандидат 77aa146 установлен
-на Ubuntu .51; deb SHA-256 cb2a90301fa2d6ec2968558af6f467cf95129ea565217a98478c7ef50f2923ec,
-source SHA 77aa1465f713f19210c48b2abb50a763e84be5dd. Tracked harness прошёл
-проверку exact payload для Core, UI и build-info, fixture и role preconditions.
-Строка 15 красная: replacement generation 1797196170856012987 передал
-marker peer-A, но Core не завершил validation/Ready для нового display до
-таймаута Apply; rollback не доказан, журнал роли сохранён с
-rollback_unproven, route_authority_ready=false. Старый exact 7ac873f прошёл
-строку 15 один раз, но повторяемость не доказана. Строки 16, 19-21, 26 и
-restart-сценарий строки 11 не пройдены.
+На exact-кандидате `77aa146` tracked installed harness подтвердил SHA/payload,
+но строка 15 стала красной: replacement generation
+`1797196170856012987` передал `peer-A`, а Core не завершил validation/Ready
+до таймаута Apply; журнал остался `rollback_unproven`,
+`route_authority_ready=false`. Trace и новая VM-регрессия подтвердили причину:
+quiesced snapshot старого Toad сохраняет `RouteReady=true`, и фоновый
+validation/recovery может завладеть слотом старого процесса во время Apply.
+Его завершение не снимает `validationInFlight` после замены процесса, поэтому
+validation нового поколения блокируется.
 
-ВМ оставлена fail-closed; durable журнал, конфигурация и архивы не редактировались
-и не удалялись вручную. Причина отсутствия validation нового поколения ещё
-проверяется по trace. Продолжение: исправить race/ownership в Core, добавить
-регрессионный тест, получить красный/зелёный exact-прогон шагов 2 и 3. Порядок
-R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R сохраняется; native C8R не начинать.
+На исходнике ВМ regression test красный до исправления и зелёный после; связанный
+набор role-config/validation прошёл. Полный `internal/control` завершился с
+двумя ранее известными падениями `TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay`
+и `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay`; причина этих
+падений остаётся открытой. Исправление ограничивает validation конкретным
+поколением, подавляет старый validation/recovery во время Apply и освобождает
+старый validation owner при замене. Exact-кандидат с исправлением ещё не собран
+и не установлен; установленная приёмка строк 15–16, 19–21, 26 и restart-сценарий
+строки 11 остаётся открытой. Перед ней нужно штатно завершить сохранённое
+восстановление `rollback_unproven`, не редактируя журнал вручную. Архивы
+`/var/tmp/kikimora-r8b-*` сохранены.
+
+Текущий этап — R8A, ветка `codex/kikimora-r8a-ubuntu-acceptance`. Порядок:
+R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R; нативный C8R не начинать.
 
 Текущий этап — R8A, ветка `codex/kikimora-r8a-ubuntu-acceptance`. Порядок:
 R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R; нативный C8R не начинать.

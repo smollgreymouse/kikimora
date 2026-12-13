@@ -42,8 +42,12 @@ type roleConfigUpdateState struct {
 	Token     uint64
 	JournalID string
 	Revoked   bool
-	Cancel    context.CancelFunc
-	Done      chan struct{}
+	// SourceProcess pins background validation to the generation that the
+	// transaction is replacing. RouteReady snapshots from that old process
+	// must not start another validation while Apply owns the handoff.
+	SourceProcess Process
+	Cancel        context.CancelFunc
+	Done          chan struct{}
 }
 
 // UpdateRole applies one explicit role patch.
@@ -617,8 +621,21 @@ func (m *Manager) beginRoleConfigUpdateLocked(role string) (uint64, error) {
 	if m.roleConfigUpdate.Active {
 		return 0, fmt.Errorf("another role configuration update is in progress")
 	}
+	current, exists := m.roles[role]
+	if !exists {
+		return 0, fmt.Errorf("unknown role %q", role)
+	}
+	if current.validationInFlight || current.recoveryInFlight || current.startInFlight ||
+		current.recoveryReservation != nil || m.recoveryRetryPending[role] {
+		return 0, fmt.Errorf("role %q is busy with a recovery transaction; retry the edit afterwards", role)
+	}
 	m.roleConfigUpdateSeq++
-	m.roleConfigUpdate = roleConfigUpdateState{Active: true, Role: role, Token: m.roleConfigUpdateSeq}
+	m.roleConfigUpdate = roleConfigUpdateState{
+		Active:        true,
+		Role:          role,
+		Token:         m.roleConfigUpdateSeq,
+		SourceProcess: current.process,
+	}
 	m.bumpLocked()
 	return m.roleConfigUpdate.Token, nil
 }

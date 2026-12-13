@@ -13167,6 +13167,37 @@ Ubuntu production readiness remain open.
   повтор на 77aa146. Строка 16, строки 19-21/26 и restart row 11 ещё не
   запускались. Архивы /var/tmp/kikimora-r8b-* не удалялись.
 
+## R8A: root cause validation ownership и regression — 2026-12-14
+
+- В Core trace подтверждён порядок событий: quiesced snapshot старого Toad
+  по-прежнему содержит `RouteReady=true`; планировщик поэтому может начать
+  validation/recovery старого процесса, пока активен role-config Apply. После
+  закрытия старого socket его worker завершался для уже заменённого process
+  pointer и оставлял `validationInFlight=true`; scheduler replacement видел
+  этот флаг и никогда не отправлял validation новому поколению.
+- Добавлен `TestRoleConfigReloadHandsValidationToReplacementProcess`. На ВМ,
+  в source clone `77aa146` с четырьмя актуальными файлами control package,
+  тест сначала упал до продуктовой правки на проверке, что validation ушла
+  старому процессу при активном Apply. После фикса тот же тест прошёл
+  (`go test -p=1 -count=1 ./internal/control -run
+  TestRoleConfigReloadHandsValidationToReplacementProcess -v`, 0.116s).
+- Связанный набор `Test(ConfigReload|RoleConfig|.*Validation.*)` прошёл
+  (`go test -p=1 -count=1 ./internal/control -run
+  "Test(ConfigReload|RoleConfig|.*Validation.*)"`, 0.223s).
+- Полный `go test -p=1 -count=1 ./internal/control` завершился красным за
+  58.671s только на двух известных тестах:
+  `TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay` и
+  `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay`; оба сообщают,
+  что effective default owner `role-a` расходится с ожидаемым `direct`.
+  История показывает те же падения на коде до этой правки; причина пока не
+  установлена. Остальные тесты пакета прошли.
+- Изменения Core ограничивают validation исходным process generation,
+  блокируют запуск старого validation и route-target recovery во время edit,
+  игнорируют устаревший результат и снимают ownership старого validator при
+  старте replacement. Regression/source tests не являются installed evidence.
+  Следующий этап: чистый exact release из закоммиченного HEAD, штатное
+  восстановление VM-журнала и tracked installed `--phase role-config`.
+
 ## R8A: recovery green и исправление role-config preflight — 2026-12-13
 
 - Кандидат `6e52a9f` собран штатным `packaging/linux/build-release.sh` из

@@ -524,6 +524,7 @@ type managedProcessExitFence struct {
 }
 
 var errManagedProcessExitObserved = errors.New("managed process exit observed during recovery")
+var errRoleProcessChanged = errors.New("role process changed before validation")
 
 func (f *managedProcessExitFence) exitedFor(process Process) bool {
 	return f != nil && process != nil && f.process == process && f.exited.Load()
@@ -1686,6 +1687,10 @@ func (m *Manager) startRoleProcess(ctx context.Context, name string) error {
 	path := r.configPath
 	statePath := filepath.Join(r.cfg.StateDir, "state.json")
 	r.stateValid = false
+	// A validation worker owns one concrete Toad generation. The old process
+	// may finish after this launch, but it can no longer own the replacement's
+	// validation gate.
+	r.validationInFlight = false
 	r.validationPendingEpoch = 0
 	r.startPending = false
 	r.startReason = ""
@@ -2355,7 +2360,8 @@ func (m *Manager) scheduleRouteTargetRecovery(name string, p Process) {
 	m.mu.Lock()
 	r, ok := m.roles[name]
 	productRole, productOK := m.product.Role(name)
-	if !ok || r.process != p || !r.enabled || !r.stateValid || r.observed.RouteReady ||
+	if (m.roleConfigUpdate.Active && m.roleConfigUpdate.Role == name) ||
+		!ok || r.process != p || !r.enabled || !r.stateValid || r.observed.RouteReady ||
 		!r.everRouteReady || r.recoveryInFlight || r.recoveryReservation != nil || m.restartHandoffPending[name] || m.suspended {
 		m.mu.Unlock()
 		return
@@ -2413,6 +2419,11 @@ func (m *Manager) scheduleValidation(name string, p Process) {
 	r, ok := m.roles[name]
 	if !ok || r.process != p || !r.enabled || !r.stateValid || !r.observed.RouteReady ||
 		r.validationInFlight {
+		m.mu.Unlock()
+		return
+	}
+	if m.roleConfigUpdate.Active && m.roleConfigUpdate.Role == name &&
+		m.roleConfigUpdate.SourceProcess == p {
 		m.mu.Unlock()
 		return
 	}
@@ -2485,7 +2496,11 @@ func (m *Manager) scheduleValidation(name string, p Process) {
 			}
 		}
 
-		err := m.ValidateRole(ctx, name)
+		err := m.validateRoleForProcess(ctx, name, p)
+		if errors.Is(err, errRoleProcessChanged) {
+			m.finishValidationSchedule(name, p)
+			return
+		}
 		if err == nil {
 			m.mu.Lock()
 			if current, exists := m.roles[name]; exists && current.process == p {
@@ -2930,6 +2945,25 @@ func (m *Manager) RediscoverEndpoints(name string) error {
 // ValidateRole asks the live per-Toad control endpoint to validate its current
 // transport. The result is also fed through the authoritative core projection.
 func (m *Manager) ValidateRole(ctx context.Context, name string) error {
+	m.mu.Lock()
+	r, ok := m.roles[name]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("unknown Toad %q", name)
+	}
+	process := r.process
+	m.mu.Unlock()
+	return m.validateRoleForProcess(ctx, name, process)
+}
+
+// validateRoleForProcess binds both the request and its result to the process
+// that scheduled validation. A replacement cannot inherit an old worker or
+// have that worker accidentally validate whichever process occupies the role
+// slot later.
+func (m *Manager) validateRoleForProcess(ctx context.Context, name string, process Process) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var deferredAttempt *deferredValidationAttempt
 	if value := ctx.Value(deferredValidationAttemptContextKey{}); value != nil {
 		attempt, ok := value.(deferredValidationAttempt)
@@ -2940,23 +2974,26 @@ func (m *Manager) ValidateRole(ctx context.Context, name string) error {
 		}
 		deferredAttempt = &attempt
 	}
-	token, ok := m.product.BeginValidation(name)
-	if !ok {
-		return fmt.Errorf("Toad %q is not eligible for current-epoch validation", name)
-	}
-
 	m.mu.Lock()
 	r, roleOK := m.roles[name]
 	if !roleOK {
 		m.mu.Unlock()
 		return fmt.Errorf("unknown Toad %q", name)
 	}
+	if r.process != process {
+		m.mu.Unlock()
+		return errRoleProcessChanged
+	}
 	socket := r.controlSocket
-	p := r.process
+	token, ok := m.product.BeginValidation(name)
 	m.mu.Unlock()
-	if p == nil || socket == "" {
+	if !ok {
+		return fmt.Errorf("Toad %q is not eligible for current-epoch validation", name)
+	}
+
+	if process == nil || socket == "" {
 		err := fmt.Errorf("Toad %q has no live control socket", name)
-		_ = m.completeValidationForProcess(name, p, token, toadctl.ValidationResult{Healthy: false, State: "failed", Reason: err.Error()})
+		_ = m.completeValidationForProcess(name, process, token, toadctl.ValidationResult{Healthy: false, State: "failed", Reason: err.Error()})
 		return err
 	}
 
@@ -2967,7 +3004,7 @@ func (m *Manager) ValidateRole(ctx context.Context, name string) error {
 	})
 	if err != nil {
 		err = fmt.Errorf("validate Toad %q: %w", name, err)
-		_ = m.completeValidationForProcess(name, p, token, toadctl.ValidationResult{Healthy: false, State: "failed", Reason: err.Error()})
+		_ = m.completeValidationForProcess(name, process, token, toadctl.ValidationResult{Healthy: false, State: "failed", Reason: err.Error()})
 		return err
 	}
 	if !response.OK {
@@ -2977,37 +3014,50 @@ func (m *Manager) ValidateRole(ctx context.Context, name string) error {
 		} else {
 			err = fmt.Errorf("validate Toad %q failed", name)
 		}
-		_ = m.completeValidationForProcess(name, p, token, toadctl.ValidationResult{Healthy: false, State: "failed", Reason: err.Error()})
+		_ = m.completeValidationForProcess(name, process, token, toadctl.ValidationResult{Healthy: false, State: "failed", Reason: err.Error()})
 		return err
 	}
 	if response.Snapshot != nil {
-		live, _ := m.observeToadSnapshotForProcess(name, p, *response.Snapshot)
+		live, _ := m.observeToadSnapshotForProcess(name, process, *response.Snapshot)
 		if !live {
-			return fmt.Errorf("validation result for Toad %q became stale: process changed", name)
+			return errRoleProcessChanged
 		}
 	}
 	if response.Validation == nil {
 		err := fmt.Errorf("validate Toad %q returned no validation result", name)
-		_ = m.completeValidationForProcess(name, p, token, toadctl.ValidationResult{Healthy: false, State: "failed", Reason: err.Error()})
+		_ = m.completeValidationForProcess(name, process, token, toadctl.ValidationResult{Healthy: false, State: "failed", Reason: err.Error()})
 		return err
 	}
 	result := *response.Validation
 	if !result.Healthy {
-		if !m.completePendingValidationForProcess(name, p, token, result) {
+		if !m.completePendingValidationForProcess(name, process, token, result) {
+			if !m.roleProcessCurrent(name, process) {
+				return errRoleProcessChanged
+			}
 			return fmt.Errorf("validation result for Toad %q became stale", name)
 		}
 		return fmt.Errorf("%w: Toad %q is not healthy: %s", core.ErrValidationPending, name, result.Reason)
 	}
 	completed := false
 	if deferredAttempt != nil {
-		completed = m.completeDeferredValidationForProcess(name, p, token, result, *deferredAttempt)
+		completed = m.completeDeferredValidationForProcess(name, process, token, result, *deferredAttempt)
 	} else {
-		completed = m.completeValidationForProcess(name, p, token, result)
+		completed = m.completeValidationForProcess(name, process, token, result)
 	}
 	if !completed {
+		if !m.roleProcessCurrent(name, process) {
+			return errRoleProcessChanged
+		}
 		return fmt.Errorf("validation result for Toad %q became stale", name)
 	}
 	return nil
+}
+
+func (m *Manager) roleProcessCurrent(name string, process Process) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, ok := m.roles[name]
+	return ok && current.process == process
 }
 
 func (m *Manager) completePendingValidationForProcess(name string, p Process, token core.ValidationToken, result toadctl.ValidationResult) bool {

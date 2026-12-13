@@ -38,6 +38,10 @@ func (m *Manager) replaceRoleProcessForConfigReload(ctx context.Context, name st
 	r.process = nil
 	r.stateValid = false
 	r.streamed = false
+	// Any pending validator belongs to the old process generation. Its result
+	// is fenced by process identity, so release the owner before launching the
+	// replacement instead of leaving validationInFlight stuck on stale work.
+	r.validationInFlight = false
 	r.validationPendingEpoch = 0
 	r.operation++
 	operation := r.operation
