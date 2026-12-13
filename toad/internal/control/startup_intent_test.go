@@ -469,7 +469,7 @@ func TestCompleteStartupBypassDrainFlushesRestoredCheckpointForPendingStop(t *te
 	}
 }
 
-func TestRebindStartupAllOffCheckpointBlockersKeepsUnrelatedRecoveryBlocker(t *testing.T) {
+func TestClearStartupAllOffCheckpointBlockersKeepsUnrelatedRecoveryBlocker(t *testing.T) {
 	manager, stateDir, journal := prepareAllOffStopRequestFinalizer(t)
 	key := bypassHandoverBlockerKey{
 		SourceRole: "one", OperationID: strings.Repeat("c", 32), ActivationID: startupHandoverActivation,
@@ -485,12 +485,12 @@ func TestRebindStartupAllOffCheckpointBlockersKeepsUnrelatedRecoveryBlocker(t *t
 	manager.bypassHandoverBlockers[key] = "durable handover journal is incomplete"
 	manager.mu.Unlock()
 
-	err := manager.rebindStartupAllOffCheckpointBlockers(
+	err := manager.clearStartupAllOffCheckpointBlockers(
 		context.Background(), stateDir, journal.ID, journal.StopRequest.ID,
 		"one", startupHandoverActivation, 1, []string{"one", "two"},
 	)
 	if err == nil {
-		t.Fatal("an unrelated handover blocker was rebound to DisconnectAll")
+		t.Fatal("an unrelated handover blocker was cleared by DisconnectAll")
 	}
 	manager.mu.Lock()
 	ownerPending := manager.bypassRecoveryOwners["one"]

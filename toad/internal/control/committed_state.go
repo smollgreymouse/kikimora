@@ -758,6 +758,14 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 				return fmt.Errorf("prove the unjournaled all-off bypass rows absent: %w", err)
 			}
 		}
+		if pendingStopJournalID != "" {
+			if err := m.clearStartupAllOffCheckpointBlockers(
+				ctx, pendingStopJournalDir, pendingStopJournalID, pendingStopRequestID,
+				owner, activationID, modeGeneration, managed,
+			); err != nil {
+				return fmt.Errorf("clear only the proven checkpoint recovery before all-off reload: %w", err)
+			}
+		}
 		keepDrainReceiptTransition = hasDrainReceipt && journal.StopRequest != nil
 		if keepDrainReceiptTransition {
 			fresh, freshExists, freshErr := ReadProfileSwitchJournal(journalDir)
@@ -814,12 +822,6 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 		}
 	}
 	if pendingStopJournalID != "" {
-		if err := m.rebindStartupAllOffCheckpointBlockers(
-			ctx, pendingStopJournalDir, pendingStopJournalID, pendingStopRequestID,
-			owner, activationID, modeGeneration, managed,
-		); err != nil {
-			return fmt.Errorf("bind restored checkpoint recovery to the proven all-off request: %w", err)
-		}
 		if err := m.completeStartupAllOffStopRequest(
 			ctx, pendingStopJournalDir, pendingStopJournalID, pendingStopRequestID,
 			managed, owner, activationID, modeGeneration,
@@ -856,12 +858,12 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 	return nil
 }
 
-// rebindStartupAllOffCheckpointBlockers transfers only checkpoint-restore
-// blockers to the durable DisconnectAll that authorized and proved their
-// drain. The selected-route checkpoint and live kernel inventory have already
-// been checked before the Leshy reload; unrelated handover owners remain
-// blockers and prevent StopRequest completion.
-func (m *Manager) rebindStartupAllOffCheckpointBlockers(
+// clearStartupAllOffCheckpointBlockers clears only checkpoint-restore
+// blockers after the durable DisconnectAll authorized and proved their drain.
+// The selected-route checkpoint and live kernel inventory have already been
+// checked; unrelated handover owners remain blockers and prevent the Leshy
+// reload.
+func (m *Manager) clearStartupAllOffCheckpointBlockers(
 	ctx context.Context,
 	journalDir string,
 	journalID string,
@@ -916,10 +918,26 @@ func (m *Manager) rebindStartupAllOffCheckpointBlockers(
 		}
 	}
 	if current := m.bypassTransition; current.Active {
-		if current.ActivationID != activationID ||
-			(current.OperationID != journalID &&
-				(!managed[current.From] || (current.To != owner && current.To != config.BypassDirect) || !checkpointRoles[current.From])) {
+		if current.ActivationID != activationID {
 			return fmt.Errorf("the active bypass transition is unrelated to restored checkpoint recovery")
+		}
+		if current.OperationID == journalID {
+			if current.From != owner || current.To != config.BypassDirect {
+				return fmt.Errorf("the active StopRequest transition does not match the all-off target")
+			}
+		} else {
+			matchedRestoreBlocker := false
+			for key, reason := range m.bypassHandoverBlockers {
+				if key.SourceRole == current.From && key.OperationID == current.OperationID &&
+					key.ActivationID == current.ActivationID && reason == checkpointBlocker {
+					matchedRestoreBlocker = true
+					break
+				}
+			}
+			if !managed[current.From] || (current.To != owner && current.To != config.BypassDirect) ||
+				!checkpointRoles[current.From] || !matchedRestoreBlocker {
+				return fmt.Errorf("the active bypass transition is unrelated to restored checkpoint recovery")
+			}
 		}
 	}
 	for key := range m.bypassHandoverBlockers {
@@ -931,11 +949,8 @@ func (m *Manager) rebindStartupAllOffCheckpointBlockers(
 	if len(m.bypassRecoveryOwners) != 0 || len(m.bypassHandoverBlockers) != 0 {
 		return fmt.Errorf("bypass recovery ownership changed while checkpoint blockers were rebound")
 	}
-	if len(checkpointRoles) > 0 {
-		m.bypassTransition = bypassTransition{
-			Active: true, From: owner, To: config.BypassDirect,
-			OperationID: journalID, ActivationID: activationID,
-		}
+	if len(checkpointRoles) > 0 || m.bypassTransition.Active {
+		m.clearBypassTransitionLocked()
 		m.bumpLocked()
 	}
 	return nil
