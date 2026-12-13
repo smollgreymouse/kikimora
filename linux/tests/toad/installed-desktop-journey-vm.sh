@@ -570,6 +570,21 @@ run_profiles_journey() {
     profiles_check "the generated config still has no zone" bash -c "! grep -q '^\\[\\[zones\\]\\]' /etc/kikimora/leshy/config.toml"
 
     profiles_row "14: switch A to B and back in one action each"
+    # Row 11 disconnects the effective default owner through the protected
+    # direct handover, which also records `direct` as profile A's preference.
+    # Restore A's explicit preference while its role is Ready so this row
+    # actually exercises both profile-owner handovers instead of assuming the
+    # preference from row 10 survived DISCONNECT.
+    profiles_ui_step "role-action:$PROFILES_ROLE:CONNECT"
+    profiles_wait_role "$PROFILES_ROLE" \
+        "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" \
+        90 "first role Ready before restoring profile A default"
+    profiles_ui_step "profile-default:default:$PROFILES_ROLE"
+    profiles_wait_role "$PROFILES_ROLE" \
+        "(s.get(\"profile_defaults\") or {}).get(\"default\") if s.get(\"active_profile\") == \"default\" and s[\"bypass_mode\"] == \"$PROFILES_ROLE\" else None" \
+        90 "profile A default owner restored"
+    profiles_check "marker by address through profile A before switching" \
+        profiles_marker_by_address "$dest" "$port" "$marker_a"
     profiles_ui_step "profile-switch:$PROFILES_PROFILE_B"
     profiles_snapshot
     profiles_wait_role "$PROFILES_ROLE_B" "(\"$PROFILES_PROFILE_B\", s[\"bypass_mode\"], r[\"state\"]) if s.get(\"active_profile\") == \"$PROFILES_PROFILE_B\" and s[\"bypass_mode\"] == \"$PROFILES_ROLE_B\" and not s[\"composition_transition\"][\"active\"] and r[\"state\"] == \"Ready\" and (r.get(\"publication\") or {}).get(\"published\") else None" 90 "active profile, bypass mode, second role"
