@@ -2,7 +2,7 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — installed role-config/restart и доступное закрытие ProfileDrawer PASS; DISCONNECT source fix PASS, installed verification pending — 2026-12-14
+## R8A current status — exact candidate 3849 установлен; Recovering-owner installed acceptance pending — 2026-12-14
 
 Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, статус обновлён от
 `cacb4a1`.
@@ -44,20 +44,34 @@ driver logged `profile-drawer-close: ok=true`. Архивы
 узкого разрешения прямого drain по сохранённой настроенной zone identity и
 точному selected-route journal. Полный `go test -count=1 ./internal/control`
 на Ubuntu прошёл (59.030 s, log SHA-256
-`e63d2617a3fe265edafbd7de0bc689b9f6e6a092b7bb6049d1b5fc92f7b2a91f`). Это
-source-level evidence; exact candidate ещё предстоит собрать и проверить на
-установленной ВМ. Текущий установленный кандидат 5a оставил default owner в
-Recovering с pending handover, `route_authority_ready=false`; журналы и route
-state не менялись вручную. После установки исправления сначала нужно завершить
-этот product recovery штатным путём и доказать пустые fixture/TUN/route/journal
-остатки.
+`e63d2617a3fe265edafbd7de0bc689b9f6e6a092b7bb6049d1b5fc92f7b2a91f`). Эти
+source-тесты подтверждают исправление, но не закрывают установленную приёмку.
+Candidate из source `3849b386a9d6d8cb26e266ccf2968c7c2e9257f5`
+собран штатным packaging script с Leshy `b87fea8d`; deb SHA-256
+`8a93ed6e33a93190a2531101b47b35523d79bb9852dd5f243ccb4934069f4d0e`, tar
+`ed007fb7abf14d6ef4fa400a56735578bcd329f6d48bd6c4c5438d0f6c7406f0`, UI
+`b06e2a167584ac5018043ff844c0730fba5e47f05e0fbd416e9f3bd1c289c1e3`.
+Integrated release contract PASS. `go test -p=1 -count=1 ./...` и
+`go vet ./...` на Ubuntu завершились с `RC=0` (лог SHA-256
+`dd82639e637ada3eb6a6fb00d658a55b633beeb1d40b47c095cabe051e781bb3`).
+Пакет установлен с `dpkg --verify kikimora` чистым; первая попытка apt
+configure получила `RC=100`, потому что systemd Core startup barrier истёк на
+75 s. `dpkg --configure -a` затем завершился успешно. Текущий status: Core,
+Leshy и GDM active, route authority ready; role-a остаётся default owner в
+Recovering с desired=true, `kikimora-leshy-dns.service` failed на upstream
+`example.org` SERVFAIL при выключенном peer. Checkpoint-файлы selected-routes
+и parked unreachable rows отсутствуют; TUN и endpoint rule остаются, поэтому
+acceptance harness ещё не запускался. Нужен свежий tracked role-config прогон,
+который при живой fixture создаёт bypass записи, теряет peer и через UI
+выполняет DISCONNECT в Recovering.
 
 R8A остаётся открытым. Возврат на `default` оставляет роль B Ready, поскольку
 default-профиль включает все роли; это не подтверждённое нарушение границы
-профиля. Установленный кандидат до исправления отказал на DISCONNECT для
-Recovering-роли с умершими peers; source-level regression теперь зелёный, но
-installed exact-candidate повтор ещё не пройден. Park-row quarantine trigger
-не изолирован; один Leshy startup gate ранее истёк на 1m15s. Два control-теста,
+профиля. Установленный candidate до исправления отказал на DISCONNECT для
+Recovering-роли с умершими peers; regression и full Go suite зелёные на source
+3849, installed UI scenario ещё не пройден. Park-row quarantine trigger
+не изолирован; Leshy/Core startup gate истёк на 1m15s при повторной установке.
+Два control-теста,
 ранее падавшие из-за чтения системного
 `/etc/kikimora/leshy/bypass.conf` в изолированной фикстуре, теперь используют
 собственный временный bypass-файл; оба теста, полный `internal/control`, весь

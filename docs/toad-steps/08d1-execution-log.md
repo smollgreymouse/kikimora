@@ -13418,3 +13418,34 @@ Ubuntu production readiness remain open.
   DISCONNECT/recovery; затем подтвердить отсутствие журналов, TUN, routes,
   parks и fixture state. Строки installed acceptance повторить на том же
   exact candidate после завершения recovery.
+
+## R8A: exact release 3849 и Core startup barrier — 2026-12-14
+
+- С source `3849b386a9d6d8cb26e266ccf2968c7c2e9257f5` собран штатный release
+  `1.5.0` с pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`; UI
+  переиспользован из того же UI source и совпал по SHA-256
+  `b06e2a167584ac5018043ff844c0730fba5e47f05e0fbd416e9f3bd1c289c1e3`.
+  Deb SHA-256 `8a93ed6e33a93190a2531101b47b35523d79bb9852dd5f243ccb4934069f4d0e`,
+  tar SHA-256 `ed007fb7abf14d6ef4fa400a56735578bcd329f6d48bd6c4c5438d0f6c7406f0`.
+  `test_integrated_release_packaging.sh` подтвердил payload, Qt dependencies,
+  policy/services и build-info с точным source/Leshy ref.
+- На exact source 3849 `go test -p=1 -count=1 ./...` и `go vet ./...` на
+  Ubuntu прошли с `RC=0`. Go log
+  `/var/tmp/kikimora-r8a-3849b38-go-all.log`, SHA-256
+  `dd82639e637ada3eb6a6fb00d658a55b633beeb1d40b47c095cabe051e781bb3`;
+  `go-vet.log` пустой, SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
+- Установка deb через `apt-get --reinstall` остановилась с `RC=100`: systemd
+  `wait-startup-barrier --timeout=75s` не пропустил Core. После завершения
+  старта Core и route recovery обычный `dpkg --configure -a` завершился
+  успешно; пакет `install ok installed`, `dpkg --verify kikimora` чист.
+  Core/GDM/Leshy active, `route_authority_ready=true`; role-a пока Recovering,
+  desired и остаётся default owner. Leshy-DNS unit failed на upstream
+  `example.org` SERVFAIL в то время, когда peer role-a был выключен. На этой
+  проверке selected-route checkpoint и unreachable park rows отсутствовали;
+  TUN role-a и endpoint rule оставались. Ни journal, checkpoint, unit state,
+  ни kernel routes вручную не редактировали.
+- Tracked `role-config` harness расширен supplemental сценарием: создать живую
+  bypass DNS route, выключить fixture peers, подтвердить `Recovering` и
+  сохранённый route ownership, вызвать DISCONNECT через installed UI, затем
+  проверить direct/Stopped/clean routes и восстановить fixture для строк
+  19–21/26. `bash -n` на Ubuntu и exact installed phase ещё не запускались.

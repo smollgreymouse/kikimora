@@ -941,6 +941,50 @@ run_role_config_recovery_journey() {
         bash -c '! test -e /var/lib/kikimora/core/role-config-update.json'
     profiles_check "the host default route and LAN path remain unchanged" profiles_host_path_unchanged
 
+    profiles_row "supplemental: DISCONNECT a Recovering owner with live bypass records"
+    address="$(profiles_name_address)"
+    [[ -n "$address" ]] || fail "role-config: Leshy did not resolve $PROFILES_NAME before peer loss"
+    answer="$(curl -s -m 8 "http://$PROFILES_NAME/" 2>/dev/null || true)"
+    profiles_check "the default owner's live DNS route carries the fixture marker" test "$answer" = "$marker_a"
+    profiles_wait_role "$PROFILES_ROLE" \
+        "r.get(\"selected_routes\", {}).get(\"active\", 0) if r[\"state\"] == \"Ready\" and r.get(\"selected_routes\", {}).get(\"active\", 0) > 0 else None" \
+        15 "a selected bypass route is active before peer loss"
+
+    AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
+        bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" down "$FIXTURE_DIR" \
+        >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: could not stop the fixture peers for the recovery regression"
+    profiles_wait_role "$PROFILES_ROLE" \
+        "(r[\"state\"], (r.get(\"publication\") or {}).get(\"published\"), r.get(\"selected_routes\", {}).get(\"active\", 0)) if r[\"state\"] == \"Recovering\" and not (r.get(\"publication\") or {}).get(\"published\") and r.get(\"selected_routes\", {}).get(\"active\", 0) > 0 else None" \
+        60 "the default owner is Recovering with its selected route evidence retained"
+    profiles_check "route authority stays ready before the operator action" \
+        bash -c 'kk status --json | grep -q "\"route_authority_ready\":true" && ! kk status --json | grep -q "\"route_authority_error\":\""'
+    profiles_ui_step "role-action:$PROFILES_ROLE:DISCONNECT"
+    profiles_wait_role "$PROFILES_ROLE" \
+        "(s[\"bypass_mode\"], r[\"state\"], r.get(\"desired_enabled\")) if s[\"bypass_mode\"] == \"direct\" and r[\"state\"] == \"Stopped\" and not r.get(\"desired_enabled\") and s.get(\"route_authority_ready\") else None" \
+        90 "DISCONNECT drains the Recovering owner and commits direct"
+    profiles_check "DISCONNECT removes all selected-route checkpoints" profiles_no_selected_route_entries
+    profiles_check "DISCONNECT removes the role interface" bash -c "! ip link show dev kk-$PROFILES_ROLE"
+    profiles_check "DISCONNECT removes the endpoint policy rule" bash -c '! ip -4 rule show | grep -q 51890'
+    profiles_check "DISCONNECT leaves no parked unreachable route" \
+        bash -c '! ip -4 route show table all type unreachable | grep -q .'
+
+    AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
+        bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" up "$FIXTURE_DIR" \
+        >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: the fixture did not recover after the DISCONNECT regression"
+    AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
+        bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" selftest "$FIXTURE_DIR" \
+        >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: fixture selftest failed after the DISCONNECT regression"
+    profiles_ui_step "role-action:$PROFILES_ROLE:CONNECT"
+    profiles_wait_role "$PROFILES_ROLE" \
+        "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") and (r.get(\"publication\") or {}).get(\"published\") else None" \
+        90 "role A reconnects after the Recovering-owner DISCONNECT"
+    profiles_check "role A still carries the fixture marker after reconnect" \
+        profiles_marker_by_address "$dest" "$port" "$marker_a"
+    profiles_ui_step "default:$PROFILES_ROLE"
+    profiles_wait_role "$PROFILES_ROLE" \
+        "s[\"bypass_mode\"] if s[\"bypass_mode\"] == \"$PROFILES_ROLE\" and r[\"state\"] == \"Ready\" else None" \
+        60 "role A becomes the default owner again after the recovery regression"
+
     profiles_row "19: restart the UI through the installed desktop entry"
     ui_before="$(pgrep -u "$JOURNEY_USER" -x kikimora-ui | head -1)"
     [[ -n "$ui_before" ]] || fail "role-config: the UI was not running before its restart"
