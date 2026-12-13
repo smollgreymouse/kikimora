@@ -1137,7 +1137,7 @@ def profile_step_default(app, window, target, combo_name=DEFAULT_ROUTE_COMBO):
     option = DIRECT_OPTION if target == "direct" else target
     # The role detail drawer covers the main page; its combo is not live.
     close_role_drawer(app)
-    select_combo_item(showing_combo(app, combo_name, "default"), option, "default")
+    select_combo_item(showing_combo(app, combo_name, "default"), option, "default", app)
     log_step("profile-default", True, "selected %r in %r" % (option, combo_name))
 
 
