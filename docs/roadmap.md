@@ -2,29 +2,44 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — validation ownership fix, exact run pending 2026-12-14
+## R8A current status — exact role-config/restart PASS 2026-12-14
 
-На exact-кандидате `77aa146` tracked installed harness подтвердил SHA/payload,
-но строка 15 стала красной: replacement generation
-`1797196170856012987` передал `peer-A`, а Core не завершил validation/Ready
-до таймаута Apply; журнал остался `rollback_unproven`,
-`route_authority_ready=false`. Trace и новая VM-регрессия подтвердили причину:
-quiesced snapshot старого Toad сохраняет `RouteReady=true`, и фоновый
-validation/recovery может завладеть слотом старого процесса во время Apply.
-Его завершение не снимает `validationInFlight` после замены процесса, поэтому
-validation нового поколения блокируется.
+Исправление validation ownership вошло в `a63ce34477a5697369d6ed4f2d75842010c42502`.
+Чистый exact-кандидат 1.5.0 собран штатным packaging с pinned Leshy
+`b87fea8d0145f9c5261b9854f8af2ac659fc0695`: deb SHA-256
+`7501e065bcd80da96bdf9c6a69d93154d8a9473f238b2bf77287e1afa9bf2554`, Core
+`c6df3f5a3ec45f8e5841f4790711f580c89cd4a27f366c4218550ceb75ca5f00`, UI
+`287107a3b2a51f38ffe1443c790d15b18800f64620c105022fb57e61f5b352f4`.
+Tracked `--phase role-config` побайтно подтвердил установленный Core/UI/
+build-info и завершился `HARNESS_RC=0`, 36 PASS. На exact-кандидате прошли
+строки 15–16, 19–21, 26 и restart-сценарий строки 11: display изменён через
+safe reload на новой generation, endpoint сохранён; единственная invalid
+правка отклонена, старая конфигурация осталась Ready на прежней generation и
+продолжила передавать fixture marker; UI перезапущен через installed desktop
+entry; Core перезапущен с подключённым default owner и снова прошёл Ready;
+DisconnectAll доказал all-off без интерфейсов, выбранных маршрутов, endpoint
+rules, park rows и журналов.
 
-На исходнике ВМ regression test красный до исправления и зелёный после; связанный
-набор role-config/validation прошёл. Полный `internal/control` завершился с
-двумя ранее известными падениями `TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay`
-и `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay`; причина этих
-падений остаётся открытой. Исправление ограничивает validation конкретным
-поколением, подавляет старый validation/recovery во время Apply и освобождает
-старый validation owner при замене. Exact-кандидат с исправлением ещё не собран
-и не установлен; установленная приёмка строк 15–16, 19–21, 26 и restart-сценарий
-строки 11 остаётся открытой. Перед ней нужно штатно завершить сохранённое
-восстановление `rollback_unproven`, не редактируя журнал вручную. Архивы
-`/var/tmp/kikimora-r8b-*` сохранены.
+Exact evidence: VM log `/var/tmp/kikimora-r8a-a63ce34-role-config2.log`,
+steps `/var/tmp/kikimora-r8a-a63ce34-role-config2-artifacts/role-config-steps.log`,
+harness SHA-256 `bba07215dad902ee014046ce362a72aa4ef7b70a8e2450d588c416034e283b98`,
+run log SHA-256 `3dba83176f69ea8cf23f0ec61bfc443cbab17107d7e2fb20941e6bbcf33ccd2b`,
+steps SHA-256 `e6e0f0cc1c2418a84d398eeba5f587410cfdd7931d1f2854a78d864a2ad30097`.
+Первый запуск остановился до начала строк на несовпавшем fixture manifest;
+повтор использовал сохранённую fixture с совпадающими ключами, не печатая их.
+После cleanup Core/GDM/Leshy/DNS active, обе роли Stopped/undesired, route
+authority healthy, fixture namespaces/journals отсутствуют. Архивы
+`/var/tmp/kikimora-r8b-*` не тронуты.
+
+R8A в целом остаётся открытым: решения требуют сохранение внецелевой Ready-роли
+при возврате на default, доступная кнопка закрытия ProfileDrawer и поведение
+Disconnect для Recovering-роли с умершими peers. Кроме того, не изолирован
+park-row quarantine trigger, одна установка пакета ранее не прошла Leshy
+startup gate за 1m15s, а два известных control-теста остаются красными как до,
+так и после этого исправления. Строки 12–14, 17 и 18 ранее прошли на
+`ec1506c`; полный набор не пересчитан на текущем кандидате. R8A остаётся
+текущим этапом; порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R
+сохраняется, нативный C8R не начинать.
 
 Текущий этап — R8A, ветка `codex/kikimora-r8a-ubuntu-acceptance`. Порядок:
 R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R; нативный C8R не начинать.

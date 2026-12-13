@@ -13198,6 +13198,64 @@ Ubuntu production readiness remain open.
   Следующий этап: чистый exact release из закоммиченного HEAD, штатное
   восстановление VM-журнала и tracked installed `--phase role-config`.
 
+## R8A: exact role-config/restart acceptance PASS — 2026-12-14
+
+- Commit `a63ce34477a5697369d6ed4f2d75842010c42502` собран из clean checkout
+  штатным `packaging/linux/build-release.sh` с UI, собранным из того же source
+  SHA, и установленным Leshy `0.6.0` из pinned SHA
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`. Build-info: version `1.5.0`,
+  build type `release`, exact `source_sha` и Leshy SHA. SHA-256: deb
+  `7501e065bcd80da96bdf9c6a69d93154d8a9473f238b2bf77287e1afa9bf2554`, Core
+  `c6df3f5a3ec45f8e5841f4790711f580c89cd4a27f366c4218550ceb75ca5f00`, UI
+  `287107a3b2a51f38ffe1443c790d15b18800f64620c105022fb57e61f5b352f4`,
+  build-info `db72f3d0d495a5d0279ca44aa3c42130c5612229c3a98793724ca9a83de42b1a`.
+  `SHA256SUMS` прошёл, build-info проверен из распакованного deb.
+- Сохранённый `rollback_unproven` восстановлен только штатным offline
+  `recover-interrupted-role-update --confirm-disconnect-all` и обычным Core
+  startup. Перед этим две конфигурации default-route скопированы с сохранением
+  mode/owner и хешей; `default` и bypass атомарно переведены на `direct`, чтобы
+  удовлетворить recovery precondition. После старта Core доказал all-off,
+  восстановил старый role TOML по undo-хешу, удалил связанные журналы штатным
+  путём. Роли Stopped/undesired, bypass direct, services active.
+- Первый точный harness вызов использовал `/var/tmp/kikimora-w67-fixture`;
+  корректно остановился до запуска journey, потому что manifest не совпал с
+  уже импортированными peer keys. Ни один acceptance row не засчитан. По
+  fingerprint comparison без раскрытия ключей выбрана сохранённая matching
+  fixture `/var/tmp/kikimora-r8a-3f611da-w67-fixture`; manifest совпадает с
+  `/var/tmp/kikimora-w67-step2-fixture` (SHA-256
+  `ef6d47292126ecce9cdb7ce1cbf4761b4f55e1bd5bbee4927431b5518f41f7e0`).
+- Tracked `linux/tests/toad/installed-desktop-journey-vm.sh --phase role-config`
+  из exact checkout `a63ce34` установил/проверил без повторной переустановки
+  candidate bytes; Core, UI и build-info совпали с deb. Harness SHA-256
+  `bba07215dad902ee014046ce362a72aa4ef7b70a8e2450d588c416034e283b98`, log
+  SHA-256 `3dba83176f69ea8cf23f0ec61bfc443cbab17107d7e2fb20941e6bbcf33ccd2b`,
+  `HARNESS_RC=0`; `role-config-steps.log` SHA-256
+  `e6e0f0cc1c2418a84d398eeba5f587410cfdd7931d1f2854a78d864a2ad30097`, 36 PASS.
+- Строка 15: видимый display изменился через connected-role safe reload;
+  новая generation стала Ready, endpoint сохранился, replacement tunnel передал
+  `peer-A`, default owner/route authority и host route остались здоровыми.
+  Строка 16: одна invalid display-правка была видимо отклонена; configured
+  display и endpoint не изменились, generation осталась прежней, роль осталась
+  Ready и старая конфигурация снова передала `peer-A`; journal отсутствовал.
+- Строки 19–21 и row 11: UI перезапущен через installed desktop entry без
+  перезапуска Core; затем явный Core restart вернулся без auto-restart, та же
+  подключённая default-owner роль стала Ready, сохранила marker и host LAN;
+  UI остался авторизованным и готовым к действиям. Строка 26: UI DisconnectAll
+  остановил все роли; интерфейсы, selected routes/checkpoints, endpoint policy
+  rules, parked unreachable routes и update journal отсутствовали; route
+  authority и LAN/default path оставались здоровыми.
+- EXIT cleanup убрал fixture namespaces/NAT, временное polkit rule и UI process.
+  После run GDM/Core/Leshy/Leshy-DNS active, роли Stopped/undesired, оба journal
+  отсутствовали; архивы `/var/tmp/kikimora-r8b-*` сохранены. Лог и UI-driver
+  артефакты лежат в `/var/tmp/kikimora-r8a-a63ce34-role-config2-artifacts`.
+- Этот exact installed run закрывает requested rows 15–16, 19–21, 26 и row 11
+  restart scenario. Он не закрывает другие R8A замечания: профильная роль вне
+  целевого профиля остаётся Ready после возврата на default, у ProfileDrawer
+  нет доступной close-кнопки, disconnect для Recovering с dead peers отказал,
+  park-row quarantine trigger не изолирован; два default-policy control test
+  падают и до/после исправления. Полный `internal/control` после правки: 2
+  известные падения, остальные тесты пакета прошли.
+
 ## R8A: recovery green и исправление role-config preflight — 2026-12-13
 
 - Кандидат `6e52a9f` собран штатным `packaging/linux/build-release.sh` из
