@@ -589,6 +589,31 @@ def pressable(node):
         return False
 
 
+def role_accessible_names(role):
+    """Return the stable role id and its current UI display names.
+
+    The role card's Accessible.name follows the editable display name. After
+    a successful rename, looking up only the role id cannot reopen the card
+    for the rejected-edit proof. Core status remains the authority for mapping
+    that mutable label back to the requested role.
+    """
+    names = [role]
+    try:
+        status = subprocess.run(["kk", "status", "--json"], check=True,
+                                capture_output=True, text=True, timeout=5)
+        snapshot = json.loads(status.stdout)
+        item = next((entry for entry in snapshot.get("roles", [])
+                     if entry.get("id") == role), None)
+        if item is not None:
+            configured = item.get("configured") or {}
+            names.extend((item.get("id"), item.get("label"),
+                          configured.get("display_name")))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return list(dict.fromkeys(name for name in names
+                              if isinstance(name, str) and name))
+
+
 def ydotool(*args):
     subprocess.run(["ydotool", *args], env=TOOL_ENV, check=True, timeout=60,
                    capture_output=True)
@@ -840,7 +865,9 @@ def profile_step_role_action(app, window, role, button):
         raise RuntimeError("unsupported role action %r" % button)
 
     close_role_drawer(app)
-    cards = [n for n in named_nodes(app, role, BUTTON_ROLES) if is_showing(n)]
+    role_names = role_accessible_names(role)
+    cards = [node for name in role_names
+             for node in named_nodes(app, name, BUTTON_ROLES) if is_showing(node)]
     if not cards:
         raise RuntimeError("no showing card for role %r; tree: %s"
                            % (role, dump_tree(window, "role-action-card")))
@@ -848,7 +875,7 @@ def profile_step_role_action(app, window, role, button):
     for _ in range(3):
         invoke_action(cards[0], "click")
         drawer = wait_until(lambda: active_role_drawer(app), 8.0)
-        if drawer is not None and named_nodes(drawer, role):
+        if drawer is not None and any(named_nodes(drawer, name) for name in role_names):
             opened = True
             break
     if not opened:
@@ -874,7 +901,9 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
     if field not in field_names:
         raise RuntimeError("role-config field must be display or endpoint")
     close_role_drawer(app)
-    cards = [n for n in named_nodes(app, role, BUTTON_ROLES) if is_showing(n)]
+    role_names = role_accessible_names(role)
+    cards = [node for name in role_names
+             for node in named_nodes(app, name, BUTTON_ROLES) if is_showing(node)]
     if not cards:
         raise RuntimeError("no showing card for role %r; tree: %s"
                            % (role, dump_tree(window, "role-config")))
@@ -891,7 +920,7 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
     if drawer is None:
         raise RuntimeError("the showing role drawer has no accessible detail panel; tree: %s"
                            % dump_tree(window, "role-config-active-panel"))
-    if not named_nodes(drawer, role):
+    if not any(named_nodes(drawer, name) for name in role_names):
         raise RuntimeError("the active detail panel does not identify role %r; tree: %s"
                            % (role, dump_tree(window, "role-config-active-role")))
     inputs = wait_until(
