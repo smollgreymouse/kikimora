@@ -840,7 +840,13 @@ func (m *SelectedRouteManager) BeginBypassHandoverJournal(sourceRole, targetRole
 		return "", false, fmt.Errorf("bypass handover source-role runtime is unavailable")
 	}
 	sourceRuntime, sourceReady := m.roleRuntime(sourceRole)
-	if !sourceReady || !sourceRuntime.Publication.Published || sourceRuntime.Publication.Zone == "" {
+	// The product snapshot keeps the configured zone identity after a
+	// publication is withdrawn. A direct drain has no role target to receive
+	// traffic, so it may rely on that identity plus the exact selected-route
+	// journal even when the source peer is recovering. Role-to-role handovers
+	// still require the live source publication below.
+	if !sourceReady || sourceRuntime.Publication.Zone == "" ||
+		(!sourceRuntime.Publication.Published && !directTarget) {
 		return "", false, fmt.Errorf("bypass handover source role %q has no verified zone publication", sourceRole)
 	}
 	bindTransition := func(operationID string) error {
@@ -969,7 +975,11 @@ func (m *SelectedRouteManager) validateBypassHandoverBinding(handover *BypassHan
 		return fmt.Errorf("the bypass handover source-role runtime is unavailable")
 	}
 	source, ok := m.roleRuntime(handover.SourceRole)
-	if !ok || !source.Publication.Published || source.Publication.Zone != handover.SourceZone {
+	// Keep the direct-drain exception narrow at replay time as well: the
+	// configured source zone and marker/activation fence must still match, and
+	// no unpublished source can authorize a handover to another role.
+	if !ok || source.Publication.Zone != handover.SourceZone ||
+		(!source.Publication.Published && handover.TargetKind != routing.HandoverTargetDirect) {
 		return fmt.Errorf("the bypass handover source role %q no longer has its verified zone publication", handover.SourceRole)
 	}
 	return nil

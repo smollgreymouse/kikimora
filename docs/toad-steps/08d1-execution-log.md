@@ -13395,3 +13395,26 @@ Ubuntu production readiness remain open.
   publication; durable recovery остался pending и `route_authority_ready`
   закрыт. Это отдельный продуктовый отказ R8A, требующий безопасного recovery
   и regression до повторного acceptance.
+
+## R8A: DISCONNECT Recovering owner — source red/green — 2026-12-14
+
+- Добавлен tracked regression `TestDisconnectDefaultRoleDrainsRecoveringOwnerWithoutPublication`.
+  На прежнем source `5a0c9b9` он красный: `DisconnectDefaultRole` отказал до
+  mutation с `bypass handover source role "one" has no verified zone
+  publication`. ВМ запускала тест в source checkout через `scripts/lab/vm.py`
+  после передачи только committed test file helper-ом.
+- В direct handover разрешена сохранённая настроенная source-zone identity,
+  когда Leshy publication временно снята: exact route registry, activation
+  fence, marker-managed роль и durable journal по-прежнему обязательны.
+  Handover к другой роли по-прежнему требует живой publication. Тот же tracked
+  тест после исправления прошёл на Ubuntu (`ok`, 0.008 s).
+- Полный `go test -count=1 ./internal/control` на Ubuntu прошёл за 59.030 s,
+  `RC=0`; log `/var/tmp/kikimora-r8a-disconnect-control-green.log`, SHA-256
+  `e63d2617a3fe265edafbd7de0bc689b9f6e6a092b7bb6049d1b5fc92f7b2a91f`.
+- Установленный пакет 5a всё ещё имеет сохранённый pending handover из красного
+  UI-прогона (`route_authority_ready=false`). Не редактировали его журналы,
+  selected-route state или маршруты вручную. После commit нужно собрать exact
+  release, установить его и завершить восстановление штатным продуктовым
+  DISCONNECT/recovery; затем подтвердить отсутствие журналов, TUN, routes,
+  parks и fixture state. Строки installed acceptance повторить на том же
+  exact candidate после завершения recovery.

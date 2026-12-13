@@ -2,7 +2,7 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — installed role-config/restart и доступное закрытие ProfileDrawer PASS 2026-12-14
+## R8A current status — installed role-config/restart и доступное закрытие ProfileDrawer PASS; DISCONNECT source fix PASS, installed verification pending — 2026-12-14
 
 Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, статус обновлён от
 `cacb4a1`.
@@ -38,11 +38,27 @@ Tracked VM harness SHA-256
 driver logged `profile-drawer-close: ok=true`. Архивы
 `/var/tmp/kikimora-r8b-*` не тронуты.
 
+Для отказа `DISCONNECT` на Recovering-роли добавлен regression
+`TestDisconnectDefaultRoleDrainsRecoveringOwnerWithoutPublication`. Он был
+красным на прежнем коде с `no verified zone publication`, затем прошёл после
+узкого разрешения прямого drain по сохранённой настроенной zone identity и
+точному selected-route journal. Полный `go test -count=1 ./internal/control`
+на Ubuntu прошёл (59.030 s, log SHA-256
+`e63d2617a3fe265edafbd7de0bc689b9f6e6a092b7bb6049d1b5fc92f7b2a91f`). Это
+source-level evidence; exact candidate ещё предстоит собрать и проверить на
+установленной ВМ. Текущий установленный кандидат 5a оставил default owner в
+Recovering с pending handover, `route_authority_ready=false`; журналы и route
+state не менялись вручную. После установки исправления сначала нужно завершить
+этот product recovery штатным путём и доказать пустые fixture/TUN/route/journal
+остатки.
+
 R8A остаётся открытым. Возврат на `default` оставляет роль B Ready, поскольку
 default-профиль включает все роли; это не подтверждённое нарушение границы
-профиля. DISCONNECT для Recovering-роли с умершими peers отказал; park-row
-quarantine trigger не изолирован; один Leshy startup gate ранее истёк на
-1m15s. Два control-теста, ранее падавшие из-за чтения системного
+профиля. Установленный кандидат до исправления отказал на DISCONNECT для
+Recovering-роли с умершими peers; source-level regression теперь зелёный, но
+installed exact-candidate повтор ещё не пройден. Park-row quarantine trigger
+не изолирован; один Leshy startup gate ранее истёк на 1m15s. Два control-теста,
+ранее падавшие из-за чтения системного
 `/etc/kikimora/leshy/bypass.conf` в изолированной фикстуре, теперь используют
 собственный временный bypass-файл; оба теста, полный `internal/control`, весь
 `go test ./...` и `go vet ./...` прошли на Ubuntu. Подробности и SHA логов — в
