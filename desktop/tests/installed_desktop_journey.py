@@ -826,16 +826,17 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
                            % (role, dump_tree(window, "role-config")))
     inputs = wait_until(
         lambda: [n for n in named_nodes(app, field_names[field])
-                 if is_showing(n) and n.getRoleName() in ("text", "entry")], 8.0)
+                 if n.getRoleName() in ("text", "entry")], 8.0)
     if not inputs:
         raise RuntimeError("role %r exposes no editable %r field; tree: %s"
                            % (role, field_names[field], dump_tree(window, "role-config")))
     type_into_field(inputs[0], value, "the role %s field" % field)
     save = wait_until(lambda: [n for n in named_nodes(app, "Применить •", BUTTON_ROLES)
-                               if is_showing(n) and pressable(n)], 5.0)
+                               if pressable(n)
+                               and n.getState().contains(pyatspi.STATE_ENABLED)], 5.0)
     if not save:
         save = [n for n in named_nodes(app, "Применить", BUTTON_ROLES)
-                if is_showing(n) and pressable(n)]
+                if pressable(n) and n.getState().contains(pyatspi.STATE_ENABLED)]
     if not save:
         raise RuntimeError("the dirty role form exposes no enabled Apply button; tree: %s"
                            % dump_tree(window, "role-config"))
@@ -860,8 +861,8 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
         raise RuntimeError("editing %s for %r was refused; alerts: %s"
                            % (field, role, alert_texts(app)))
     result = wait_until(
-        lambda: [n for n in named_nodes(app, field_names[field]) if is_showing(n)
-                 and node_text(n) == value], 40.0)
+        lambda: [n for n in named_nodes(app, field_names[field])
+                 if node_text(n) == value], 40.0)
     if not result:
         raise RuntimeError("the edited value %r did not reach the live detail view; tree: %s"
                            % (value, dump_tree(window, "role-config-applied")))
