@@ -59,7 +59,8 @@ func attachRoleUpdateStopRequest(t *testing.T, stateDir string, update RoleConfi
 		t.Fatal(err)
 	}
 	journal.StopRequest = &ProfileSwitchStopRequest{
-		ID: requestID, SwitchID: journal.ID, Intent: "all_off",
+		ID: requestID, SwitchID: journal.ID, ActivationID: update.ActivationID,
+		ModeGeneration: update.ModeGeneration, Intent: "all_off",
 		InterruptedRoleUpdate: &InterruptedRoleUpdate{
 			ID: update.ID, Role: update.Role, Token: update.Token,
 			ActivationID: update.ActivationID, ModeGeneration: update.ModeGeneration,

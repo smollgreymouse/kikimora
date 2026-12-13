@@ -24,6 +24,9 @@
 #                 product needs an operator for: it requires the core to run
 #                 in managed mode (the desktop cannot enable it; `kk start`)
 #                 and enables the DNS integration with `kk dns enable`.
+#   role-config — resume rows 15-16 and 19-21/26 on an installed candidate
+#                 that already has the two W6 fixture roles; it does not
+#                 reinstall, remove product data, or clean the VM state.
 #
 # Session launch contract (W6.7 step 3): `gtk-launch kikimora` must run in the
 # local active GNOME session so the installed package desktop entry is the one
@@ -43,10 +46,10 @@
 #       --expected-deb-sha256 <64hex> \
 #       --user greymouse \
 #       --artifact-dir /abs/dir \
-#       --phase fresh|post-reboot|profiles \
+#       --phase fresh|post-reboot|profiles|role-config \
 #       [--autostart off|on]  # post-reboot sequence: on, reboot, then off
 #       [--fixture-dir /abs/dir --awg-ref-bin /abs/bin --awg-keygen-bin /abs/bin]
-#                              # profiles phase: the private fixture directory
+#                              # profiles/role-config phases: the private fixture directory
 #                              # (0700) and the reference-peer binaries
 set -Eeuo pipefail
 
@@ -79,7 +82,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-case "$PHASE" in fresh|post-reboot|profiles) ;; *) echo "--phase must be fresh|post-reboot|profiles" >&2; exit 2 ;; esac
+case "$PHASE" in fresh|post-reboot|profiles|role-config) ;; *) echo "--phase must be fresh|post-reboot|profiles|role-config" >&2; exit 2 ;; esac
 case "$AUTOSTART" in off|on) ;; *) echo "--autostart must be off|on" >&2; exit 2 ;; esac
 [[ -n "$EXPECTED_VERSION" ]] || { echo "--expected-version is required" >&2; exit 2; }
 case "$JOURNEY_USER" in
@@ -94,7 +97,7 @@ case "$EXPECTED_DEB_SHA256" in *[!0-9a-f]*) echo "--expected-deb-sha256 must be 
 [[ -f "$CANDIDATE" && "$CANDIDATE" = /* ]] || { echo "--candidate must be an absolute file path" >&2; exit 2; }
 [[ -d "$ARTIFACT_DIR" && "$ARTIFACT_DIR" = /* ]] || { echo "--artifact-dir must be an absolute directory" >&2; exit 2; }
 [[ "$(id -u)" -eq 0 ]] || { echo "must run as root" >&2; exit 2; }
-if [[ "$PHASE" == profiles ]]; then
+if [[ "$PHASE" == profiles || "$PHASE" == role-config ]]; then
     # The fixture keeps synthetic key material: a real private directory only.
     [[ -d "$FIXTURE_DIR" && ! -L "$FIXTURE_DIR" ]] || { echo "--fixture-dir must be a real directory" >&2; exit 2; }
     [[ "$(stat -c '%a' "$FIXTURE_DIR")" == 700 ]] || { echo "--fixture-dir must be mode 0700" >&2; exit 2; }
@@ -106,6 +109,8 @@ fi
 
 CANDIDATE="$(readlink -f "$CANDIDATE")"
 ARTIFACT_DIR="$(readlink -f "$ARTIFACT_DIR")"
+PROFILES_STEPS_LOG="$ARTIFACT_DIR/profiles-steps.log"
+PROFILES_CHECKS_LOG="$ARTIFACT_DIR/profiles-checks.log"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 JOURNEY_PY="$SCRIPT_DIR/../../../desktop/tests/installed_desktop_journey.py"
 [[ -f "$JOURNEY_PY" ]] || { echo "journey driver missing: $JOURNEY_PY" >&2; exit 2; }
@@ -153,7 +158,7 @@ note "phase=$PHASE autostart=$AUTOSTART user=$JOURNEY_USER candidate=$CANDIDATE"
 # Fail closed unless the operator's protected recovery copy is still present.
 # This checks only the directory entry; it never reads or prints profile data.
 PROTECTED_RECOVERY_DIR="/var/tmp/kikimora-w6-20261207"
-if [[ "$PHASE" != profiles ]]; then
+if [[ "$PHASE" != profiles && "$PHASE" != role-config ]]; then
     [[ -d "$PROTECTED_RECOVERY_DIR" && ! -L "$PROTECTED_RECOVERY_DIR" ]] \
         || fail "protected recovery backup is missing or is not a real directory: $PROTECTED_RECOVERY_DIR"
 fi
@@ -223,11 +228,11 @@ profiles_wait_role() {
         [[ "$value" != "None" ]] && break
         sleep 1
     done
-    printf '    %s: %s\n' "$what" "$value" | tee -a "$ARTIFACT_DIR/profiles-steps.log"
+    printf '    %s: %s\n' "$what" "$value" | tee -a "$PROFILES_STEPS_LOG"
     [[ "$value" != "None" && "$value" != "False" ]] || fail "profiles: $what was not reached (last: $value)"
 }
 
-profiles_row() { printf '\nROW %s\n' "$1" | tee -a "$ARTIFACT_DIR/profiles-steps.log"; }
+profiles_row() { printf '\nROW %s\n' "$1" | tee -a "$PROFILES_STEPS_LOG"; }
 profiles_no_restart() {
     # profiles_no_restart <rows>: the core unit kept its invocation since the
     # last controlled start. The systemd invocation changes on every start,
@@ -274,17 +279,34 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
     # authority. The UI reconnects on its own; the step waits for its button.
     profiles_ui_step "wait-mutation"
 }
-profiles_note() { printf '    %s\n' "$*" | tee -a "$ARTIFACT_DIR/profiles-steps.log"; }
+profiles_note() { printf '    %s\n' "$*" | tee -a "$PROFILES_STEPS_LOG"; }
 
 profiles_check() {
     # profiles_check <label> <command...>: record the outcome, fail closed.
     local label="$1"; shift
-    if "$@" >>"$ARTIFACT_DIR/profiles-checks.log" 2>&1; then
-        printf '    PASS %s\n' "$label" | tee -a "$ARTIFACT_DIR/profiles-steps.log"
+    if "$@" >>"$PROFILES_CHECKS_LOG" 2>&1; then
+        printf '    PASS %s\n' "$label" | tee -a "$PROFILES_STEPS_LOG"
     else
-        printf '    FAIL %s (see profiles-checks.log)\n' "$label" | tee -a "$ARTIFACT_DIR/profiles-steps.log"
+        printf '    FAIL %s (see %s)\n' "$label" "$PROFILES_CHECKS_LOG" | tee -a "$PROFILES_STEPS_LOG"
         fail "profiles: $label"
     fi
+}
+
+profiles_no_selected_route_entries() {
+    # A missing checkpoint is safe; every checkpoint that remains must be
+    # structurally readable and contain no selected routes.
+    python3 -c 'import json,pathlib,sys
+root = pathlib.Path("/var/lib/kikimora/toads")
+for path in sorted(root.glob("*/selected-routes.json")):
+    try:
+        checkpoint = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as error:
+        sys.exit("unreadable selected-route checkpoint %s: %s" % (path, error))
+    entries = checkpoint.get("entries")
+    if not isinstance(entries, list):
+        sys.exit("selected-route checkpoint has no entries list: %s" % path)
+    if entries:
+        sys.exit("selected routes remain in %s: %d" % (path, len(entries)))'
 }
 
 profiles_ui_step() {
@@ -353,8 +375,10 @@ profiles_name_address() {
 
 run_profiles_journey() {
     local dest port marker_a marker_b address answer
-    : >"$ARTIFACT_DIR/profiles-steps.log"
-    : >"$ARTIFACT_DIR/profiles-checks.log"
+    PROFILES_STEPS_LOG="$ARTIFACT_DIR/profiles-steps.log"
+    PROFILES_CHECKS_LOG="$ARTIFACT_DIR/profiles-checks.log"
+    : >"$PROFILES_STEPS_LOG"
+    : >"$PROFILES_CHECKS_LOG"
 
     profiles_row "preconditions"
     systemctl is-active --quiet kikimora-core.service || fail "profiles: kikimora-core.service is not active"
@@ -366,7 +390,7 @@ run_profiles_journey() {
     [[ "$(profiles_json "len(s.get(\"roles\", []))")" == "0" ]] \
         || fail "profiles: the install already carries roles; the journey starts from none"
     profiles_note "managed mode: generation $(profiles_json "s.get(\"mode_generation\")")"
-    kk dns enable >>"$ARTIFACT_DIR/profiles-checks.log" 2>&1 || fail "profiles: kk dns enable failed"
+    kk dns enable >>"$PROFILES_CHECKS_LOG" 2>&1 || fail "profiles: kk dns enable failed"
     profiles_note "DNS integration: $(kk dns status 2>/dev/null | head -1)"
 
     AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
@@ -677,13 +701,167 @@ run_profiles_journey() {
     profiles_check "ip rules are the ones the phase started with" profiles_rules_unchanged "$PROFILES_INITIAL_RULES"
     profiles_snapshot
     cp "$ARTIFACT_DIR/core-snapshot.json" "$ARTIFACT_DIR/core-snapshot-final.json"
-    printf 'profiles_journey_complete\n' | tee -a "$ARTIFACT_DIR/profiles-steps.log"
+    printf 'profiles_journey_complete\n' | tee -a "$PROFILES_STEPS_LOG"
+}
+
+run_role_config_recovery_journey() {
+    local old_display old_endpoint old_generation new_generation ui_before ui_after core_before
+    local core_before_ui core_restarts_before
+    local dest port marker_a fixture_state
+    PROFILES_STEPS_LOG="$ARTIFACT_DIR/role-config-steps.log"
+    PROFILES_CHECKS_LOG="$ARTIFACT_DIR/role-config-checks.log"
+    : >"$PROFILES_STEPS_LOG"
+    : >"$PROFILES_CHECKS_LOG"
+    core_before_ui="$(systemctl show kikimora-core -p InvocationID --value)"
+    printf '%s\n' "$core_before_ui" >"$ARTIFACT_DIR/core-invocation-before-ui-restart.txt"
+    profiles_row "preconditions for rows 15-16, 19-21, 26"
+    systemctl is-active --quiet kikimora-core.service || fail "role-config: kikimora-core.service is not active"
+    profiles_snapshot
+    [[ "$(profiles_json 's.get("managed_mode")')" == "True" ]] \
+        || fail "role-config: managed routing is not active"
+    [[ -n "$(profiles_field "$PROFILES_ROLE" 'r["id"]')" && -n "$(profiles_field "$PROFILES_ROLE_B" 'r["id"]')" ]] \
+        || fail "role-config: expected the existing role-a and role-b fixture roles"
+    [[ "$(profiles_field "$PROFILES_ROLE" 'r["protocol"]')" == "amneziawg2" ]] \
+        || fail "role-config: role-a is not the expected AWG fixture role"
+
+    profiles_host_path
+    PROFILES_INITIAL_RULES="$(ip -4 rule show)"
+    AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
+        bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" up "$FIXTURE_DIR" \
+        >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: the fixture did not come up"
+    AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
+        bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" selftest "$FIXTURE_DIR" \
+        >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: fixture selftest failed"
+    dest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination"])' "$FIXTURE_DIR/fixture.json")"
+    port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination_port"])' "$FIXTURE_DIR/fixture.json")"
+    marker_a="$(cat "$FIXTURE_DIR/expect-a.txt")"
+    profiles_note "fixture selftest passed; marker A is $marker_a"
+
+    if [[ "$(profiles_field "$PROFILES_ROLE" 'r["state"]')" != Ready || \
+          "$(profiles_field "$PROFILES_ROLE" 'r.get("desired_enabled")')" != True ]]; then
+        profiles_ui_step "role-action:$PROFILES_ROLE:CONNECT"
+    fi
+    profiles_wait_role "$PROFILES_ROLE" "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" 90 "role A Ready before connected edit"
+    if [[ "$(profiles_json 's.get("bypass_mode")')" != "$PROFILES_ROLE" ]]; then
+        profiles_ui_step "default:$PROFILES_ROLE"
+    fi
+    profiles_wait_role "$PROFILES_ROLE" "s[\"bypass_mode\"] if s[\"bypass_mode\"] == \"$PROFILES_ROLE\" and r[\"state\"] == \"Ready\" else None" 60 "row 11 default owner before edit"
+
+    profiles_row "15: edit the connected role display through safe reload"
+    old_display="$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("display_name")')"
+    old_endpoint="$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("awg", {}).get("endpoint")')"
+    old_generation="$(profiles_field "$PROFILES_ROLE" 'r.get("generation", 0)')"
+    [[ -n "$old_display" && -n "$old_endpoint" && "$old_generation" != 0 ]] \
+        || fail "role-config: role A has no endpoint/display/generation baseline"
+    PROFILES_ROLE_DISPLAY="role-a safe reload $(date +%s)"
+    profiles_ui_step "role-config:$PROFILES_ROLE:display:$PROFILES_ROLE_DISPLAY"
+    profiles_wait_role "$PROFILES_ROLE" "(r[\"state\"], r.get(\"generation\"), (r.get(\"configured\") or {}).get(\"display_name\")) if r[\"state\"] == \"Ready\" and r.get(\"generation\", 0) > $old_generation and (r.get(\"configured\") or {}).get(\"display_name\") == \"$PROFILES_ROLE_DISPLAY\" else None" 90 "replacement generation with edited display and Ready state"
+    new_generation="$(profiles_field "$PROFILES_ROLE" 'r.get("generation", 0)')"
+    profiles_check "safe reload advances the role process generation" test "$new_generation" -gt "$old_generation"
+    profiles_check "safe reload preserves the endpoint" \
+        test "$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("awg", {}).get("endpoint")')" = "$old_endpoint"
+    profiles_check "the tunnel still carries the fixture marker after safe reload" \
+        profiles_marker_by_address "$dest" "$port" "$marker_a"
+    profiles_check "the default owner and route authority remain healthy" \
+        bash -c "kk status --json | grep -q '\"bypass_mode\":\"$PROFILES_ROLE\"' && ! kk status --json | grep -q '\"route_authority_error\":\"'"
+    profiles_check "the host default route and LAN path are unchanged" profiles_host_path_unchanged
+
+    profiles_row "16: reject one invalid edit and prove the old config still works"
+    old_generation="$new_generation"
+    profiles_ui_step "role-config-reject:$PROFILES_ROLE:display: bad "
+    profiles_snapshot
+    profiles_check "rejected edit keeps the prior configured display" \
+        test "$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("display_name")')" = "$PROFILES_ROLE_DISPLAY"
+    profiles_check "rejected edit does not replace the running generation" \
+        test "$(profiles_field "$PROFILES_ROLE" 'r.get("generation", 0)')" = "$old_generation"
+    profiles_check "rejected edit leaves the old role Ready" \
+        test "$(profiles_field "$PROFILES_ROLE" 'r.get("state")')" = Ready
+    profiles_check "rejected edit preserves the old endpoint" \
+        test "$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("awg", {}).get("endpoint")')" = "$old_endpoint"
+    profiles_check "the old config still reaches the peer after rejection" \
+        profiles_marker_by_address "$dest" "$port" "$marker_a"
+    profiles_check "rejected edit leaves no role-update journal" \
+        bash -c '! test -e /var/lib/kikimora/core/role-config-update.json'
+    profiles_check "the host default route and LAN path remain unchanged" profiles_host_path_unchanged
+
+    profiles_row "19: restart the UI through the installed desktop entry"
+    ui_before="$(pgrep -u "$JOURNEY_USER" -x kikimora-ui | head -1)"
+    [[ -n "$ui_before" ]] || fail "role-config: the UI was not running before its restart"
+    pkill -u "$JOURNEY_USER" -x kikimora-ui || fail "role-config: could not stop the old UI process"
+    for _ in $(seq 1 20); do
+        pgrep -u "$JOURNEY_USER" -x kikimora-ui >/dev/null || break
+        sleep 0.25
+    done
+    profiles_launch_ui
+    ui_after="$UI_PID"
+    [[ "$ui_after" != "$ui_before" ]] || fail "role-config: UI restart reused the old process"
+    profiles_ui_step "assert-ready"
+    profiles_check "the core stayed on the same invocation during UI restart" \
+        test "$(systemctl show kikimora-core -p InvocationID --value)" = "$core_before_ui"
+
+    profiles_row "20: restart Core with the connected default owner"
+    core_before="$(systemctl show kikimora-core -p InvocationID --value)"
+    core_restarts_before="$(systemctl show kikimora-core -p NRestarts --value)"
+    printf '%s\n' "$core_before" >"$ARTIFACT_DIR/core-invocation-before-core-restart.txt"
+    systemctl restart kikimora-core.service \
+        || fail "role-config: Core restart command failed"
+    for _ in $(seq 1 120); do
+        if systemctl is-active --quiet kikimora-core.service && \
+           kk status --json 2>/dev/null | grep -q '"startup_ready":true'; then
+            break
+        fi
+        sleep 1
+    done
+    systemctl is-active --quiet kikimora-core.service \
+        || fail "role-config: Core did not return after restart"
+    profiles_snapshot
+    profiles_wait_role "$PROFILES_ROLE" "(s[\"bypass_mode\"], r[\"state\"], r.get(\"desired_enabled\")) if s[\"bypass_mode\"] == \"$PROFILES_ROLE\" and r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" 90 "row 11 owner and connected role after Core restart"
+    profiles_check "Core has no automatic restart" test "$(systemctl show kikimora-core -p NRestarts --value)" = "$core_restarts_before"
+    profiles_check "the connected role tunnel still carries the marker after Core restart" \
+        profiles_marker_by_address "$dest" "$port" "$marker_a"
+    profiles_check "the host default route and LAN path survive Core restart" profiles_host_path_unchanged
+    profiles_ui_step "assert-ready"
+    profiles_check "the authorized UI process survived Core restart" \
+        test "$(pgrep -u "$JOURNEY_USER" -x kikimora-ui | head -1)" = "$ui_after"
+    profiles_check "Core invocation changed exactly for the requested restart" \
+        test "$(systemctl show kikimora-core -p InvocationID --value)" != "$core_before"
+
+    profiles_row "26: final DisconnectAll through the UI"
+    profiles_ui_step "disconnect-all"
+    for _ in $(seq 1 90); do
+        profiles_snapshot
+        fixture_state="$(profiles_json 'all(not(r.get("desired_enabled")) and r.get("state") == "Stopped" for r in s.get("roles", []))')"
+        [[ "$fixture_state" == True ]] && break
+        sleep 1
+    done
+    [[ "$fixture_state" == True ]] || fail "role-config: DisconnectAll did not stop every configured role"
+    profiles_check "all configured roles are Stopped and undesired" \
+        python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if all(not r.get("desired_enabled") and r.get("state")=="Stopped" for r in s.get("roles",[])) else 1)' "$ARTIFACT_DIR/core-snapshot.json"
+    profiles_check "no Kikimora TUN interface remains" bash -c '! ip -brief link | grep -q "^kk-"'
+    profiles_check "no selected route uses a Kikimora interface" bash -c '! ip -4 route show table all | grep -q " dev kk-"'
+    profiles_check "all surviving selected-route checkpoints are empty" profiles_no_selected_route_entries
+    profiles_check "no endpoint policy rule remains" bash -c '! ip -4 rule show | grep -q 51890'
+    profiles_check "no parked unreachable route remains" bash -c '! ip -4 route show table all type unreachable | grep -q .'
+    profiles_check "no role update journal remains" bash -c '! test -e /var/lib/kikimora/core/role-config-update.json'
+    profiles_check "the core remains active and route authority is healthy" \
+        bash -c 'systemctl is-active --quiet kikimora-core.service && ! kk status --json | grep -q "\"route_authority_error\":\""'
+    profiles_check "the host default route and LAN path remain unchanged" profiles_host_path_unchanged
+
+    profiles_row "fixture teardown"
+    AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
+        bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" down "$FIXTURE_DIR" \
+        >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: fixture teardown failed"
+    profiles_check "no fixture interface remains" bash -c '! ip -o link show | grep -q "w67[ab]h"'
+    profiles_check "host default route and LAN path are unchanged after fixture teardown" profiles_host_path_unchanged
+    profiles_snapshot
+    cp "$ARTIFACT_DIR/core-snapshot.json" "$ARTIFACT_DIR/core-snapshot-final.json"
+    printf 'role_config_recovery_journey_complete\n' | tee -a "$PROFILES_STEPS_LOG"
 }
 
 # ---- step 4: clean product state, install the exact candidate ----
 # Stop first: a running core would make prerm set the upgrade restart marker
 # and postinst would start the service again — that would defeat JRN-09.
-if [[ "$PHASE" != profiles ]]; then
+if [[ "$PHASE" != profiles && "$PHASE" != role-config ]]; then
     systemctl stop kikimora-core.service leshy.service 2>/dev/null || true
 fi
 # Fresh-phase hygiene only: a stale UI from a previous run must not be
@@ -711,7 +889,7 @@ fi
 # /usr/bin/kikimora-ui under the process GNOME just launched, which leaves that
 # process pointing at "kikimora-ui (deleted)". Verify the installed package
 # instead, at least as strictly as installing it again would.
-if [[ "$PHASE" == "profiles" ]]; then
+if [[ "$PHASE" == "profiles" || "$PHASE" == "role-config" ]]; then
     # The profiles phase drives what is installed; reinstalling would replace
     # the UI binary under the session and restart the core under observation.
     installed_version="$(dpkg-query -W -f='${Version}' kikimora 2>/dev/null || true)"
@@ -861,7 +1039,7 @@ A11Y_TOOLKIT="$(sudo -u "$JOURNEY_USER" env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
 
 # ---- dependency preflight ----
 command -v gtk-launch >/dev/null || fail "gtk-launch missing (install desktop-file-utils)"
-if [[ "$PHASE" == profiles ]]; then
+if [[ "$PHASE" == profiles || "$PHASE" == role-config ]]; then
     command -v dig >/dev/null || fail "dig missing (install dnsutils)"
     command -v curl >/dev/null || fail "curl missing"
     command -v ydotool >/dev/null || fail "ydotool missing"
@@ -897,7 +1075,7 @@ note "core service state: $(systemctl is-active kikimora-core.service 2>/dev/nul
 
 # ---- steps 6-7: the UI process in the local active session ----
 UI_PID=""
-if [[ "$PHASE" == profiles ]]; then
+if [[ "$PHASE" == profiles || "$PHASE" == role-config ]]; then
     profiles_launch_ui
 elif [[ "$PHASE" == "fresh" ]]; then
     # GNOME invokes the exact gtk-launch command from the temporary trigger.
@@ -1002,7 +1180,7 @@ if [[ -n "$UI_PID" ]]; then
         || fail "the UI process XDG paths do not resolve kikimora.desktop"
     [[ "$(readlink -f "$PROC_DESKTOP")" == "$(readlink -f /usr/share/applications/kikimora.desktop)" ]] \
         || fail "the UI process XDG paths resolve $PROC_DESKTOP instead of the candidate desktop entry"
-    if [[ "$PHASE" == profiles ]]; then
+    if [[ "$PHASE" == profiles || "$PHASE" == role-config ]]; then
         # Launched by gtk-launch from this harness into the captured session
         # environment: the unit is the harness's own, so only the process
         # identity and the session environment are proven above.
@@ -1053,6 +1231,9 @@ if [[ -n "$USER_XDG_CURRENT_DESKTOP" ]]; then JOURNEY_ENV+=("XDG_CURRENT_DESKTOP
 if [[ "$PHASE" == profiles ]]; then
     JOURNEY_RC=0
     run_profiles_journey || JOURNEY_RC=$?
+elif [[ "$PHASE" == role-config ]]; then
+    JOURNEY_RC=0
+    run_role_config_recovery_journey || JOURNEY_RC=$?
 elif [[ "$PHASE" == "fresh" ]]; then
     JOURNEY_RC=0
     # The journey runs as the desktop user; the log redirect must also be
@@ -1112,6 +1293,11 @@ if [[ "$PHASE" == profiles ]]; then
     grep -q "profiles_journey_complete" "$ARTIFACT_DIR/profiles-steps.log" \
         || fail "the profiles journey did not reach its last assertion"
     note "profiles journey: rows 7-11 and 18 passed on the installed candidate"
+elif [[ "$PHASE" == role-config ]]; then
+    [[ "$JOURNEY_RC" -eq 0 ]] || fail "the role-config/restart journey failed (exit $JOURNEY_RC, see $JOURNEY_LOG and $PROFILES_STEPS_LOG)"
+    grep -q "role_config_recovery_journey_complete" "$PROFILES_STEPS_LOG" \
+        || fail "the role-config/restart journey did not reach its last assertion"
+    note "role-config journey: rows 15-16, 19-21, 26 and row 11 restart proof passed"
 elif [[ "$PHASE" == "fresh" ]]; then
     if [[ "$JOURNEY_RC" -ne 0 ]]; then
         fail "the journey did not authorize the first run (exit $JOURNEY_RC, see $JOURNEY_LOG)"

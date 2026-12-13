@@ -27,6 +27,8 @@ fixture between actions as root:
   role-action:<role>:<button>    press the role card's showing button
   role-config:<role>:<display|endpoint>:<value> edit a role field
   role-config-reject:<role>:<display|endpoint>:<value> submit a rejected edit
+  assert-ready              prove the authorized UI reconnected after a restart
+  disconnect-all            press the aggregate UI DISCONNECT control
   default:<target>               pick `target` in "Маршрут по умолчанию"
                                  (`direct` selects "Напрямую")
   role-remove:<role>             delete the role through its detail drawer
@@ -597,13 +599,42 @@ def drawer_showing(app):
     return [n for n in named_nodes(app, CLOSE_DRAWER, BUTTON_ROLES) if is_showing(n)]
 
 
+def active_role_drawer(app):
+    """Return the panel that owns the one currently showing role drawer."""
+    closes = drawer_showing(app)
+    if len(closes) != 1:
+        return None
+    parent = closes[0].parent
+    for _ in range(20):
+        if parent is None:
+            break
+        try:
+            if parent.getRoleName() == "panel" and parent.name == "Role details":
+                return parent
+            parent = parent.parent
+        except Exception:
+            break
+    return None
+
+
 def close_role_drawer(app):
     """Close the role detail drawer if it is open over the main page."""
     for close in [n for n in named_nodes(app, CLOSE_DRAWER, BUTTON_ROLES) if is_showing(n)]:
         invoke_action(close, "click")
-    wait_until(
+    # A previous failed step can leave a dirty draft. The close button then
+    # opens a modal confirmation instead of closing the drawer; leaving it
+    # open makes later accessible actions silently hit an obscured control.
+    discard = wait_until(
+        lambda: [n for n in named_nodes(app, "Не сохранять", BUTTON_ROLES)
+                 if is_showing(n)], 2.0)
+    if discard:
+        invoke_action(discard[0], "click")
+    if not wait_until(
         lambda: not [n for n in named_nodes(app, CLOSE_DRAWER, BUTTON_ROLES)
-                     if is_showing(n)], 10.0)
+                     if is_showing(n)]
+        and not [n for n in named_nodes(app, "Не сохранять", BUTTON_ROLES)
+                 if is_showing(n)], 10.0):
+        raise RuntimeError("the role drawer or its discard confirmation stayed open")
 
 
 def close_profile_drawer(app):
@@ -824,8 +855,15 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
     if not opened:
         raise RuntimeError("the detail drawer of %r did not open; tree: %s"
                            % (role, dump_tree(window, "role-config")))
+    drawer = wait_until(lambda: active_role_drawer(app), 8.0)
+    if drawer is None:
+        raise RuntimeError("the showing role drawer has no accessible detail panel; tree: %s"
+                           % dump_tree(window, "role-config-active-panel"))
+    if not named_nodes(drawer, role):
+        raise RuntimeError("the active detail panel does not identify role %r; tree: %s"
+                           % (role, dump_tree(window, "role-config-active-role")))
     inputs = wait_until(
-        lambda: [n for n in named_nodes(app, field_names[field])
+        lambda: [n for n in named_nodes(drawer, field_names[field])
                  if n.getRoleName() in ("text", "entry")], 8.0)
     if not inputs:
         raise RuntimeError("role %r exposes no editable %r field; tree: %s"
@@ -843,7 +881,7 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
             continue
         save = wait_until(
             lambda: [n for name in ("Применить •", "Применить")
-                     for n in named_nodes(app, name, BUTTON_ROLES)
+                     for n in named_nodes(drawer, name, BUTTON_ROLES)
                      if pressable(n) and n.getState().contains(pyatspi.STATE_ENABLED)], 3.0)
         if save:
             break
@@ -851,7 +889,16 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
         raise RuntimeError("none of %d accessible %r field(s) enabled Apply; field errors: %s; tree: %s"
                            % (len(inputs), field_names[field], input_errors,
                               dump_tree(window, "role-config")))
-    invoke_action(save[0], "click")
+    # The hidden QML accessibility branch can echo the typed text while its
+    # Apply action remains inert. Only press a dirty Apply in the active
+    # drawer panel; this is also the branch whose close button is showing.
+    active_save = [n for n in named_nodes(drawer, "Применить •", BUTTON_ROLES)
+                   if pressable(n) and n.getState().contains(pyatspi.STATE_ENABLED)
+                   ]
+    if not active_save:
+        raise RuntimeError("no enabled dirty Apply in the active role drawer; tree: %s"
+                           % dump_tree(window, "role-config-active-apply"))
+    invoke_action(active_save[0], "click")
     if expect_rejection:
         rejected = wait_until(
             lambda: [text for text in alert_texts(app)
@@ -868,18 +915,61 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
                  "%s edit for %r was rejected: %s" % (field, role, rejected))
         close_role_drawer(app)
         return
-    if refused_by_core(app):
-        raise RuntimeError("editing %s for %r was refused; alerts: %s"
-                           % (field, role, alert_texts(app)))
-    result = wait_until(
-        lambda: [n for n in named_nodes(app, field_names[field])
-                 if node_text(n) == value], 40.0)
-    if not result:
-        raise RuntimeError("the edited value %r did not reach the live detail view; tree: %s"
-                           % (value, dump_tree(window, "role-config-applied")))
+    # Apply returns before Core finishes replacing a live role. The typed
+    # field is only a draft, so require the authoritative configured value.
+    deadline = time.monotonic() + 45.0
+    snapshot = None
+    while time.monotonic() < deadline:
+        try:
+            status = subprocess.run(["kk", "status", "--json"], check=True,
+                                    capture_output=True, text=True, timeout=5)
+            snapshot = json.loads(status.stdout)
+            current = next((item for item in snapshot.get("roles", [])
+                            if item.get("id") == role), None)
+            configured = (current or {}).get("configured") or {}
+            actual = (configured.get("display_name") if field == "display" else
+                      (configured.get("awg") or {}).get("endpoint"))
+            if actual == value and current.get("state") == "Ready":
+                break
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        time.sleep(1.0)
+    else:
+        raise RuntimeError("Core status did not confirm %s=%r in Ready for %r; tree: %s"
+                           % (field, value, role, dump_tree(window, "role-config-applied")))
     log_step("profile-role-config", True,
              "%s for %r updated through the live role configuration form" % (field, role))
     close_role_drawer(app)
+
+
+def profile_step_assert_ready(app, window):
+    """Prove the installed UI is authorized and mutable after a core restart."""
+    unavailable = [n for n in named_nodes(app, UNAVAILABLE_TEXT) if is_showing(n)]
+    initialize = [n for n in named_nodes(app, INITIALIZE_TEXT, BUTTON_ROLES) if is_showing(n)]
+    if unavailable or initialize:
+        raise RuntimeError("the UI returned to first-run authorization after restart")
+    create = wait_until(
+        lambda: [n for n in named_nodes(app, CREATE_PROFILE, BUTTON_ROLES)
+                 if is_showing(n) and n.getState().contains(pyatspi.STATE_ENABLED)], 100.0)
+    if not create:
+        raise RuntimeError("the authorized UI did not restore enabled controls after restart; tree: %s"
+                           % dump_tree(window, "assert-ready"))
+    log_step("profile-app-ready", True,
+             "the same desktop account is authorized; first-run Initialize is absent and mutations are enabled")
+
+
+def profile_step_disconnect_all(app, window):
+    """Press the aggregate home control so the product owns DisconnectAll."""
+    close_role_drawer(app)
+    candidates = [n for n in named_nodes(app, "DISCONNECT", BUTTON_ROLES)
+                  if is_showing(n) and pressable(n)
+                  and n.getState().contains(pyatspi.STATE_ENABLED)]
+    if len(candidates) != 1:
+        raise RuntimeError("expected one showing aggregate DISCONNECT control, found %d; tree: %s"
+                           % (len(candidates), dump_tree(window, "disconnect-all")))
+    invoke_action(candidates[0], "click")
+    log_step("profile-disconnect-all", True,
+             "pressed the aggregate DISCONNECT control through the installed UI")
 
 
 def profile_step_role_remove(app, window, role):
@@ -1157,6 +1247,12 @@ def run_profile_step(step):
                                % (CREATE_PROFILE, dump_tree(app, "wait-mutation")))
         log_step("wait-mutation", True,
                  "%r enabled %.0fs after the step began" % (CREATE_PROFILE, time.time() - began))
+        return
+    if kind == "assert-ready":
+        profile_step_assert_ready(app, window)
+        return
+    if kind == "disconnect-all":
+        profile_step_disconnect_all(app, window)
         return
     if kind == "import":
         role, _, payload = rest.partition(":")

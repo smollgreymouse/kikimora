@@ -106,6 +106,8 @@ func main() {
 		err = leshyModeCommand(os.Args[2:])
 	case "diagnostics":
 		err = diagnosticsCmd(os.Args[2:])
+	case "recover-interrupted-role-update":
+		err = recoverInterruptedRoleUpdate(os.Args[2:])
 	case "version":
 		err = version(os.Args[2:])
 	case "help":
@@ -118,6 +120,41 @@ func main() {
 		fmt.Fprintln(os.Stderr, "kikimora-core:", err)
 		os.Exit(1)
 	}
+}
+
+// recoverInterruptedRoleUpdate records an explicit offline DisconnectAll
+// request. Holding core.lock proves no manager can race the durable recovery
+// transaction; the next normal service start restores the undo image and runs
+// the same all-off cleanup path as an in-session DisconnectAll.
+func recoverInterruptedRoleUpdate(args []string) error {
+	fs := flag.NewFlagSet("recover-interrupted-role-update", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "persistent core state directory")
+	configDir := fs.String("config-dir", "", "directory containing per-Toad TOML configs")
+	secretsDir := fs.String("secrets-dir", control.DefaultSecretsDirPath(), "core-owned role secret directory")
+	bypassConfig := fs.String("bypass-config", config.DefaultBypassPath(), "configured default-route file")
+	confirm := fs.Bool("confirm-disconnect-all", false, "confirm that the next core start may disconnect every role")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !*confirm {
+		return fmt.Errorf("recovery requires --confirm-disconnect-all because it changes desired state to all-off")
+	}
+	if *stateDir == "" || *configDir == "" {
+		return fmt.Errorf("recovery requires --state-dir and --config-dir")
+	}
+	coreLock, err := lockfile.Acquire(filepath.Join(*stateDir, "core.lock"))
+	if err != nil {
+		return fmt.Errorf("the core must be stopped before offline role-update recovery: %w", err)
+	}
+	defer coreLock.Close()
+	requestID, err := control.QueueInterruptedRoleUpdateDisconnectAll(
+		*stateDir, *configDir, *secretsDir, *bypassConfig,
+	)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("queued all-off recovery request %s; start kikimora-core.service to run the normal DisconnectAll proof\n", requestID)
+	return nil
 }
 
 // leshyModeCommand is the privileged schema2 activation surface (Production
@@ -1252,6 +1289,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "Commands:")
 	fmt.Fprintln(os.Stderr, "  serve [--socket PATH] [--toad-binary PATH] [--ownership-config PATH] [--legacy-vpn-config PATH] [--endpoint-provider-dir PATH] [--leshy-publication-dir PATH] [--state-dir PATH] [--leshy-startup-gate-socket PATH] [--auto-recovery] --config FILE [--config FILE ...]")
 	fmt.Fprintln(os.Stderr, "    Start the core daemon.")
+	fmt.Fprintln(os.Stderr, "  recover-interrupted-role-update --state-dir PATH --config-dir PATH --confirm-disconnect-all")
+	fmt.Fprintln(os.Stderr, "    Queue an explicit all-off recovery for an unproved connected-role rollback.")
 	fmt.Fprintln(os.Stderr, "  service install|uninstall|start|stop")
 	fmt.Fprintln(os.Stderr, "    Manage the Windows service hosting the core (windows only).")
 	fmt.Fprintln(os.Stderr, "  status [--socket PATH] [--json]")

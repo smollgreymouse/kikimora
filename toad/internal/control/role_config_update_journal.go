@@ -2,6 +2,7 @@ package control
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -24,6 +25,7 @@ const (
 	roleConfigUpdateCommitted        = "committed"
 	roleConfigUpdateRollbackProven   = "rollback_proven"
 	roleConfigUpdateRollbackUnknown  = "rollback_unproven"
+	roleConfigUpdateRollbackStopped  = "rollback_stopped"
 )
 
 // RoleConfigUpdateJournal records the exact connected-role configuration
@@ -110,7 +112,7 @@ func validateRoleConfigUpdateJournal(j RoleConfigUpdateJournal) error {
 	}
 	switch j.Phase {
 	case roleConfigUpdatePrepared, roleConfigUpdateCandidateWritten, roleConfigUpdateCommitted,
-		roleConfigUpdateRollbackProven, roleConfigUpdateRollbackUnknown:
+		roleConfigUpdateRollbackProven, roleConfigUpdateRollbackUnknown, roleConfigUpdateRollbackStopped:
 	default:
 		return fmt.Errorf("role configuration update journal has unknown phase %q", j.Phase)
 	}
@@ -292,7 +294,8 @@ func (m *Manager) cleanupRoleConfigUpdateJournalIfUnreferenced(id string) error 
 	if journal.ID != id {
 		return fmt.Errorf("role configuration update journal %s was replaced before cleanup", id)
 	}
-	if journal.Phase != roleConfigUpdateCommitted && journal.Phase != roleConfigUpdateRollbackProven {
+	if journal.Phase != roleConfigUpdateCommitted && journal.Phase != roleConfigUpdateRollbackProven &&
+		journal.Phase != roleConfigUpdateRollbackStopped {
 		return fmt.Errorf("role configuration update journal %s has no proven terminal phase", id)
 	}
 	_, referenced, err := roleConfigUpdateStopReference(stateDir, id)
@@ -319,7 +322,8 @@ func (m *Manager) cleanupRoleConfigUpdateJournalIfProven(id string) error {
 	if journal.Phase == roleConfigUpdateRollbackUnknown {
 		return nil
 	}
-	if journal.Phase != roleConfigUpdateCommitted && journal.Phase != roleConfigUpdateRollbackProven {
+	if journal.Phase != roleConfigUpdateCommitted && journal.Phase != roleConfigUpdateRollbackProven &&
+		journal.Phase != roleConfigUpdateRollbackStopped {
 		return fmt.Errorf("interrupted role update %s has no proven terminal phase", id)
 	}
 	return removeRoleConfigUpdateJournal(stateDir, id)
@@ -340,14 +344,15 @@ func RecoverRoleConfigUpdateJournal(stateDir, configDir, secretsDir string) erro
 	if err != nil {
 		return err
 	}
-	if journal, found, readErr := ReadProfileSwitchJournal(stateDir); readErr != nil {
-		return readErr
-	} else if found && journal.StopRequest != nil && journal.StopRequest.InterruptedRoleUpdate != nil {
-		if journal.StopRequest.InterruptedRoleUpdate.ID != update.ID {
-			return fmt.Errorf("DisconnectAll stop request references role update %s but the durable update is %s", journal.StopRequest.InterruptedRoleUpdate.ID, update.ID)
+	profileJournal, profileJournalExists, err := ReadProfileSwitchJournal(stateDir)
+	if err != nil {
+		return err
+	}
+	if profileJournalExists && profileJournal.StopRequest != nil && profileJournal.StopRequest.InterruptedRoleUpdate != nil {
+		if profileJournal.StopRequest.InterruptedRoleUpdate.ID != update.ID {
+			return fmt.Errorf("DisconnectAll stop request references role update %s but the durable update is %s", profileJournal.StopRequest.InterruptedRoleUpdate.ID, update.ID)
 		}
-		if stopRef == nil || stopRef.Role != update.Role || stopRef.Token != update.Token ||
-			stopRef.ActivationID != update.ActivationID || stopRef.ModeGeneration != update.ModeGeneration {
+		if stopRef == nil || !interruptedRoleUpdateMatches(*stopRef, update) {
 			return fmt.Errorf("DisconnectAll stop request identity does not match role update %s", update.ID)
 		}
 	}
@@ -362,6 +367,62 @@ func RecoverRoleConfigUpdateJournal(stateDir, configDir, secretsDir string) erro
 			filepath.Base(update.SecretPath) != update.Role+".token" {
 			return fmt.Errorf("role update %s secret path is outside its core-owned secret directory", update.ID)
 		}
+	}
+	if update.Phase == roleConfigUpdateRollbackStopped {
+		if profileJournalExists && (!referenced || profileJournal.Operation != ProfileSwitchOperation ||
+			profileJournal.Intent != ProfileSwitchIntentDisconnectAll || profileJournal.StopRequest == nil ||
+			profileJournal.StopRequest.Intent != "all_off" || !profileJournal.RolesReleased ||
+			!desiredStateAllOff(profileJournal.TargetDesired)) {
+			return fmt.Errorf("stopped role update %s has no matching completed all-off journal", update.ID)
+		}
+		currentConfig, exists, readErr := readOptionalImage(update.ConfigPath)
+		if readErr != nil {
+			return readErr
+		}
+		if !exists || hashImage(currentConfig) != update.ConfigOldHash {
+			return fmt.Errorf("stopped role update %s does not match its original config", update.ID)
+		}
+		configInfo, statErr := os.Stat(update.ConfigPath)
+		if statErr != nil || uint32(configInfo.Mode().Perm()) != update.ConfigOldMode {
+			return fmt.Errorf("stopped role update %s config mode differs from its original image", update.ID)
+		}
+		parsed, parseErr := config.Load(update.ConfigPath)
+		if parseErr != nil || parsed.Name != update.Role {
+			return fmt.Errorf("stopped role update %s has an invalid original config identity", update.ID)
+		}
+		if update.SecretPath != "" {
+			currentSecret, secretExists, secretErr := readOptionalImage(update.SecretPath)
+			if secretErr != nil {
+				return secretErr
+			}
+			secretHash := ""
+			if secretExists {
+				secretHash = hashImage(currentSecret)
+			}
+			if secretExists != update.SecretOldExists || (secretExists && secretHash != update.SecretOldHash) {
+				return fmt.Errorf("stopped role update %s does not match its original secret", update.ID)
+			}
+			if secretExists {
+				secretInfo, statErr := os.Stat(update.SecretPath)
+				if statErr != nil || uint32(secretInfo.Mode().Perm()) != update.SecretOldMode {
+					return fmt.Errorf("stopped role update %s secret mode differs from its original image", update.ID)
+				}
+			}
+		}
+		durable, readErr := (FileDesiredStateStore{Path: filepath.Join(stateDir, "desired.json")}).Load(context.Background())
+		if readErr != nil || !desiredStateAllOff(durable) {
+			return fmt.Errorf("stopped role update %s has no durable all-off desired state", update.ID)
+		}
+		if referenced && !persistedDesiredStatesEqual(durable, profileJournal.TargetDesired) {
+			return fmt.Errorf("stopped role update %s desired state differs from its all-off journal", update.ID)
+		}
+		if !referenced && profileJournalExists {
+			return fmt.Errorf("stopped role update %s is not linked to the surviving profile journal", update.ID)
+		}
+		if referenced {
+			return nil
+		}
+		return removeRoleConfigUpdateJournal(stateDir, update.ID)
 	}
 	configUndo, secretUndo := roleConfigUndoPaths(stateDir, update.ID)
 	oldConfig, err := os.ReadFile(configUndo)

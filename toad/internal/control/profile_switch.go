@@ -1314,6 +1314,9 @@ func (m *Manager) finalizeProfileSwitchLocked(ctx context.Context, id string) (b
 	interruptedUpdateID := ""
 	if journal.StopRequest != nil && journal.StopRequest.InterruptedRoleUpdate != nil {
 		interruptedUpdateID = journal.StopRequest.InterruptedRoleUpdate.ID
+		if err := m.proveInterruptedRoleUpdateStopped(ctx, journal); err != nil {
+			return false, fmt.Errorf("prove the interrupted role update stopped before all-off journal removal: %w", err)
+		}
 	}
 	if err := RemoveProfileSwitchJournal(m.stateDir); err != nil {
 		return false, fmt.Errorf("remove the completed profile-switch transaction: %w", err)

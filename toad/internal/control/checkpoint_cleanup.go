@@ -549,6 +549,11 @@ func (m *Manager) completeStartupBypassDrainCheckpointCleanup(
 	if err := m.verifyRolesReleased(ctx, managedRoles); err != nil {
 		return fmt.Errorf("fresh role-resource proof after Leshy reload: %w", err)
 	}
+	if interrupted := journal.StopRequest.InterruptedRoleUpdate; interrupted != nil {
+		if err := m.proveInterruptedRoleUpdateStopped(ctx, journal); err != nil {
+			return fmt.Errorf("prove the interrupted role update stopped before checkpoint journal removal: %w", err)
+		}
+	}
 	expectedTransition := bypassTransition{
 		Active: true, From: journal.DrainReceipt.Hold.SourceRole, To: config.BypassDirect,
 		OperationID: journal.ID, ActivationID: activationID,
