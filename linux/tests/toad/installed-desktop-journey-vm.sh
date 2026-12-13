@@ -191,6 +191,9 @@ note "artifact provenance OK: version=$deb_version source=$bi_source leshy=$bi_l
 # their own marker, so the same marker answers by address and by name.
 PROFILES_NAME="${KIKIMORA_JOURNEY_NAME:-example.com}"
 PROFILES_ROLE="role-a"
+PROFILES_ROLE_B="role-b"
+PROFILES_PROFILE_B="profile-b"
+PROFILES_PROFILE_B_RENAMED="profile-b-renamed"
 PROFILES_HOST_DEFAULT=""
 PROFILES_HOST_LAN=""
 PROFILES_UI_VERIFIED=0
@@ -225,6 +228,52 @@ profiles_wait_role() {
 }
 
 profiles_row() { printf '\nROW %s\n' "$1" | tee -a "$ARTIFACT_DIR/profiles-steps.log"; }
+profiles_no_restart() {
+    # profiles_no_restart <rows>: the core unit kept its invocation since the
+    # last controlled start. The systemd invocation changes on every start,
+    # automatic or manual; NRestarts counts automatic ones only.
+    local invocation_after
+    invocation_after="$(systemctl show kikimora-core -p InvocationID --value)"
+    profiles_note "core invocation before rows $1: $PROFILES_BASE_INVOCATION, after: $invocation_after"
+    profiles_check "no core restart happened during rows $1" test "$invocation_after" = "$PROFILES_BASE_INVOCATION"
+}
+
+profiles_promote_staged_add() {
+    # profiles_promote_staged_add <role>: a managed install stages the add;
+    # only a core startup promotes it (prepareManagedRoleLifecycleStartup),
+    # so the role is not listed after the import and a second import is
+    # refused until the core restarts. Recorded as an open product gap on
+    # every run: the live managed add is never promoted in-session. The
+    # journey promotes it the only way the product offers.
+    local role="$1" staged=""
+    for _ in $(seq 1 20); do
+        if python3 -c 'import json,sys
+sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2])).get("adds", [])) else 1)' \
+                "$role" /var/lib/kikimora/core/managed-role-lifecycle.json 2>/dev/null; then
+            staged=1; break
+        fi
+        profiles_snapshot
+        [[ "$(profiles_json "len(s.get(\"roles\", []))")" != "0" && -n "$(profiles_field "$role" "r[\"id\"]")" ]] && break
+        sleep 1
+    done
+    if [[ -n "$staged" ]]; then
+        profiles_note "OPEN GAP: the import of $role is staged and not listed live; the core promotes it only at startup"
+        PROFILES_PROMOTION_RESTARTS=$((PROFILES_PROMOTION_RESTARTS + 1))
+        systemctl reset-failed kikimora-core.service leshy.service kikimora-leshy-dns.service
+        systemctl restart kikimora-core.service
+    else
+        profiles_note "$role is listed live after the import"
+    fi
+    for _ in $(seq 1 60); do
+        kk status --json 2>/dev/null | grep -q '"startup_ready":true' && break
+        sleep 1
+    done
+    PROFILES_BASE_INVOCATION="$(systemctl show kikimora-core -p InvocationID --value)"
+    # startup_ready is not the UI's readiness: its mutation controls enable
+    # only on Core.safeToMutate, which in managed mode also needs the route
+    # authority. The UI reconnects on its own; the step waits for its button.
+    profiles_ui_step "wait-mutation"
+}
 profiles_note() { printf '    %s\n' "$*" | tee -a "$ARTIFACT_DIR/profiles-steps.log"; }
 
 profiles_check() {
@@ -330,7 +379,9 @@ run_profiles_journey() {
     dest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination"])' "$FIXTURE_DIR/fixture.json")"
     port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination_port"])' "$FIXTURE_DIR/fixture.json")"
     marker_a="$(cat "$FIXTURE_DIR/expect-a.txt")"
-    profiles_note "destination $dest:$port, marker A '$marker_a', name $PROFILES_NAME"
+    marker_b="$(cat "$FIXTURE_DIR/expect-b.txt")"
+    profiles_note "destination $dest:$port, markers A '$marker_a' and B '$marker_b', name $PROFILES_NAME"
+    PROFILES_PROMOTION_RESTARTS=0
 
     # The driver runs as the desktop user; the payload is synthetic key
     # material, so it gets a private copy that is removed after the import.
@@ -344,35 +395,9 @@ run_profiles_journey() {
     profiles_row "7: import a role from payload A"
     profiles_ui_step "import:$PROFILES_ROLE:$payload"
     rm -f "$payload"
-    # A managed install stages the add; only a core startup promotes it
-    # (prepareManagedRoleLifecycleStartup). The role is therefore not listed
-    # after the import, and a second import is refused until the core
-    # restarts. Recorded as an open product gap: the live managed add is
-    # never promoted in-session. The journey promotes it the only way the
-    # product offers and counts that restart separately.
-    local staged=""
-    for _ in $(seq 1 20); do
-        if python3 -c 'import json,sys
-sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2])).get("adds", [])) else 1)' \
-                "$PROFILES_ROLE" /var/lib/kikimora/core/managed-role-lifecycle.json 2>/dev/null; then
-            staged=1; break
-        fi
-        profiles_snapshot
-        [[ "$(profiles_json "len(s.get(\"roles\", []))")" != "0" ]] && break
-        sleep 1
-    done
-    if [[ -n "$staged" ]]; then
-        profiles_note "OPEN GAP: the import is staged and not listed live; the core promotes it only at startup"
-        PROFILES_PROMOTION_RESTARTS=1
-        systemctl restart kikimora-core.service
-    else
-        profiles_note "the role is listed live after the import"
-        PROFILES_PROMOTION_RESTARTS=0
-    fi
-    for _ in $(seq 1 60); do
-        kk status --json 2>/dev/null | grep -q '"startup_ready":true' && break
-        sleep 1
-    done
+    # The import is promoted the only way a managed install offers; the
+    # helper logs the gap and re-reads the core invocation after its start.
+    profiles_promote_staged_add "$PROFILES_ROLE"
     profiles_wait_role "$PROFILES_ROLE" "r[\"state\"]" 30 "role state after the import"
     [[ "$(profiles_field "$PROFILES_ROLE" "r[\"protocol\"]")" == "amneziawg2" ]] || fail "profiles: imported role is not amneziawg2"
     [[ "$(profiles_field "$PROFILES_ROLE" "r.get(\"desired_enabled\")")" == "False" ]] || fail "profiles: an imported role is desired before CONNECT"
@@ -431,12 +456,144 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
         bash -c "! ip -4 route get $address | grep -q ' kk-'"
     profiles_check "host default route and LAN path unchanged after the disconnect" profiles_host_path_unchanged
 
-    profiles_row "18: remove the stopped non-owner role"
-    # The saved profile preference still names the role; an owner cannot be
-    # retired, so the preference goes back to direct first.
-    profiles_ui_step "default:direct"
-    profiles_wait_role "$PROFILES_ROLE" "s[\"bypass_mode\"] if s[\"bypass_mode\"] == \"direct\" and s[\"profile_defaults\"].get(\"default\") == \"direct\" else None" 30 "bypass mode, profile default"
+    profiles_no_restart "8-11"
+
+    profiles_row "12: a second role and profile B"
+    local payload_b="$ARTIFACT_DIR/.payload-b.txt"
+    install -o "$JOURNEY_USER" -g "$JOURNEY_USER" -m 0600 "$FIXTURE_DIR/payload-b.txt" "$payload_b"
+    profiles_ui_step "import:$PROFILES_ROLE_B:$payload_b"
+    rm -f "$payload_b"
+    profiles_promote_staged_add "$PROFILES_ROLE_B"
+    profiles_wait_role "$PROFILES_ROLE_B" "r[\"state\"] if r[\"state\"] == \"Stopped\" and not r.get(\"desired_enabled\") else None" 30 "role state after the import"
+    [[ "$(profiles_field "$PROFILES_ROLE_B" "r[\"protocol\"]")" == "amneziawg2" ]] || fail "profiles: the second imported role is not amneziawg2"
+    profiles_check "the committed marker lists both role zones" python3 -c \
+        'import json,sys; sys.exit(0 if sorted(json.load(open(sys.argv[1]))["managed_zones"]) == sorted(sys.argv[2:]) else 1)' \
+        /etc/kikimora/toads/leshy-managed.json "$PROFILES_ROLE" "$PROFILES_ROLE_B"
+    profiles_ui_step "profile-create:$PROFILES_PROFILE_B:$PROFILES_ROLE_B"
+    profiles_wait_role "$PROFILES_ROLE_B" "r.get(\"profiles\") if \"$PROFILES_PROFILE_B\" in (r.get(\"profiles\") or []) else None" 15 "profiles of the second role"
+    profiles_snapshot
+    [[ "$(profiles_json "\"$PROFILES_PROFILE_B\" in s.get(\"profiles\", [])")" == "True" ]] \
+        || fail "profiles: $PROFILES_PROFILE_B is not a profile after its creation"
+    profiles_check "the active profile did not change on creation" \
+        bash -c "! kk status --json | grep -q '\"active_profile\":\"$PROFILES_PROFILE_B\"'"
+
+    profiles_row "13: profile B stores its disconnected role as its future default"
+    profiles_ui_step "profile-default:$PROFILES_PROFILE_B:$PROFILES_ROLE_B"
+    profiles_snapshot
+    profiles_wait_role "$PROFILES_ROLE_B" "(\"$PROFILES_PROFILE_B\", s[\"bypass_mode\"], s.get(\"active_profile\")) if s[\"profile_defaults\"].get(\"$PROFILES_PROFILE_B\") == \"$PROFILES_ROLE_B\" and s.get(\"active_profile\") == \"default\" and s[\"bypass_mode\"] == \"direct\" and r[\"state\"] == \"Stopped\" else None" 30 "profile B default, bypass mode, active profile"
+    profiles_check "the generated config still has no zone" bash -c "! grep -q '^\\[\\[zones\\]\\]' /etc/kikimora/leshy/config.toml"
+
+    profiles_row "14: switch A to B and back in one action each"
+    profiles_ui_step "profile-switch:$PROFILES_PROFILE_B"
+    profiles_snapshot
+    profiles_wait_role "$PROFILES_ROLE_B" "(\"$PROFILES_PROFILE_B\", s[\"bypass_mode\"], r[\"state\"]) if s.get(\"active_profile\") == \"$PROFILES_PROFILE_B\" and s[\"bypass_mode\"] == \"$PROFILES_ROLE_B\" and not s[\"composition_transition\"][\"active\"] and r[\"state\"] == \"Ready\" and (r.get(\"publication\") or {}).get(\"published\") else None" 90 "active profile, bypass mode, second role"
+    profiles_wait_role "$PROFILES_ROLE" "r[\"state\"] if r[\"state\"] == \"Stopped\" else None" 30 "first role after the switch to B"
+    profiles_check "marker by address through the second role interface" \
+        bash -c "[[ \"\$(curl -s -m 8 --interface kk-$PROFILES_ROLE_B http://$dest:$port/)\" == \"$marker_b\" ]]"
+    address="$(profiles_name_address)"
+    [[ -n "$address" ]] || fail "profiles: $PROFILES_NAME did not resolve through Leshy under profile B"
+    profiles_note "$PROFILES_NAME resolves to $address under profile B"
+    for _ in $(seq 1 10); do
+        ip -4 route get "$address" | grep -q "dev kk-$PROFILES_ROLE_B" && break
+        sleep 1
+    done
+    profiles_check "the resolved address routes through the second role interface" \
+        bash -c "ip -4 route get $address | grep -q 'dev kk-$PROFILES_ROLE_B'"
+    answer="$(curl -s -m 8 "http://$PROFILES_NAME/")"
+    profiles_note "http://$PROFILES_NAME/ answered '${answer}'"
+    [[ "$answer" == "$marker_b" ]] || fail "profiles: the name did not return marker '$marker_b' through profile B (got '$answer')"
+    profiles_check "host default route and LAN path unchanged while profile B owns the default" profiles_host_path_unchanged
+    profiles_check "no default route points into the tunnel" bash -c '! ip -4 route show table all | grep "^default" | grep -q " kk-"'
+    profiles_ui_step "profile-switch:default"
+    # B->A connects A's stored default (role-a, row 10) and hands over from
+    # role-b, so A does not return to "direct".
+    profiles_snapshot
+    profiles_wait_role "$PROFILES_ROLE" "(\"default\", s[\"bypass_mode\"], r[\"state\"]) if s.get(\"active_profile\") == \"default\" and s[\"bypass_mode\"] == \"$PROFILES_ROLE\" and not s[\"composition_transition\"][\"active\"] else None" 90 "active profile, bypass mode, first role"
+    # The switch moves only the target profile's default (planProfileSwitch
+    # stages and connects it and runs the handover); the specification of row
+    # 14 says nothing about the other profile's role, so its state is recorded,
+    # not asserted.
+    profiles_note "second role after the switch back: $(profiles_field "$PROFILES_ROLE_B" "str(r[\"state\"])")"
+    # The switch rewrites the desired state while the handover runs; the
+    # inactive profile's stored preference is read once the switch is over.
+    stored_default=""
+    for _ in $(seq 1 30); do
+        profiles_snapshot
+        stored_default="$(profiles_json "repr(s.get(\"profile_defaults\", {}).get(\"$PROFILES_PROFILE_B\"))")"
+        [[ "$stored_default" == "'$PROFILES_ROLE_B'" ]] && break
+        sleep 1
+    done
+    profiles_note "profile B stored default after the switch back: $stored_default"
+    profiles_check "profile B keeps its stored default after the switch back" \
+        test "$stored_default" = "'$PROFILES_ROLE_B'"
+    # "Ready" in the status precedes the tunnel carrying data: the handover
+    # brings the interface up a moment later (lab VM 2026-12-13: one run
+    # answered nothing on the first request right after the switch).
+    answer=""
+    for _ in $(seq 1 20); do
+        sleep 1
+        answer="$(curl -s -m 4 --interface "kk-$PROFILES_ROLE" "http://$dest:$port/")"
+        [[ "$answer" == "$marker_a" ]] && break
+    done
+    profiles_note "marker by address through the first role interface after the switch back: '${answer}'"
+    profiles_check "marker by address through the first role interface after the switch back" \
+        test "$answer" = "$marker_a"
+    profiles_check "host default route and LAN path unchanged after the switch back" profiles_host_path_unchanged
+
+    profiles_row "18: rename and remove profile B"
+    # Before the role removal: a retirement at resources_clean blocks policy
+    # mutations until the next core start finalizes it.
+    profiles_ui_step "profile-rename:$PROFILES_PROFILE_B:$PROFILES_PROFILE_B_RENAMED"
+    profiles_snapshot
+    for _ in $(seq 1 15); do
+        [[ "$(profiles_json "\"$PROFILES_PROFILE_B_RENAMED\" in s.get(\"profiles\", [])")" == "True" ]] && break
+        profiles_snapshot; sleep 1
+    done
+    profiles_check "the renamed profile is listed and the old name is gone" python3 -c \
+        'import json,sys; s=json.load(open(sys.argv[1])); sys.exit(0 if sys.argv[2] in s["profiles"] and sys.argv[3] not in s["profiles"] else 1)' \
+        "$ARTIFACT_DIR/core-snapshot.json" "$PROFILES_PROFILE_B_RENAMED" "$PROFILES_PROFILE_B"
+    profiles_check "the stored default followed the renamed profile" python3 -c \
+        'import json,sys; s=json.load(open(sys.argv[1])); d=s["profile_defaults"]; sys.exit(0 if d.get(sys.argv[2]) == sys.argv[3] and sys.argv[4] not in d else 1)' \
+        "$ARTIFACT_DIR/core-snapshot.json" "$PROFILES_PROFILE_B_RENAMED" "$PROFILES_ROLE_B" "$PROFILES_PROFILE_B"
+    profiles_ui_step "profile-remove:$PROFILES_PROFILE_B_RENAMED"
+    profiles_snapshot
+    for _ in $(seq 1 15); do
+        [[ "$(profiles_json "\"$PROFILES_PROFILE_B_RENAMED\" not in s.get(\"profiles\", [])")" == "True" ]] && break
+        profiles_snapshot; sleep 1
+    done
+    profiles_check "only the default profile remains" python3 -c \
+        'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["profiles"] == ["default"] else 1)' \
+        "$ARTIFACT_DIR/core-snapshot.json"
+    profiles_check "the active profile is still default" python3 -c \
+        'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("active_profile", "default") == "default" else 1)' \
+        "$ARTIFACT_DIR/core-snapshot.json"
+    profiles_note "rows 15-16 (edit a connected role, force a rejected edit) are not in this phase yet"
+
+    profiles_row "17: remove the stopped non-owner roles live"
+    # Row 14 leaves the first role as the default owner and the second one
+    # Ready. An owner cannot be retired, and a loaded role is not a "stopped
+    # non-owner" (09G W6.7 row 17): the second role is stopped through its own
+    # action and the saved preference goes back to direct before the removals.
+    profiles_snapshot
+    if [[ "$(profiles_field "$PROFILES_ROLE_B" "r.get(\"desired_enabled\")")" == "True" ]]; then
+        profiles_ui_step "role-action:$PROFILES_ROLE_B:DISCONNECT"
+        profiles_wait_role "$PROFILES_ROLE_B" "r[\"state\"] if r[\"state\"] == \"Stopped\" and not r.get(\"desired_enabled\") else None" 60 "second role state"
+    fi
+    if [[ "$(profiles_json "repr((s.get(\"profile_defaults\") or {}).get(\"default\"))")" != "'direct'" ]]; then
+        profiles_ui_step "default:direct"
+        profiles_wait_role "$PROFILES_ROLE" "s[\"bypass_mode\"] if s[\"bypass_mode\"] == \"direct\" and s[\"profile_defaults\"][\"default\"] == \"direct\" and not s[\"composition_transition\"][\"active\"] else None" 30 "bypass mode, profile default after the preference returned to direct"
+        profiles_ui_step "wait-mutation"
+    fi
     profiles_ui_step "role-remove:$PROFILES_ROLE"
+    for _ in $(seq 1 30); do
+        profiles_snapshot
+        [[ "$(profiles_json "[r[\"id\"] for r in s.get(\"roles\", [])]")" == "['$PROFILES_ROLE_B']" ]] && break
+        sleep 1
+    done
+    profiles_check "only the second role is loaded" \
+        bash -c "! test -e /etc/kikimora/toads/$PROFILES_ROLE.toml && test -e /etc/kikimora/toads/$PROFILES_ROLE_B.toml"
+    profiles_ui_step "wait-mutation"
+    profiles_ui_step "role-remove:$PROFILES_ROLE_B"
     local gone=""
     for _ in $(seq 1 30); do
         profiles_snapshot
@@ -444,15 +601,19 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
         sleep 1
     done
     [[ -n "$gone" ]] || fail "profiles: the role is still loaded after its removal"
-    profiles_check "no role configuration remains" bash -c "! ls /etc/kikimora/toads/*.toml"
-    # The live removal stops at resources_clean; the final retirement proofs
-    # (the Leshy reload and the marker rewrite) are replayed by the next core
-    # start. One controlled start completes them.
-    profiles_note "retirement reached resources_clean; one controlled core start finalizes it"
-    local invocation_after
-    invocation_after="$(systemctl show kikimora-core -p InvocationID --value)"
-    profiles_note "core invocation before rows 8-18: $PROFILES_BASE_INVOCATION, after: $invocation_after"
-    profiles_check "no core restart happened during rows 8-18" test "$invocation_after" = "$PROFILES_BASE_INVOCATION"
+    profiles_check "no role configuration remains" bash -c "! ls /etc/kikimora/toads/*.toml 2>/dev/null"
+    profiles_no_restart "12-17"
+    # A live removal completes in the session: the retirement reloads Leshy on
+    # its own permit, rewrites the marker and clears its record. No core
+    # start is needed for it.
+    profiles_check "no retirement is pending after the live removals" bash -c '! test -e /var/lib/kikimora/core/managed-role-lifecycle.json'
+    profiles_check "the committed marker lists no zone after the live removals" python3 -c \
+        'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["managed_zones"] == [] else 1)' \
+        /etc/kikimora/toads/leshy-managed.json
+    profiles_check "the core holds no route-authority error after the live removals" \
+        bash -c "! kk status --json | grep -q '\"route_authority_error\":\"'"
+    # One controlled start proves the result is durable.
+    profiles_note "one controlled core start checks that the removals are durable"
     systemctl restart kikimora-core.service
     for _ in $(seq 1 60); do
         kk status --json 2>/dev/null | grep -q '"startup_ready":true' && break
@@ -464,9 +625,12 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
     profiles_check "the committed marker lists no zone" python3 -c \
         'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["managed_zones"] == [] else 1)' \
         /etc/kikimora/toads/leshy-managed.json
-    profiles_check "no retirement is pending" bash -c '! test -e /var/lib/kikimora/core/managed-role-lifecycle.json'
-    profiles_check "the core holds no route-authority error" bash -c "! kk status --json | grep -q '\"route_authority_error\":\"'"
-    profiles_check "the core is active after the finalizing start" systemctl is-active --quiet kikimora-core.service
+    profiles_check "no retirement is pending after the start" bash -c '! test -e /var/lib/kikimora/core/managed-role-lifecycle.json'
+    profiles_check "the core holds no route-authority error after the start" bash -c "! kk status --json | grep -q '\"route_authority_error\":\"'"
+    profiles_check "the core is active after the start" systemctl is-active --quiet kikimora-core.service
+    profiles_check "only the default profile remains at the end" python3 -c \
+        'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["profiles"] == ["default"] else 1)' \
+        "$ARTIFACT_DIR/core-snapshot.json"
 
     profiles_row "teardown"
     bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" down "$FIXTURE_DIR" >>"$ARTIFACT_DIR/fixture.log" 2>&1 \

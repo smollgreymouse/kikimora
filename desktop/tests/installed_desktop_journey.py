@@ -212,7 +212,9 @@ def dump_tree(root, name):
     path = os.path.join(directory, "at-spi-tree-%s.txt" % name)
     try:
         with open(path, "w", encoding="utf-8") as handle:
-            for node in walk(root):
+            # walk_all: walk drops subtrees, so a drawer came out as a
+            # childless dialog in the artifact.
+            for node in walk_all(root):
                 try:
                     role = node.getRoleName()
                 except Exception:
@@ -602,6 +604,23 @@ def close_role_drawer(app):
                      if is_showing(n)], 10.0)
 
 
+def close_profile_drawer(app):
+    """Dismiss the profile drawer that "Добавить туннель" leaves over the page.
+
+    The drawer has no close button: it answers only Escape and a press
+    outside, and the lab Wayland session delivers no pointer events. It
+    stays open after a staged import, when the role never appears on the
+    page, and covers every main page control (lab VM 2026-12-12, row 12:
+    "the profile dialog did not expose 'Название профиля'").
+    """
+    if not [n for n in named_nodes(app, PROFILE_SETTINGS_COMBO) if is_showing(n)]:
+        return
+    ydotool("key", "1:1", "1:0")
+    if not wait_until(lambda: not [n for n in named_nodes(app, PROFILE_SETTINGS_COMBO)
+                                   if is_showing(n)], 10.0):
+        raise RuntimeError("the profile drawer did not close on Escape")
+
+
 def wait_role_gone(app, role, timeout):
     """Wait until no showing node is named after the role."""
     return wait_until(
@@ -628,7 +647,7 @@ def type_into_field(field, value, what):
         raise RuntimeError("%s reads %r, typed %r" % (what, typed, value))
 
 
-def select_combo_item(combo, option, step):
+def select_combo_item(combo, option, step, app_root=None):
     """Open a combo and press one option in its own filler.
 
     The tree keeps a shadow copy of every option from an inactive branch that
@@ -636,14 +655,34 @@ def select_combo_item(combo, option, step):
     the pressable item in the combo's own filler (or next to it), never a bare
     node elsewhere.
     """
-    invoke_action(combo, "click")
-    items = wait_until(
-        lambda: [n for n in named_nodes(combo.parent, option, "list item") if pressable(n)]
-        or [n for n in named_nodes(combo.parent.parent, option, "list item") if pressable(n)],
-        10.0)
+    # A popup that opens right after the list changed (a profile rename in
+    # the row before) can come up before its items are populated; it is closed
+    # and opened again until the option is there.
+    items = []
+    for attempt in range(3):
+        invoke_action(combo, "click")
+        items = wait_until(
+            lambda: [n for n in named_nodes(combo.parent, option, "list item") if pressable(n)]
+            or [n for n in named_nodes(combo.parent.parent, option, "list item") if pressable(n)]
+            # After a rename the drawer's list lives outside the combo's own
+            # ancestry; the live item is still the pressable one, app-wide.
+            or [n for n in named_nodes(app_root, option, "list item") if pressable(n)],
+            8.0)
+        if items:
+            break
+        if attempt < 2:
+            ydotool("key", "1:1", "1:0")
+            time.sleep(2.0)
     if not items:
-        raise RuntimeError("the open combo offers no pressable %r item; tree: %s"
-                           % (option, dump_tree(combo, step)))
+        offered = []
+        for node in walk_all(app_root if app_root is not None else combo):
+            try:
+                if node.getRoleName() == "list item":
+                    offered.append("%r%s" % (node.name, "" if pressable(node) else " (no action)"))
+            except Exception:
+                continue
+        raise RuntimeError("the open combo offers no pressable %r item; list items: %s; tree: %s"
+                           % (option, sorted(set(offered))[:40], dump_tree(combo, step)))
     invoke_action(items[0], "click")
 
 
@@ -750,6 +789,7 @@ def profile_step_import(app, window, role, payload_path):
     finally:
         clip.terminate()
         clip.wait(timeout=5)
+    close_profile_drawer(app)
 
 
 def profile_step_role_action(app, window, role, button):
@@ -843,6 +883,7 @@ def profile_step_default(app, window, target, combo_name=DEFAULT_ROUTE_COMBO):
 
 def profile_step_create_profile(app, window, name, roles):
     """Row 12: create a profile from the roles checked in its dialog."""
+    close_profile_drawer(app)
     if press_named(window, CREATE_PROFILE) is None:
         raise RuntimeError("no %r button on the main page; tree: %s"
                            % (CREATE_PROFILE, dump_tree(window, "profile-create")))
@@ -850,7 +891,8 @@ def profile_step_create_profile(app, window, name, roles):
         lambda: [n for n in named_nodes(app, PROFILE_NAME_FIELD) if is_showing(n)
                  and "text" in n.getRoleName()], 10.0)
     if not fields:
-        raise RuntimeError("the profile dialog did not expose %r" % PROFILE_NAME_FIELD)
+        raise RuntimeError("the profile dialog did not expose %r; tree: %s"
+                           % (PROFILE_NAME_FIELD, dump_tree(app, "profile-create")))
     type_into_field(fields[0], name, "the profile name field")
     for role in roles:
         boxes = check_nodes(app, role)
@@ -933,7 +975,7 @@ def open_profile_drawer(app, window, step):
 
 def select_drawer_profile(app, profile, step):
     """Pick a profile, active or not, in the drawer's settings combo."""
-    select_combo_item(showing_combo(app, PROFILE_SETTINGS_COMBO, step), profile, step)
+    select_combo_item(showing_combo(app, PROFILE_SETTINGS_COMBO, step), profile, step, app)
     time.sleep(1.0)
 
 
@@ -1018,6 +1060,25 @@ def run_profile_step(step):
     window = wait_until(lambda: find_window(app), WINDOW_TIMEOUT)
     if window is None:
         raise RuntimeError("the installed UI exposes no frame window")
+    if kind == "wait-mutation":
+        # After a core restart the main page mutation controls stay disabled
+        # until the UI has a compatible handshake, a startup-ready core, no
+        # mode transition and (managed mode) a ready route authority - the
+        # product's own Core.safeToMutate. A press before that is lost (lab
+        # VM 2026-12-12, row 12: "the profile dialog did not expose
+        # 'Название профиля'" 8 s after the start). The button itself is the
+        # readiness signal; the step log carries how long it took.
+        began = time.time()
+
+        def enabled_create():
+            return [n for n in named_nodes(window, CREATE_PROFILE, BUTTON_ROLES)
+                    if is_showing(n) and n.getState().contains(pyatspi.STATE_ENABLED)]
+        if not wait_until(enabled_create, 100.0):
+            raise RuntimeError("the UI did not enable %r after the core restart; tree: %s"
+                               % (CREATE_PROFILE, dump_tree(app, "wait-mutation")))
+        log_step("wait-mutation", True,
+                 "%r enabled %.0fs after the step began" % (CREATE_PROFILE, time.time() - began))
+        return
     if kind == "import":
         role, _, payload = rest.partition(":")
         if not role or not payload:
