@@ -78,5 +78,100 @@ class HostResolutionTest(unittest.TestCase):
                 )
 
 
+class SSHConnectionTest(unittest.TestCase):
+    def test_banner_timeout_follows_command_timeout_and_transport_error_is_not_auth(self):
+        class FakeParamiko:
+            class AuthenticationException(Exception):
+                pass
+
+            class AutoAddPolicy:
+                pass
+
+            class Client:
+                def __init__(self):
+                    self.calls = []
+                    self.closed = False
+
+                def load_system_host_keys(self):
+                    pass
+
+                def set_missing_host_key_policy(self, _policy):
+                    pass
+
+                def connect(self, **kwargs):
+                    self.calls.append(kwargs)
+                    raise RuntimeError("Error reading SSH protocol banner")
+
+                def close(self):
+                    self.closed = True
+
+            def __init__(self):
+                self.clients = []
+
+            def SSHClient(self):
+                client = self.Client()
+                self.clients.append(client)
+                return client
+
+        fake = FakeParamiko()
+        with mock.patch.object(vm, "_load_paramiko", return_value=fake):
+            with mock.patch.dict(os.environ, {"LAB_PW": "test-only-password"}):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "SSH transport or protocol handshake failed before authentication: Error reading SSH protocol banner",
+                ):
+                    vm.connect_ssh("192.168.1.51", "greymouse", 120, None)
+
+        self.assertEqual(len(fake.clients), 1)
+        self.assertEqual(fake.clients[0].calls[0]["banner_timeout"], 30)
+        self.assertTrue(fake.clients[0].closed)
+
+    def test_password_fallback_runs_only_after_key_authentication_rejection(self):
+        class FakeParamiko:
+            class AuthenticationException(Exception):
+                pass
+
+            class AutoAddPolicy:
+                pass
+
+            class Client:
+                def __init__(self, fail):
+                    self.fail = fail
+                    self.calls = []
+
+                def load_system_host_keys(self):
+                    pass
+
+                def set_missing_host_key_policy(self, _policy):
+                    pass
+
+                def connect(self, **kwargs):
+                    self.calls.append(kwargs)
+                    if self.fail:
+                        raise FakeParamiko.AuthenticationException("key refused")
+
+                def close(self):
+                    pass
+
+            def __init__(self):
+                self.clients = []
+
+            def SSHClient(self):
+                client = self.Client(fail=not self.clients)
+                self.clients.append(client)
+                return client
+
+        fake = FakeParamiko()
+        with mock.patch.object(vm, "_load_paramiko", return_value=fake):
+            with mock.patch.dict(os.environ, {"LAB_PW": "test-only-password"}):
+                self.assertIs(
+                    vm.connect_ssh("192.168.1.51", "greymouse", 120, None),
+                    fake.clients[1],
+                )
+
+        self.assertEqual(len(fake.clients), 2)
+        self.assertIn("password", fake.clients[1].calls[0])
+
+
 if __name__ == "__main__":
     unittest.main()

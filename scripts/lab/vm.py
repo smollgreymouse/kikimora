@@ -211,6 +211,8 @@ def connect_ssh(
             hostname=host,
             username=user,
             timeout=min(timeout, 15),
+            banner_timeout=min(timeout, 30),
+            auth_timeout=min(timeout, 15),
             allow_agent=True,
             look_for_keys=True,
         )
@@ -218,9 +220,12 @@ def connect_ssh(
             kwargs["key_filename"] = key_file
         client.connect(**kwargs)
         return client
-    except Exception as exc:  # paramiko exposes several auth/socket subclasses
-        errors.append(f"key/agent authentication failed: {exc}")
+    except paramiko.AuthenticationException as exc:
+        errors.append(f"key/agent authentication was rejected: {exc}")
         client.close()
+    except Exception as exc:
+        client.close()
+        raise RuntimeError(f"SSH transport or protocol handshake failed before authentication: {exc}") from exc
 
     password = os.environ.get("LAB_PW")
     if password:
@@ -235,9 +240,12 @@ def connect_ssh(
                 look_for_keys=False,
             )
             return client
-        except Exception as exc:
-            errors.append(f"LAB_PW authentication failed: {exc}")
+        except paramiko.AuthenticationException as exc:
+            errors.append(f"LAB_PW authentication was rejected: {exc}")
             client.close()
+        except Exception as exc:
+            client.close()
+            raise RuntimeError(f"SSH transport or protocol handshake failed during LAB_PW attempt: {exc}") from exc
     else:
         errors.append("LAB_PW is not set")
 
