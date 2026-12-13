@@ -13342,3 +13342,34 @@ Ubuntu production readiness remain open.
   открытым: exact-candidate повтор rows 12–14/17/18, решение по внецелевой
   Ready-роли, Recovering DISCONNECT, изоляция quarantine trigger, прежний
   startup timeout и два pre-existing красных control-теста.
+
+## R8A: изоляция managed-retry фикстуры и полный Go suite PASS — 2026-12-14
+
+- Повтор красного запуска на Ubuntu `.51`, source checkout
+  `365d638efc503e65f5d3be940ea69b503e09c9ce`: оба теста завершались ошибкой
+  consistency proof после `DisconnectRole("primary")`, потому что fixture
+  читала production `/etc/kikimora/leshy/bypass.conf` с владельцем `role-a`.
+  Красный лог `/var/tmp/kikimora-default-policy-red-20261214.log`, SHA-256
+  `45860e45439b8dbdc9c773ce9e812f3d195e4ba7f8e0436739cd025a41317077`.
+- Исправлена только `newManagedRetryFixture`: temporary bypass-файл в
+  `t.TempDir()` и явный `direct` через `config.WriteBypassMode`. Product
+  `DisconnectRole`, guard владельца default route и acceptance gates не
+  ослаблялись.
+- Красно-зелёное подтверждение: оба focused теста прошли (`PASS`), лог
+  `/var/tmp/kikimora-managed-retry-green-20261214.log`, SHA-256
+  `c9615df30257e942def4d5e7af3399e6517c44696d157a9ec84a3ccc3a81aabe`.
+  Полный `go test -count=1 ./internal/control` — PASS, 58.886s. Полный
+  `go test -p=1 -count=1 ./...` — `RC=0`, лог
+  `/var/tmp/kikimora-go-all-20261214.log`, SHA-256
+  `de0961b8ca8841d39432c7e35ee85f988bf7ff49c605b30fec44f87e30d7f20d`;
+  `go vet ./...` — `RC=0`, без диагностик.
+- Роль B остаётся `Ready` при возврате на `default`, поскольку default-профиль
+  содержит все роли; она не остаётся вне целевого профиля. Удалено как
+  неподтверждённое решение-блокер, точное повторение profile rows 12–14/17/18
+  на едином exact candidate всё ещё ожидается.
+- Следом — exact-кандидат из нового закоммиченного HEAD и единая сверка
+  tracked `--phase profiles` + `--phase role-config`, затем продолжить открытые
+  R8A пункты DISCONNECT на Recovering/dead peers и изоляцию park-row quarantine
+  trigger. Leshy startup gate ранее один раз достиг 1m15s; требуется выяснить
+  воспроизводимость. Архивы `/var/tmp/kikimora-r8b-*` не тронуты, live
+  staged-import promotion не реализовывался.

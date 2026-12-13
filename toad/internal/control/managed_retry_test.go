@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/smollgreymouse/kikimora/toad/internal/config"
 	"github.com/smollgreymouse/kikimora/toad/internal/core"
 	"github.com/smollgreymouse/kikimora/toad/internal/netstate"
 	"github.com/smollgreymouse/kikimora/toad/internal/routing"
@@ -104,6 +106,14 @@ func newManagedRetryFixture(t *testing.T, published bool, blockValidation bool) 
 	dir := t.TempDir()
 	manager, err := NewManager([]string{writeConfig(t, dir, "primary", "amneziawg2")}, &fakeLauncher{}, "")
 	if err != nil {
+		t.Fatal(err)
+	}
+	// These tests exercise managed recovery in an isolated role fixture. The
+	// production default path may belong to a different installed role on the
+	// host running `go test`, which would make DisconnectRole correctly reject
+	// the fixture role as a non-owner while proving desired/default consistency.
+	manager.bypassConfigPath = filepath.Join(dir, "bypass.conf")
+	if err := config.WriteBypassMode(manager.bypassConfigPath, config.BypassDirect); err != nil {
 		t.Fatal(err)
 	}
 	manager.monitorCancel()

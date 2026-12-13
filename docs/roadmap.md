@@ -2,9 +2,10 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — role-config/restart и доступное закрытие ProfileDrawer PASS 2026-12-14
+## R8A current status — installed role-config/restart и доступное закрытие ProfileDrawer PASS 2026-12-14
 
-Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, HEAD `86301bf`.
+Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, статус обновлён от
+`cacb4a1`.
 UI исправление и regression вошли в exact release source `365d638`;
 supplemental installed-desktop шаг вошёл в `86301bf`. Кандидат 1.5.0 собран
 штатным `packaging/linux/build-release.sh` с pinned Leshy
@@ -37,16 +38,18 @@ Tracked VM harness SHA-256
 driver logged `profile-drawer-close: ok=true`. Архивы
 `/var/tmp/kikimora-r8b-*` не тронуты.
 
-R8A остаётся открытым. Роли вне целевого профиля остаются Ready при возврате
-на `default` — ожидаемое поведение ещё требует решения. DISCONNECT для
-Recovering-роли с умершими peers отказал; park-row quarantine trigger не
-изолирован; один Leshy startup gate ранее истёк на 1m15s; два control-теста
-`TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay` и
-`TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay` падают также на
-коде до этой работы. Строки 12–14, 17 и 18 в последний раз прошли на
-`ec1506c`, их нужно пересчитать на одном exact candidate вместе с оставшимися
-R8A gates. Порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R сохраняется;
-нативный C8R не начинать.
+R8A остаётся открытым. Возврат на `default` оставляет роль B Ready, поскольку
+default-профиль включает все роли; это не подтверждённое нарушение границы
+профиля. DISCONNECT для Recovering-роли с умершими peers отказал; park-row
+quarantine trigger не изолирован; один Leshy startup gate ранее истёк на
+1m15s. Два control-теста, ранее падавшие из-за чтения системного
+`/etc/kikimora/leshy/bypass.conf` в изолированной фикстуре, теперь используют
+собственный временный bypass-файл; оба теста, полный `internal/control`, весь
+`go test ./...` и `go vet ./...` прошли на Ubuntu. Подробности и SHA логов — в
+продолжении аудита и execution log. Строки 12–14, 17 и 18 в последний раз
+прошли на `ec1506c`; их нужно пересчитать вместе с остальными R8A gates на
+одном exact candidate. Порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R
+сохраняется; нативный C8R не начинать.
 
 Текущий этап — R8A, ветка `codex/kikimora-r8a-ubuntu-acceptance`. Порядок:
 R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R; нативный C8R не начинать.
