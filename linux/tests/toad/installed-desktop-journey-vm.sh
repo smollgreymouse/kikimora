@@ -219,6 +219,14 @@ profiles_field() {
     profiles_json "next(($2 for r in s[\"roles\"] if r[\"id\"] == \"$1\"), None)"
 }
 
+profiles_role_unchanged() {
+    # profiles_role_unchanged <role> <expected-state> <expected-desired>
+    local role="$1" expected_state="$2" expected_desired="$3"
+    profiles_snapshot
+    [[ "$(profiles_field "$role" 'r.get("state")')" == "$expected_state" && \
+       "$(profiles_field "$role" 'r.get("desired_enabled")')" == "$expected_desired" ]]
+}
+
 profiles_wait_role() {
     # profiles_wait_role <role> <expression over r> <seconds> <what>
     local role="$1" expr="$2" tries="$3" what="$4" value=""
@@ -707,7 +715,7 @@ run_profiles_journey() {
 run_role_config_recovery_journey() {
     local old_display old_endpoint old_generation new_generation ui_before ui_after core_before
     local core_before_ui core_restarts_before
-    local dest port marker_a fixture_state
+    local dest port marker_a fixture_state role_b_state role_b_desired
     PROFILES_STEPS_LOG="$ARTIFACT_DIR/role-config-steps.log"
     PROFILES_CHECKS_LOG="$ARTIFACT_DIR/role-config-checks.log"
     : >"$PROFILES_STEPS_LOG"
@@ -724,6 +732,19 @@ run_role_config_recovery_journey() {
     [[ "$(profiles_field "$PROFILES_ROLE" 'r["protocol"]')" == "amneziawg2" ]] \
         || fail "role-config: role-a is not the expected AWG fixture role"
 
+    # This phase resumes roles imported by the profiles phase. Reusing the
+    # manifest is essential: a new random fixture would have different peer
+    # keys, so a successful fixture selftest would not prove these roles can
+    # connect to it. Compare only public keys and never print them.
+    [[ -f "$FIXTURE_DIR/manifest.json" ]] \
+        || fail "role-config: reuse the fixture manifest from the import phase"
+    [[ "$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("awg", {}).get("peer_public_key", "")')" == \
+       "$(jq -r '.a.server.public_key_base64' "$FIXTURE_DIR/manifest.json")" ]] \
+        || fail "role-config: fixture A key does not match the already imported role; reuse the profiles-phase fixture directory"
+    [[ "$(profiles_field "$PROFILES_ROLE_B" '(r.get("configured") or {}).get("awg", {}).get("peer_public_key", "")')" == \
+       "$(jq -r '.b.server.public_key_base64' "$FIXTURE_DIR/manifest.json")" ]] \
+        || fail "role-config: fixture B key does not match the already imported role; reuse the profiles-phase fixture directory"
+
     profiles_host_path
     PROFILES_INITIAL_RULES="$(ip -4 rule show)"
     AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
@@ -737,11 +758,26 @@ run_role_config_recovery_journey() {
     marker_a="$(cat "$FIXTURE_DIR/expect-a.txt")"
     profiles_note "fixture selftest passed; marker A is $marker_a"
 
-    if [[ "$(profiles_field "$PROFILES_ROLE" 'r["state"]')" != Ready || \
-          "$(profiles_field "$PROFILES_ROLE" 'r.get("desired_enabled")')" != True ]]; then
-        profiles_ui_step "role-action:$PROFILES_ROLE:CONNECT"
+    if [[ "$(profiles_field "$PROFILES_ROLE" 'r.get("desired_enabled")')" == True ]]; then
+        profiles_wait_role "$PROFILES_ROLE" "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" 90 "role A reconnects to the matching fixture"
     fi
+    if [[ "$(profiles_field "$PROFILES_ROLE_B" 'r.get("desired_enabled")')" == True ]]; then
+        profiles_wait_role "$PROFILES_ROLE_B" "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" 90 "role B reconnects to the matching fixture"
+    fi
+
+    role_b_state="$(profiles_field "$PROFILES_ROLE_B" 'r.get("state")')"
+    role_b_desired="$(profiles_field "$PROFILES_ROLE_B" 'r.get("desired_enabled")')"
+    if [[ "$(profiles_field "$PROFILES_ROLE" 'r["state"]')" != Stopped || \
+          "$(profiles_field "$PROFILES_ROLE" 'r.get("desired_enabled")')" != False ]]; then
+        profiles_ui_step "role-action:$PROFILES_ROLE:DISCONNECT"
+        profiles_wait_role "$PROFILES_ROLE" "r[\"state\"] if r[\"state\"] == \"Stopped\" and not r.get(\"desired_enabled\") else None" 60 "role A stopped through its own action"
+    fi
+    profiles_check "per-role disconnect leaves role B unchanged" \
+        profiles_role_unchanged "$PROFILES_ROLE_B" "$role_b_state" "$role_b_desired"
+    profiles_ui_step "role-action:$PROFILES_ROLE:CONNECT"
     profiles_wait_role "$PROFILES_ROLE" "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" 90 "role A Ready before connected edit"
+    profiles_check "per-role connect leaves role B unchanged" \
+        profiles_role_unchanged "$PROFILES_ROLE_B" "$role_b_state" "$role_b_desired"
     if [[ "$(profiles_json 's.get("bypass_mode")')" != "$PROFILES_ROLE" ]]; then
         profiles_ui_step "default:$PROFILES_ROLE"
     fi

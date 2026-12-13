@@ -826,14 +826,46 @@ def profile_step_import(app, window, role, payload_path):
 
 
 def profile_step_role_action(app, window, role, button):
-    """Press the role card's showing button (CONNECT, DISCONNECT, RETRY)."""
-    candidates = [n for n in named_nodes(app, button, BUTTON_ROLES) if is_showing(n)]
-    if not candidates:
-        raise RuntimeError("no showing button %r; %s; tree: %s"
-                           % (button, describe_named(window, button),
-                              dump_tree(window, "role-action")))
-    invoke_action(candidates[0], "click")
-    log_step("profile-role-action", True, "pressed %r on %r" % (button, role))
+    """Press only the requested role's action inside its active detail drawer."""
+    action_labels = {
+        "CONNECT": ("Connect this role",),
+        # The effective default owner exposes a protected composite action.
+        # It is labelled by its action id; the ordinary role disconnect has
+        # the translated English label below.
+        "DISCONNECT": ("Disconnect this role", "disconnect-and-direct"),
+        "RETRY": ("Retry this role",),
+    }
+    expected = action_labels.get(button.upper())
+    if expected is None:
+        raise RuntimeError("unsupported role action %r" % button)
+
+    close_role_drawer(app)
+    cards = [n for n in named_nodes(app, role, BUTTON_ROLES) if is_showing(n)]
+    if not cards:
+        raise RuntimeError("no showing card for role %r; tree: %s"
+                           % (role, dump_tree(window, "role-action-card")))
+    opened = False
+    for _ in range(3):
+        invoke_action(cards[0], "click")
+        drawer = wait_until(lambda: active_role_drawer(app), 8.0)
+        if drawer is not None and named_nodes(drawer, role):
+            opened = True
+            break
+    if not opened:
+        raise RuntimeError("the active role drawer did not identify %r; tree: %s"
+                           % (role, dump_tree(window, "role-action-drawer")))
+
+    actions = [node for label in expected for node in named_nodes(drawer, label, BUTTON_ROLES)
+               if is_showing(node) and pressable(node)
+               and node.getState().contains(pyatspi.STATE_ENABLED)]
+    if len(actions) != 1:
+        raise RuntimeError("role %r has %d enabled showing controls for %r; tree: %s"
+                           % (role, len(actions), expected,
+                              dump_tree(window, "role-action-button")))
+    invoke_action(actions[0], "click")
+    log_step("profile-role-action", True,
+             "pressed %r for %r in its active role drawer" % (button, role))
+    close_role_drawer(app)
 
 
 def profile_step_role_config(app, window, role, field, value, expect_rejection=False):
