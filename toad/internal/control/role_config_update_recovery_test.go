@@ -101,6 +101,45 @@ func TestQueueInterruptedRoleUpdateDisconnectAllPreservesUndoAndQueuesAllOff(t *
 	}
 }
 
+func TestOfflineInterruptedRoleUpdateDisconnectAllStartupCommitsAllOff(t *testing.T) {
+	manager, update, _, _ := prepareOfflineRoleUpdateRecovery(t)
+	store := FileDesiredStateStore{Path: filepath.Join(manager.stateDir, "desired.json")}
+	previous := PersistedDesiredState{
+		Schema: DesiredStateSchema, ActiveProfile: "default",
+		Roles: map[string]bool{"lab": true, "other": true},
+	}
+	if err := store.Save(context.Background(), previous); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := QueueInterruptedRoleUpdateDisconnectAll(
+		manager.stateDir, manager.configDir, manager.secretsDir, manager.bypassPath(),
+	); err != nil {
+		t.Fatalf("queue offline DisconnectAll: %v", err)
+	}
+	if err := RecoverRoleConfigUpdateJournal(manager.stateDir, manager.configDir, manager.secretsDir); err != nil {
+		t.Fatalf("restore the exact original config under the queued stop: %v", err)
+	}
+	if err := RecoverProfileSwitchJournal(
+		context.Background(), manager.stateDir, manager.configDir, manager.bypassPath(), store,
+	); err != nil {
+		t.Fatalf("recover the queued DisconnectAll before manager startup: %v", err)
+	}
+	durable, err := store.Load(context.Background())
+	if err != nil {
+		t.Fatalf("read desired state after startup recovery: %v", err)
+	}
+	if !desiredStateAllOff(durable) {
+		t.Fatalf("explicit offline DisconnectAll did not commit its all-off target: %+v", durable)
+	}
+	if got := readRecoveryTestFile(t, update.ConfigPath); hashImage(got) != update.ConfigOldHash {
+		t.Fatal("offline all-off recovery changed the exact original role config")
+	}
+	recovered, exists, err := readRoleConfigUpdateJournal(manager.stateDir)
+	if err != nil || !exists || recovered.Phase != roleConfigUpdateRollbackUnknown {
+		t.Fatalf("the unproved role update must remain until normal all-off proof: %+v exists=%v err=%v", recovered, exists, err)
+	}
+}
+
 func TestQueueInterruptedRoleUpdateDisconnectAllRefusesAmbiguousPolicyAndBadUndo(t *testing.T) {
 	t.Run("non-direct saved default", func(t *testing.T) {
 		manager, _, _, _ := prepareOfflineRoleUpdateRecovery(t)

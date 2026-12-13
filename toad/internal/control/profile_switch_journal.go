@@ -1195,6 +1195,24 @@ func recoverAggregateDesiredTransition(
 			}
 			return fmt.Errorf("read durable desired state for configured-owner recovery: %w", err)
 		}
+		// An offline recovery linked to an interrupted role update is an
+		// explicit operator all-off intent. If startup finds the transaction's
+		// previous state still on disk, commit the target before manager restore;
+		// restoring enabled flags would disagree with in-memory suppression and
+		// fail the desired/default proof.
+		if journal.Operation == ProfileSwitchOperation &&
+			journal.Intent == ProfileSwitchIntentDisconnectAll && journal.StopRequest != nil &&
+			journal.StopRequest.Intent == "all_off" &&
+			journal.StopRequest.InterruptedRoleUpdate != nil {
+			if !desiredStateAllOff(journal.TargetDesired) {
+				return fmt.Errorf("DisconnectAll recovery target enables a role")
+			}
+			if persistedDesiredStatesEqual(persisted, journal.PreviousDesired) ||
+				persistedDesiredStatesEqual(persisted, journal.TargetDesired) {
+				return commitTarget()
+			}
+			return fmt.Errorf("DisconnectAll recovery: durable desired state matches neither transaction side")
+		}
 		if persistedDesiredStatesEqual(persisted, journal.TargetDesired) {
 			return commitTarget()
 		}
