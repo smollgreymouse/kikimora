@@ -400,6 +400,136 @@ func (m *Manager) resolveAndDrainPendingStop(ctx context.Context) (*ProfileSwitc
 	return &journal, nil
 }
 
+// validateDirectNoHandoverStopRequestForReplacement permits a pending
+// DisconnectAll to move to its successor journal without a bypass drain
+// receipt only when the original operation has no route handover to prove and
+// both its saved and effective default owners are direct. The successor keeps
+// the same StopRequest identity (including any interrupted role-update link)
+// and still performs the normal role/resource release proof before finalizing.
+func (m *Manager) validateDirectNoHandoverStopRequestForReplacement(
+	ctx context.Context,
+	journal ProfileSwitchJournal,
+) error {
+	if journal.Operation != ProfileSwitchOperation || journal.Intent != ProfileSwitchIntentDisconnectAll ||
+		journal.BypassHandover != nil || journal.DrainReceipt != nil || journal.CheckpointCleanup != nil {
+		return fmt.Errorf("journal is not a direct no-handover DisconnectAll")
+	}
+	switch journal.Phase {
+	case ProfileSwitchPrepared, ProfileSwitchBypassInProgress, ProfileSwitchBypassCommitted, ProfileSwitchDesiredCommitted:
+	default:
+		return fmt.Errorf("direct no-handover DisconnectAll cannot replace phase %q", journal.Phase)
+	}
+	if journal.FromDefault != config.BypassDirect || journal.ToDefault != config.BypassDirect ||
+		journal.ConfiguredDefault != config.BypassDirect || !desiredStateAllOff(journal.TargetDesired) {
+		return fmt.Errorf("direct no-handover DisconnectAll does not carry an all-off direct target")
+	}
+	request := journal.StopRequest
+	if request == nil || request.ID == "" || request.SwitchID != journal.ID || request.Intent != "all_off" {
+		return fmt.Errorf("direct no-handover DisconnectAll has no matching all-off StopRequest")
+	}
+	profile := journal.ToProfile
+	if profile == "" {
+		profile = journal.FromProfile
+	}
+	if profile == "" {
+		profile = "default"
+	}
+	targetProfile := journal.TargetDesired.ActiveProfile
+	if targetProfile == "" {
+		targetProfile = "default"
+	}
+	if profile != targetProfile {
+		return fmt.Errorf("direct no-handover DisconnectAll profile %q differs from its target %q", profile, targetProfile)
+	}
+
+	m.mu.Lock()
+	stateDir := m.stateDir
+	configDir := m.configDir
+	store := m.desiredStore
+	activationID := m.managedActivationID
+	modeGeneration := m.modeGeneration
+	effectiveOwner := m.effectiveBypassModeLocked()
+	pending := m.pendingStopRequest
+	defaults := make(map[string]string, len(m.profileDefaults))
+	for name, owner := range m.profileDefaults {
+		defaults[name] = owner
+	}
+	m.mu.Unlock()
+	if effectiveOwner != config.BypassDirect {
+		return fmt.Errorf("the effective default owner is %q, not direct", effectiveOwner)
+	}
+	strictOwner, err := config.ReadBypassModeStrict(m.bypassPath())
+	if err != nil {
+		return fmt.Errorf("read the strict owner for direct no-handover recovery: %w", err)
+	}
+	if strictOwner == "" {
+		strictOwner = config.BypassDirect
+	}
+	if strictOwner != config.BypassDirect {
+		return fmt.Errorf("the configured default owner is %q, not direct", strictOwner)
+	}
+	if configDir == "" {
+		return fmt.Errorf("direct no-handover recovery has no profile-default directory")
+	}
+	persistedDefaults, err := config.ReadProfileDefaults(configDir)
+	if err != nil {
+		return fmt.Errorf("read profile defaults for direct no-handover recovery: %w", err)
+	}
+	if !sameStringMap(defaults, persistedDefaults.Profiles) {
+		return fmt.Errorf("saved profile defaults changed before direct no-handover recovery")
+	}
+	savedOwner := persistedDefaults.Profiles[profile]
+	if savedOwner == "" {
+		savedOwner = config.BypassDirect
+	}
+	if savedOwner != config.BypassDirect {
+		return fmt.Errorf("profile %q saves default owner %q, not direct", profile, savedOwner)
+	}
+	if request.ActivationID != activationID || request.ModeGeneration != modeGeneration {
+		return fmt.Errorf("StopRequest activation or mode generation changed before replacement")
+	}
+	if pending == nil || pending.ID != request.ID || pending.SwitchID != request.SwitchID ||
+		pending.ActivationID != request.ActivationID || pending.ModeGeneration != request.ModeGeneration ||
+		pending.Intent != request.Intent || !sameInterruptedRoleUpdateReference(pending.InterruptedRoleUpdate, request.InterruptedRoleUpdate) {
+		return fmt.Errorf("StopRequest is not the exact request restored by startup")
+	}
+	if store == nil {
+		return fmt.Errorf("direct no-handover recovery has no durable desired-state store")
+	}
+	durable, err := store.Load(ctx)
+	if err != nil {
+		return fmt.Errorf("read the durable direct all-off target: %w", err)
+	}
+	if !persistedDesiredStatesEqual(durable, journal.TargetDesired) || !desiredStateAllOff(durable) {
+		return fmt.Errorf("the direct all-off target is not the exact durable desired state")
+	}
+	if request.InterruptedRoleUpdate != nil {
+		if stateDir == "" {
+			return fmt.Errorf("linked interrupted role update has no durable state directory")
+		}
+		update, exists, err := readRoleConfigUpdateJournal(stateDir)
+		if err != nil {
+			return err
+		}
+		if !exists || !interruptedRoleUpdateMatches(*request.InterruptedRoleUpdate, update) ||
+			(update.Phase != roleConfigUpdateRollbackUnknown && update.Phase != roleConfigUpdateRollbackStopped) {
+			return fmt.Errorf("StopRequest does not own the current interrupted role-update journal")
+		}
+		if err := validateRoleUpdateOriginalImages(stateDir, update); err != nil {
+			return fmt.Errorf("validate the linked interrupted role-update images: %w", err)
+		}
+	}
+	return nil
+}
+
+func sameInterruptedRoleUpdateReference(left, right *InterruptedRoleUpdate) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return left.ID == right.ID && left.Role == right.Role && left.Token == right.Token &&
+		left.ActivationID == right.ActivationID && left.ModeGeneration == right.ModeGeneration
+}
+
 // LoadPendingStopRequest restores an acknowledged DisconnectAll before any
 // persisted desired state can launch a role. Call it after startup authority
 // has loaded the committed activation and before RestoreDesiredState.

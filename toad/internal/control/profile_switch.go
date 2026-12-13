@@ -605,50 +605,61 @@ func (m *Manager) runProfileSwitch(ctx context.Context, options applyProfileSwit
 				return fmt.Errorf("profile-switch journal %s still owns undrained route proofs", old.ID)
 			}
 			if old.DrainReceipt == nil {
-				if old.BypassHandover == nil || m.selectedRoutes == nil {
-					m.policyMu.Unlock()
-					m.mu.Lock()
-					m.clearCompositionTransitionLocked(plan.transitionID)
-					m.mu.Unlock()
-					return fmt.Errorf("profile-switch journal %s has no durable all-off drain receipt", old.ID)
-				}
-				m.mu.Lock()
-				roles := make([]string, 0, len(m.managedSelectedRoles))
-				for role, managed := range m.managedSelectedRoles {
-					if managed {
-						roles = append(roles, role)
+				if old.BypassHandover == nil {
+					if err := m.validateDirectNoHandoverStopRequestForReplacement(ctx, old); err != nil {
+						m.policyMu.Unlock()
+						m.mu.Lock()
+						m.clearCompositionTransitionLocked(plan.transitionID)
+						m.mu.Unlock()
+						return fmt.Errorf("profile-switch journal %s has no durable all-off drain receipt and is not a proven direct no-handover stop: %w", old.ID, err)
 					}
-				}
-				activationID := m.managedActivationID
-				modeGeneration := m.modeGeneration
-				m.mu.Unlock()
-				updated, receiptErr := m.selectedRoutes.persistBypassDrainReceipt(
-					ctx, m.stateDir, old.ID, roles, activationID, modeGeneration,
-				)
-				if receiptErr != nil {
-					m.policyMu.Unlock()
+				} else {
+					if m.selectedRoutes == nil {
+						m.policyMu.Unlock()
+						m.mu.Lock()
+						m.clearCompositionTransitionLocked(plan.transitionID)
+						m.mu.Unlock()
+						return fmt.Errorf("profile-switch journal %s has no selected-route proof owner for its drain receipt", old.ID)
+					}
 					m.mu.Lock()
-					m.clearCompositionTransitionLocked(plan.transitionID)
+					roles := make([]string, 0, len(m.managedSelectedRoles))
+					for role, managed := range m.managedSelectedRoles {
+						if managed {
+							roles = append(roles, role)
+						}
+					}
+					activationID := m.managedActivationID
+					modeGeneration := m.modeGeneration
 					m.mu.Unlock()
-					return fmt.Errorf("prove and preserve the pending DisconnectAll drain before journal replacement: %w", receiptErr)
+					updated, receiptErr := m.selectedRoutes.persistBypassDrainReceipt(
+						ctx, m.stateDir, old.ID, roles, activationID, modeGeneration,
+					)
+					if receiptErr != nil {
+						m.policyMu.Unlock()
+						m.mu.Lock()
+						m.clearCompositionTransitionLocked(plan.transitionID)
+						m.mu.Unlock()
+						return fmt.Errorf("prove and preserve the pending DisconnectAll drain before journal replacement: %w", receiptErr)
+					}
+					old = updated
 				}
-				old = updated
 			}
-			if old.DrainReceipt == nil {
+			if old.DrainReceipt != nil {
+				receiptCopy := *old.DrainReceipt
+				receiptCopy.Hold.OperationID = plan.transitionID
+				journal.DrainReceipt = &receiptCopy
+				previousReceipt := *old.DrainReceipt
+				previousDrainReceipt = &previousReceipt
+			} else if old.BypassHandover != nil {
 				m.policyMu.Unlock()
 				m.mu.Lock()
 				m.clearCompositionTransitionLocked(plan.transitionID)
 				m.mu.Unlock()
-				return fmt.Errorf("profile-switch journal %s has no durable all-off drain receipt", old.ID)
+				return fmt.Errorf("profile-switch journal %s has a bypass handover but no durable all-off drain receipt", old.ID)
 			}
-			receiptCopy := *old.DrainReceipt
-			receiptCopy.Hold.OperationID = plan.transitionID
-			journal.DrainReceipt = &receiptCopy
 			copy := *old.StopRequest
 			copy.SwitchID = plan.transitionID
 			journal.StopRequest = &copy
-			previousReceipt := *old.DrainReceipt
-			previousDrainReceipt = &previousReceipt
 		}
 		if options.intent == ProfileSwitchIntentDisconnectAll && journal.StopRequest == nil {
 			m.mu.Lock()

@@ -140,6 +140,60 @@ func TestOfflineInterruptedRoleUpdateDisconnectAllStartupCommitsAllOff(t *testin
 	}
 }
 
+func TestOfflineInterruptedRoleUpdateDisconnectAllCompletesWithDirectOwnerWithoutDrainReceipt(t *testing.T) {
+	manager, update, oldConfig, _ := prepareOfflineRoleUpdateRecovery(t)
+	store := FileDesiredStateStore{Path: filepath.Join(manager.stateDir, "desired.json")}
+	previous := PersistedDesiredState{
+		Schema: DesiredStateSchema, ActiveProfile: "default",
+		Roles: map[string]bool{"lab": true},
+	}
+	if err := store.Save(context.Background(), previous); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := QueueInterruptedRoleUpdateDisconnectAll(
+		manager.stateDir, manager.configDir, manager.secretsDir, manager.bypassPath(),
+	); err != nil {
+		t.Fatalf("queue offline DisconnectAll: %v", err)
+	}
+	if err := RecoverRoleConfigUpdateJournal(manager.stateDir, manager.configDir, manager.secretsDir); err != nil {
+		t.Fatalf("restore the exact original role config: %v", err)
+	}
+	manager.SetDesiredStateStore(store)
+	if err := manager.LoadPendingStopRequest(); err != nil {
+		t.Fatalf("restore the queued DisconnectAll request: %v", err)
+	}
+	if err := config.WriteBypassMode(manager.bypassPath(), config.BypassDirect); err != nil {
+		t.Fatalf("persist direct bypass policy: %v", err)
+	}
+	manager.mu.Lock()
+	manager.bypassMode = config.BypassDirect
+	manager.bypassModeLoaded = true
+	manager.configuredBypassOwner = config.BypassDirect
+	manager.mu.Unlock()
+
+	if got := readRecoveryTestFile(t, update.ConfigPath); hashImage(got) != update.ConfigOldHash ||
+		string(got) != string(oldConfig) {
+		t.Fatal("startup did not restore the exact original role config")
+	}
+	if err := manager.DisconnectAll(); err != nil {
+		t.Fatalf("complete the direct-default DisconnectAll without a route handover receipt: %v", err)
+	}
+	if _, exists, err := ReadProfileSwitchJournal(manager.stateDir); err != nil || exists {
+		t.Fatalf("completed all-off operation still has its profile journal: exists=%v err=%v", exists, err)
+	}
+	if _, exists, err := readRoleConfigUpdateJournal(manager.stateDir); err != nil || exists {
+		t.Fatalf("proven interrupted role update was not cleaned: exists=%v err=%v", exists, err)
+	}
+	durable, err := store.Load(context.Background())
+	if err != nil || !desiredStateAllOff(durable) {
+		t.Fatalf("direct-default recovery did not keep the all-off target durable: %+v err=%v", durable, err)
+	}
+	if got := readRecoveryTestFile(t, update.ConfigPath); hashImage(got) != update.ConfigOldHash ||
+		string(got) != string(oldConfig) {
+		t.Fatal("direct-default recovery changed the exact original role config")
+	}
+}
+
 func TestQueueInterruptedRoleUpdateDisconnectAllRefusesAmbiguousPolicyAndBadUndo(t *testing.T) {
 	t.Run("non-direct saved default", func(t *testing.T) {
 		manager, _, _, _ := prepareOfflineRoleUpdateRecovery(t)
