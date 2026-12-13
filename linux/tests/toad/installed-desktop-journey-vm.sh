@@ -64,6 +64,7 @@ AUTOSTART="off"
 FIXTURE_DIR=""
 AWG_REF_BIN=""
 AWG_KEYGEN_BIN=""
+YDOTOOLD_PID=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -141,6 +142,12 @@ JOURNEY_LAUNCHER="/home/$JOURNEY_USER/.config/autostart/kikimora-journey-launch.
 cleanup() {
     rm -f "$POLKIT_RULE" 2>/dev/null || true
     rm -f "$JOURNEY_LAUNCHER" 2>/dev/null || true
+    if [[ -n "${YDOTOOLD_PID:-}" ]]; then
+        kill "$YDOTOOLD_PID" 2>/dev/null || true
+        wait "$YDOTOOLD_PID" 2>/dev/null || true
+        rm -f /tmp/.ydotool_socket 2>/dev/null || true
+        YDOTOOLD_PID=""
+    fi
     # Harness hygiene: the launched UI does not survive the harness run.
     # (xdg autostart only fires at session start, so nothing respawns it.)
     pkill -u "$JOURNEY_USER" -x kikimora-ui 2>/dev/null || true
@@ -1114,10 +1121,14 @@ if [[ "$PHASE" == profiles || "$PHASE" == role-config ]]; then
     [[ -x "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" ]] || fail "fixture script missing: $SCRIPT_DIR/fixtures/w6-journey-peers.sh"
     # The name field is typed through ydotool; the daemon is a harness
     # prerequisite of this disposable VM lane, like python3-pyatspi.
+    # A previous interrupted run can leave the socket pathname behind after
+    # its daemon exits. Reuse it only while a daemon is actually alive.
+    if [[ -S /tmp/.ydotool_socket ]] && ! pgrep -x ydotoold >/dev/null 2>&1; then
+        rm -f /tmp/.ydotool_socket
+    fi
     if [[ ! -S /tmp/.ydotool_socket ]]; then
         ydotoold --socket-path=/tmp/.ydotool_socket --socket-perm=0666 &
         YDOTOOLD_PID=$!
-        trap 'kill "$YDOTOOLD_PID" 2>/dev/null || true' EXIT
         for _ in $(seq 1 20); do [[ -S /tmp/.ydotool_socket ]] && break; sleep 0.2; done
         [[ -S /tmp/.ydotool_socket ]] || fail "ydotoold did not create /tmp/.ydotool_socket"
     fi
