@@ -14,10 +14,17 @@
 #
 # Layout (root namespace holds only a /30 per peer):
 #
-#   root  10.99.11.1/30  <->  10.99.11.2/30  ns w67-a  awg w67awg0 10.77.1.1/24
+#   root  10.99.111.1/30 <-> 10.99.111.2/30 ns w67-a awg w67awg0 10.77.1.1/24
 #                                                   responder 10.88.0.1:8080 "peer-A"
-#   root  10.99.12.1/30  <->  10.99.12.2/30  ns w67-b  awg w67bwg0 10.78.1.1/24
+#   root  10.99.112.1/30 <-> 10.99.112.2/30 ns w67-b awg w67bwg0 10.78.1.1/24
 #                                                   responder 10.88.0.1:8080 "peer-B"
+#
+# The imported profiles keep endpoints 10.99.11.2:51831 and 10.99.12.2:51832.
+# Core pins those endpoints through the physical underlay in table 51890 and
+# rejects a veth as a physical path. A narrow local OUTPUT DNAT plus matching
+# SNAT redirects only those synthetic UDP packets to the isolated peer veths;
+# route lookup and Core's physical-underlay validation still see the original
+# endpoint and its real underlay gateway.
 #
 # Both client payloads carry AllowedIPs 0.0.0.0/0, the server setting a
 # default-route owner needs: the client device encrypts only what its AllowedIPs
@@ -68,16 +75,14 @@ NS_VETH_B="w67bn"
 HOST_VETH_C="w67ch"
 NS_VETH_C="w67cn"
 
-HOST_IP_A="10.99.11.1/30"
-PEER_IP_A="10.99.11.2/30"
-PEER_ENDPOINT_A="10.99.11.2/32"
+HOST_IP_A="10.99.111.1/30"
+PEER_IP_A="10.99.111.2/30"
 ENDPOINT_PORT_A="51831"
 TUN_PEER_A="10.77.1.1/24"
 TUN_CLIENT_A="10.77.1.2/24"
 
-HOST_IP_B="10.99.12.1/30"
-PEER_IP_B="10.99.12.2/30"
-PEER_ENDPOINT_B="10.99.12.2/32"
+HOST_IP_B="10.99.112.1/30"
+PEER_IP_B="10.99.112.2/30"
 ENDPOINT_PORT_B="51832"
 TUN_PEER_B="10.78.1.1/24"
 TUN_CLIENT_B="10.78.1.2/24"
@@ -424,15 +429,20 @@ cmd_up() {
     setup_peer a
     setup_peer b
 
-    # Preserve the product's strict endpoint-table check (rules 52/53) while
-    # making these synthetic peers reachable on their root-namespace veths.
-    # Only direct routes for the fixture's two /32 endpoints are installed;
-    # the physical default route, LAN path and real endpoint policy are
-    # untouched.
-    ip -4 route replace "$PEER_ENDPOINT_A" dev "$HOST_VETH_A" table 51890 \
-        || fail "cannot route fixture peer A through its local veth in endpoint table"
-    ip -4 route replace "$PEER_ENDPOINT_B" dev "$HOST_VETH_B" table 51890 \
-        || fail "cannot route fixture peer B through its local veth in endpoint table"
+    nft -f - <<NFT || fail "cannot install the local fixture endpoint NAT"
+table ip w67_endpoint_nat {
+    chain output {
+        type nat hook output priority -100; policy accept;
+        ip daddr 10.99.11.2 udp dport 51831 dnat to 10.99.111.2:51831
+        ip daddr 10.99.12.2 udp dport 51832 dnat to 10.99.112.2:51832
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        ip daddr 10.99.111.2 udp dport 51831 snat to 10.99.111.1
+        ip daddr 10.99.112.2 udp dport 51832 snat to 10.99.112.1
+    }
+}
+NFT
 
     write_payload "$DIR/payload-a.txt" "w67-peer-a" "W6.7 reference peer A" \
         "$(manifest_field "$DIR/manifest.json" a client private_key_base64)" \
@@ -536,8 +546,7 @@ cmd_status() {
 }
 
 cmd_down() {
-    ip -4 route del "$PEER_ENDPOINT_A" dev "$HOST_VETH_A" table 51890 2>/dev/null || true
-    ip -4 route del "$PEER_ENDPOINT_B" dev "$HOST_VETH_B" table 51890 2>/dev/null || true
+    nft delete table ip w67_endpoint_nat 2>/dev/null || true
     kill_pidfile "$DIR/pid-selftest" 2>/dev/null || true
     kill_pidfile "$DIR/pid-responder-a" 2>/dev/null || true
     kill_pidfile "$DIR/pid-responder-b" 2>/dev/null || true
