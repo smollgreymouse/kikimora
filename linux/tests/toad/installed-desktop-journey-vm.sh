@@ -379,9 +379,17 @@ profiles_rules_unchanged() {
 
 profiles_marker_by_address() {
     # The role's own interface: proves the tunnel and the peer, independent of
-    # the default-route policy.
-    local role="${4:-$PROFILES_ROLE}"
-    [[ "$(curl -s -m 8 --interface "kk-$role" "http://$1:$2/")" == "$3" ]]
+    # the default-route policy. Readiness is asynchronous: retry the exact
+    # marker while the managed tunnel finishes its first handshake/data path.
+    local role="${4:-$PROFILES_ROLE}" answer=""
+    for _ in $(seq 1 20); do
+        answer="$(curl -s -m 2 --interface "kk-$role" "http://$1:$2/" 2>/dev/null || true)"
+        [[ "$answer" == "$3" ]] && return 0
+        sleep 1
+    done
+    printf 'marker probe for %s expected %s, last answer %s\n' \
+        "$role" "$3" "${answer:-<none>}" >&2
+    return 1
 }
 
 profiles_name_address() {
