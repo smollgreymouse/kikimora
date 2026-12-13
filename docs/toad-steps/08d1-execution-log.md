@@ -12949,3 +12949,18 @@ Ubuntu production readiness remain open.
   `prov-extract.tar.gz` и побайтово сверены до удаления распакованных копий.
   Архивы `/var/tmp/kikimora-r8b-*` не затронуты.
 - Полная приёмка строк 15–16, 19–21, 26 и рестарта строки 11 не завершена.
+- `b2331c6`: supervisor принимает `ESRCH` после Stop только при завершённом
+  `Wait`; новый тест красный до исправления (`/var/tmp/step2-supervisor-red.log`),
+  после исправления весь `internal/supervisor` зелёный
+  (`/var/tmp/step2-supervisor-suite.log`). Этот commit ещё не установлен как
+  проверенный пакет.
+- Защищённая копия состояния `/etc/kikimora` и `/var/lib/kikimora` проверена
+  через `tar -df` и сохранена с правами root-only в
+  `/var/tmp/kikimora-step2-quarantine-evidence/state.tar.gz`, SHA-256
+  `2d4a20ab3e92db6cc07ad7b130fe7baf17492bd00d2e071cb63ed8b30ad51eea`.
+  Рядом сохранены снимки маршрутов, правил, интерфейсов, unit и `dpkg --audit`.
+  Сами рабочие данные и `rollback_unproven` не изменены.
+- Эксперимент с привязкой offline `StopRequest` к журналу отменён: текущий
+  all-off финализатор намеренно оставляет `rollback_unproven`, поэтому одного
+  запроса остановки недостаточно для безопасного последующего старта. Нужен
+  доказуемый и crash-safe путь восстановления, а не ручная смена фазы.
