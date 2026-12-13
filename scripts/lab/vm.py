@@ -52,7 +52,7 @@ TARGETS = {
     "ubuntu": Target(
         name="ubuntu",
         user="greymouse",
-        fallback_host="192.168.3.74",
+        fallback_host="192.168.1.51",
         host_env="KIKIMORA_UBUNTU_VM_HOST",
         # ubuntu2604 is the acceptance name. ubuntu-desktop-vm is the older
         # local VirtualBox name still present on the workstation.

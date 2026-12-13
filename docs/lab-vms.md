@@ -19,7 +19,8 @@ Do not add VM passwords, private keys or product secrets to the repository.
 The ignored `tmp/` helpers are compatibility/local scratch only and are not an
 execution contract.
 
-The lab LAN is `192.168.3.0/24`.
+The Ubuntu acceptance VM is pinned to `192.168.1.51`. The Windows guest still
+uses VirtualBox discovery on `192.168.3.0/24` and its documented fallback.
 
 ## Address resolution contract
 
@@ -37,7 +38,7 @@ Never hardcode a historical `192.168.1.x` address in a test or plan.
 Current fallbacks:
 
 ~~~text
-ubuntu  -> 192.168.3.74
+ubuntu  -> 192.168.1.51
 windows -> 192.168.3.72
 ~~~
 
@@ -65,14 +66,11 @@ password.
 
 `LAB_PW` is a local environment variable only. Never commit it.
 
-On the workstation audit of 2026-11-11:
+Current Ubuntu address and historical Windows audit:
 
 ~~~text
-192.168.3.74:
-    ICMP reachable
-    TCP/22 reachable
-    ~/.ssh/id_ed25519 was NOT accepted
-    LAB_PW was not present in the audit shell
+192.168.1.51:
+    current Ubuntu acceptance address, supplied by the operator
 
 192.168.3.72:
     not reachable at audit time
@@ -89,7 +87,7 @@ prompt" is superseded.
 | Acceptance name | `ubuntu2604` |
 | Older local VBox alias | `ubuntu-desktop-vm` |
 | Guest | Ubuntu 26.04, user `greymouse` |
-| Last-known/fallback address | `192.168.3.74` |
+| Last-known/fallback address | `192.168.1.51` |
 | Run command | `python3 scripts/lab/vm.py run ubuntu "<command>"` |
 | Run with sudo | `python3 scripts/lab/vm.py run ubuntu --sudo "<command>"` |
 | Upload | `python3 scripts/lab/vm.py put ubuntu <local> <remote>` |

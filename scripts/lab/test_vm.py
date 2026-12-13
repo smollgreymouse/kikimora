@@ -70,7 +70,7 @@ class HostResolutionTest(unittest.TestCase):
             ):
                 self.assertEqual(
                     vm.resolve_host(vm.TARGETS["ubuntu"], None),
-                    ("192.168.3.74", "documented fallback"),
+                    ("192.168.1.51", "documented fallback"),
                 )
                 self.assertEqual(
                     vm.resolve_host(vm.TARGETS["windows"], None),

@@ -67,7 +67,7 @@ Address resolution is already implemented as:
 explicit --host
 -> KIKIMORA_UBUNTU_VM_HOST / KIKIMORA_WINDOWS_VM_HOST
 -> VirtualBox Guest Additions discovery on 192.168.3.0/24
--> documented fallback (Ubuntu .74, Windows .72)
+-> documented fallback (Ubuntu 192.168.1.51, Windows 192.168.3.72)
 ~~~
 
 Authentication is SSH key/agent first, then local `LAB_PW` fallback.
