@@ -34,11 +34,13 @@ func (m *Manager) replaceRoleProcessForConfigReload(ctx context.Context, name st
 		m.mu.Unlock()
 		return nil
 	}
+	previous, socket := r.process, r.controlSocket
 	r.process = nil
 	r.stateValid = false
 	r.streamed = false
 	r.validationPendingEpoch = 0
 	r.operation++
+	operation := r.operation
 	delete(m.restartHandoffPending, name)
 	m.roles[name] = r
 	m.bumpLocked()
@@ -46,7 +48,17 @@ func (m *Manager) replaceRoleProcessForConfigReload(ctx context.Context, name st
 
 	// Stop the old process OUTSIDE m.mu: a Toad teardown takes seconds and must
 	// never block a snapshot.
-	if err := m.stopRoleProcess(name); err != nil {
+	m.stopToad(socket)
+	if err := previous.Stop(); err != nil {
+		// A failed stop is not proof that the old TUN was released. Keep its
+		// handle if this operation still owns the slot so rollback cannot
+		// launch another generation over an unproved live process.
+		m.mu.Lock()
+		if current, exists := m.roles[name]; exists && current == r && current.operation == operation && current.process == nil {
+			current.process = previous
+			m.bumpLocked()
+		}
+		m.mu.Unlock()
 		return fmt.Errorf("stop the previous Toad for %q: %w", name, err)
 	}
 	// Start directly (not ConnectRole): desired=true is already committed.
