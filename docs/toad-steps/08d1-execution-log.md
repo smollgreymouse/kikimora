@@ -12975,3 +12975,49 @@ Ubuntu production readiness remain open.
 - Два `discover` перед каждым доступом сообщали Ubuntu `.51` через `KIKIMORA_UBUNTU_VM_HOST`, Windows — documented fallback. После исправления helper вызовы `vm.py run ubuntu --timeout 40 "hostname; date -Is"` повторные попытки ожидали handshake и завершились `Error reading SSH protocol banner` / `No existing session` примерно за 30 секунд. Ни один новый VM acceptance run не запускался; файлы состояния ВМ не удалялись.
 - Helper исправлен и отправлен: `0860cb2` отделяет SSH transport/handshake failure от отказа credentials и разрешает password fallback только после auth rejection; `0bd2fda` согласует socket/banner timeout. `python -m unittest scripts/lab/test_vm.py -v`: 8 tests PASS.
 - Продуктовый candidate и harness зафиксированы коммитом `50d4ab8`; на ВМ он не установлен и пока не публикуется как зелёная приёмка. Открыты строки 15–16, 19–21, 26 и рестарт строки 11. Следующий шаг — восстановить доступность SSH `.51`, собрать/установить точный кандидат, безопасно пройти recovery и выполнить tracked `role-config` red/green acceptance. Порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 сохраняется; native C8R не начинался.
+
+## R8A: обновление шага 1 и возврат лабораторной ВМ — 2026-12-13
+
+- Выполнено обновление roadmap, audit packet и execution log для текущего
+  курсора R8A. Ветка codex/kikimora-r8a-ubuntu-acceptance находится на
+  cb41dea; порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 сохраняется, native
+  C8R не начинался.
+- Цепочка c385e2d, 15180cf, 8992f6d, 1ddd44d, 018ae88, e60f964, ec1506c
+  и fd59b09 описана в предыдущей записи журнала вместе с проверками:
+  доступные AT-SPI действия для строк, профильные шаги, retirement permit,
+  синхронизация desired state при promotion/all-off, mutation gates и
+  объявление переименованных combo options. На Ubuntu `.51` установленный
+  пакет ec1506c прошёл tracked profiles: `HARNESS_RC=0`, 45 PASS; строки
+  12-14, 17 и 18 зелёные; лог `/var/tmp/profiles6.log`.
+- Контракт live staged import пересмотрен 2026-12-09: Core продвигает его
+  при старте. Это принятое поведение, а не дефект. Открыты строки 15-16,
+  19-21, 26 и рестарт строки 11 до их установленной приёмки. Также
+  остаются на решении: нецелевые роли остаются Ready при переключении
+  профиля; отсутствует доступная кнопка закрытия ProfileDrawer; первый
+  старт пакета задержался на Leshy startup gate 1m15s; DISCONNECT не
+  проходит для Recovering с умершими пирами; не изолирован quarantine
+  trigger на park-строке. Два теста
+  `TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay` и
+  `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay` падают и
+  до, и после правок; причина неизвестна.
+- VM helper: `0860cb2` отделяет transport/handshake failures от отказа
+  аутентификации, `0bd2fda` согласует socket/banner timeout, `cb41dea`
+  обрабатывает Unicode в Windows console output. Проверка helper:
+  `python -m unittest scripts/lab/test_vm.py -v`, 9 tests PASS.
+- После перезапуска ВМ штатный `scripts/lab/vm.py` снова подключается к
+  `192.168.1.51`. Динамический диск VirtualBox и ext4-раздел `/` увеличены
+  на 5 GiB; ФС имеет размер 21 GiB и около 5 GiB свободного места,
+  GDM активен. Установленный пакет 1.5.0 из `0be50c3` half-configured;
+  в Core сохранён `rollback_unproven` и его undo-образ, Core и Leshy/DNS
+  не запущены. Состояние ролей вручную не редактировалось.
+- Release кандидат 1.5.0 собран штатным packaging/linux/build-release.sh
+  из чистого checkout 50d4ab8 с обязательным UI. SHA-256 deb:
+  643b01eb7d1c07b7b124afd782c05f69404f03b6cc0d9b518006a022a50e4f89;
+  build-info подтверждает source SHA 50d4ab8bd080f42704ea1ae452a3114de0d38f8d
+  и pinned Leshy SHA b87fea8d0145f9c5261b9854f8af2ac659fc0695. Хеш UI
+  в пакете совпал с установленным бинарём. Первый вызов завершился ошибкой
+  из-за передачи source directory вместо KIKIMORA_LESHY_BIN; штатный
+  повторный build завершился успешно. Кандидат ещё не установлен, поэтому
+  acceptance не объявляется зелёной.
+- Открытые `/var/tmp/kikimora-r8b-*` архивы не удалялись;
+  live staged-import promotion не реализовывался.
