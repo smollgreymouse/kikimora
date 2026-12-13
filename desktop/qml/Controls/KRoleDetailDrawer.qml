@@ -178,7 +178,9 @@ ColumnLayout {
     property string draftSecret: ""
     property bool draftClearPresharedKey: false
 
-    readonly property bool configSupported: Core.hasCapability("role-edit-v1")
+    // The drawer can be created before the handshake and survive reconnects.
+    // Bind to the NOTIFY-backed property so capability changes are observed.
+    readonly property bool configSupported: Core.coreCapabilities.indexOf("role-edit-v1") !== -1
     readonly property bool configBusy: configRequestId.length > 0
                               || Core.roleConfigUpdate.length > 0
 

@@ -144,6 +144,19 @@ private:
     using Fixture = UiTest::UiTestFixture<FakeCoreBackend>;
 
 private slots:
+    void roleEditCapabilityTracksHandshakeAndDisconnect()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.root);
+        auto *detail = objectByName(fixture.root, "roleDetailDrawer");
+        QVERIFY(detail);
+        QTRY_COMPARE_WITH_TIMEOUT(detail->property("configSupported").toBool(), true, 1000);
+        fixture.core.setCapabilitiesAvailable(false);
+        QTRY_COMPARE_WITH_TIMEOUT(detail->property("configSupported").toBool(), false, 1000);
+        fixture.core.setCapabilitiesAvailable(true);
+        QTRY_COMPARE_WITH_TIMEOUT(detail->property("configSupported").toBool(), true, 1000);
+    }
+
     void initTestCase()
     {
         // Installs after QtTest's own handler, so both see every message.

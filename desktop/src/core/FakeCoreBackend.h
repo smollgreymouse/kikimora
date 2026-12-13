@@ -103,6 +103,7 @@ public:
     bool apiCompatible() const override { return m_apiCompatible; }
     QStringList coreCapabilities() const override
     {
+        if (!m_capabilitiesAvailable) return {};
         // The fake advertises the same semantics the real core does, so a UI
         // capability gate can be tested against BOTH backends (09G-W0.3).
         return {QStringLiteral("Subscribe"),
@@ -122,6 +123,7 @@ public:
     // where safety states can be produced deterministically without a
     // privileged managed core.
     void setCoreState(const QString &state) { m_coreState = state; bumpRevision(); }
+    void setCapabilitiesAvailable(bool available) { m_capabilitiesAvailable = available; bumpRevision(); }
     // Test seam for the typed transport problem state (09G-W1.4): the UI
     // renders each problem value exactly once, driven like the real
     // client maps CoreSocket::lastProblem().
@@ -180,6 +182,7 @@ private:
     // Safety truth mirrored from the real snapshot contract; the defaults
     // describe a healthy local-mode core that just answered.
     bool m_apiCompatible = true;
+    bool m_capabilitiesAvailable = true;
     bool m_authoritativeSnapshot = true;
     bool m_startupReady = true;
     bool m_managedMode = false;
