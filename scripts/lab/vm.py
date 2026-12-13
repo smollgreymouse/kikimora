@@ -207,11 +207,12 @@ def connect_ssh(
     key_file = _candidate_key(key)
     client = new_client()
     try:
+        handshake_timeout = min(timeout, 30)
         kwargs = dict(
             hostname=host,
             username=user,
-            timeout=min(timeout, 15),
-            banner_timeout=min(timeout, 30),
+            timeout=handshake_timeout,
+            banner_timeout=handshake_timeout,
             auth_timeout=min(timeout, 15),
             allow_agent=True,
             look_for_keys=True,

@@ -123,6 +123,7 @@ class SSHConnectionTest(unittest.TestCase):
                     vm.connect_ssh("192.168.1.51", "greymouse", 120, None)
 
         self.assertEqual(len(fake.clients), 1)
+        self.assertEqual(fake.clients[0].calls[0]["timeout"], 30)
         self.assertEqual(fake.clients[0].calls[0]["banner_timeout"], 30)
         self.assertTrue(fake.clients[0].closed)
 
