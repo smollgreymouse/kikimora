@@ -4,54 +4,48 @@ Status: **MASTER EXECUTION ROADMAP / START HERE**
 
 ## R8A current status — 2026-12-13
 
-R8A remains the current stage. The execution order is R8A -> R8B -> R8C ->
-P1R2 -> X1R2 -> native C8R; do not start native C8R yet. The branch
-codex/kikimora-r8a-ubuntu-acceptance is at cb41dea. The implementation and
-profile-driver commits c385e2d, 15180cf, 8992f6d, 1ddd44d, 018ae88,
-e60f964, ec1506c and fd59b09 are recorded with their checks in the 08D1
-execution log.
+Текущий этап — R8A, ветка codex/kikimora-r8a-ubuntu-acceptance, HEAD 758cbba.
+Порядок остаётся R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R; нативный
+C8R не начинать. Реализация и проверки коммитов c385e2d, 15180cf, 8992f6d,
+1ddd44d, 018ae88, e60f964, ec1506c и fd59b09 записаны в execution log.
+Кандидат ec1506c прошёл tracked profiles phase на Ubuntu .51: HARNESS_RC=0,
+45 PASS; строки 12-14, 17 и 18 пройдены.
 
-On Ubuntu .51, the installed candidate from ec1506c (deb SHA-256
-c34fa4c64934731590ad4da459bdc48d485462c15ced08fcae1434e1f9f13c4c; UI
-SHA-256 62a599f5…) passed the tracked profiles phase: HARNESS_RC=0, 45 PASS.
-Rows 12-14, 17 and 18 are green. The 2026-12-09 review established that a
-live staged import is promoted at Core startup; that is the reviewed
-contract, not a product defect.
+Review от 2026-12-09 классифицировал продвижение live staged-import при
+старте Core как принятый контракт, а не дефект продукта.
 
-The Apply failure was traced to the previous Toad retaining kk-role-a while
-the replacement attempted TUNSETIFF and received device or resource busy.
-Commit 0be50c3 fixes the stop-before-replacement order. Commit 50d4ab8 fixes
-the AT-SPI driver to use only the active role drawer, adds crash-safe
-recovery for the preserved rollback_unproven journal, and adds the tracked
-role-config acceptance for rows 15-16, 19-21, 26 and row 11's restart.
-Commits 0860cb2 and 0bd2fda repair SSH handshake diagnosis and timeout in
-scripts/lab/vm.py; cb41dea handles Unicode returned by Windows consoles.
-Their focused checks are in the execution log.
+Коммиты драйвера 763aa74 и 758cbba устраняют ошибки выбора пункта default-
+комбо: AT-SPI получает корень приложения, затем поиск использует актуальное
+display name. Красный installed --phase role-config на кандидате 758cbba
+(deb SHA-256 7bfaf94e8e41e624e708f53a5d803abe04fb9dcbfb9c39a6016e524d7abaa2ab,
+source SHA 758cbbabf50f01b2163de14f446562f042ec9630) дошёл до строки 15.
+UI-driver сообщил Apply success по новому configured display и Ready, но
+harness не увидел подтверждённую новую готовую генерацию за 90 секунд.
+Driver пока не требует смены поколения и мог подтвердить промежуточный
+снимок. После teardown fixture журнал роли остался rollback_unproven;
+готовность старого endpoint не доказана. Строки 15-16 не зелёные.
 
-The Ubuntu VM is reachable again through scripts/lab/vm.py at .51. Its
-VirtualBox disk and guest root partition were each extended by 5 GiB; the
-root filesystem is 21 GiB with about 5 GiB free, and GDM is active. The
-installed 1.5.0 package is from 0be50c3 and remains half-configured because
-the preserved role-config-update journal is rollback_unproven. Core and
-Leshy/DNS are not yet healthy. The undo image and journal remain intact;
-candidate 50d4ab8 is built at /var/tmp/kikimora-r8a-50d4ab8-dist;
-its deb SHA-256 is 643b01eb7d1c07b7b124afd782c05f69404f03b6cc0d9b518006a022a50e4f89,
-with source SHA 50d4ab8bd080f42704ea1ae452a3114de0d38f8d and pinned Leshy
-SHA b87fea8d0145f9c5261b9854f8af2ac659fc0695. Its UI binary hash matches
-the installed UI. The package is not installed yet; use the supported
-offline recovery flow next. Do not mark role-config green until the tracked
-installed-desktop harness passes.
+VDI VirtualBox имеет 26 052 MiB; ext4 / — 25 GiB, занято 17 GiB, свободно
+7,4 GiB. GDM, Core, Leshy и kikimora-leshy-dns работают. Роли Recovering;
+role-config-update a88a7e52… остаётся rollback_unproven. Вызов продуктового
+kikimora-core disconnect-all завершился RC=1: возник all-off stop-журнал
+ab5122fc… в фазе prepared, но handover от owner role-a не доказан. Durable
+desired.json all-off, прежние TUN/маршруты ещё присутствуют. Журналы,
+конфиги и kernel-маршруты вручную не менялись.
 
-Open R8A items are rows 15-16, 19-21, 26 and row 11's restart scenario
-until that run passes; profile switching leaves roles outside the target
-profile unchanged (the second role remains Ready after returning to
-default), which requires a product decision; ProfileDrawer has no
-accessible close button; the first package install missed Core startup on
-the first attempt at the 1m15s Leshy startup gate; DISCONNECT refuses
-Recovering roles with dead peers; the park-row quarantine trigger is not
-isolated; and TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay
-plus TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay fail both
-before and after these edits with cause still unknown.
+Открыто: строки 15-16; 19-21, 26 и сценарий рестарта строки 11; безопасная
+обработка fresh DisconnectAll stop-запроса, связанного с незавершённым
+обновлением роли; внецелевые роли остаются Ready после переключения профиля;
+нет доступной кнопки закрытия ProfileDrawer; первый запуск Core задержался
+на Leshy startup gate 1m15s; DISCONNECT не проходит для Recovering с
+умершими пирами; park-row quarantine trigger не изолирован. Тесты
+TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay и
+TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay падают и до,
+и после предыдущих правок; причина неизвестна.
+
+Не удалять архивы /var/tmp/kikimora-r8b-* и не менять reviewed staged-import
+contract. После R8A продолжить R8B -> R8C -> P1R2 -> X1R2; native C8R оставить
+последующим этапом.
 
 ### Historical status before VM recovery
 

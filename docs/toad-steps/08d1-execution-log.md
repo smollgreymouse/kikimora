@@ -13021,3 +13021,72 @@ Ubuntu production readiness remain open.
   acceptance не объявляется зелёной.
 - Открытые `/var/tmp/kikimora-r8b-*` архивы не удалялись;
   live staged-import promotion не реализовывался.
+## R8A: установленная попытка Apply и отказ all-off восстановления — 2026-12-13
+
+- Ветка codex/kikimora-r8a-ubuntu-acceptance, HEAD 758cbba. Цепочка
+  c385e2d, 15180cf, 8992f6d, 1ddd44d, 018ae88, e60f964, ec1506c, fd59b09
+  описана выше с focused-проверками. На кандидате ec1506c tracked profiles
+  phase дала HARNESS_RC=0, 45 PASS; строки 12-14, 17 и 18 зелёные.
+  Review 2026-12-09 подтверждает promotion staged import при старте Core как
+  контракт.
+- 763aa74 передал корень приложения для default-комбо; красный повтор
+  обнаружил отображение пункта по текущему display name. 758cbba выбирает
+  видимый пункт по актуальному display name. Кандидат 758cbba: deb
+  7bfaf94e8e41e624e708f53a5d803abe04fb9dcbfb9c39a6016e524d7abaa2ab, source
+  758cbbabf50f01b2163de14f446562f042ec9630, pinned Leshy
+  b87fea8d0145f9c5261b9854f8af2ac659fc0695.
+- Tracked --phase role-config дошёл до строки 15. UI-driver сообщил Apply
+  success по новому configured display и Ready, но harness не увидел новую
+  готовую генерацию за 90 секунд (HARNESS_RC=1;
+  /var/tmp/kikimora-r8a-758cbba-role-config-green.log и
+  /var/tmp/kikimora-r8a-758cbba-role-config-green-artifacts). Driver не
+  проверял смену поколения; строку 15 пройденной не считать.
+- После teardown fixture сохранился role-config-update.json в
+  rollback_unproven с identity a88a7e52…; UI snapshot показывал прежний
+  display и Recovering, handshake не доказан. Effective owner role-a,
+  Core Ready, агрегат Recovering.
+- Продуктовый kikimora-core disconnect-all завершился RC=1: stop-журнал
+  ab5122fc… остался prepared, desired state уже all-off, owner role-a не
+  direct и durable all-off drain receipt отсутствует. TUN/выбранные маршруты
+  остались. Журналы/config/kernel вручную не редактировать; нужен
+  regression-тест и безопасное продолжение fresh StopRequest.
+- ВМ доступна только через scripts/lab/vm.py на 192.168.1.51. VDI —
+  26 052 MiB; ext4 / — 25 GiB, 17 GiB занято, 7,4 GiB свободно;
+  GDM/Core/Leshy/Leshy-DNS active. Архивы /var/tmp/kikimora-r8b-* сохранены,
+  staged-import promotion не менялся.
+- Дальше: исправить driver и связанную DisconnectAll-транзакцию, повторить
+  красный/зелёный installed candidate для строк 15-16, 19-21, 26 и row 11
+  restart. Эти строки пока не приняты. Остальные перечисленные выше пробелы
+  R8A тоже открыты.
+
+
+### Проверки цепочки c385e2d—fd59b09 и продолжения драйвера
+
+- c385e2d: profileRoleOptionPressActionTogglesTheTick красный до исправления,
+  зелёный после; на VM ui-accessibility-test — 14/14, Qt distro, offscreen.
+- 15180cf: AT-SPI прогон в живой сессии проверил switch profile-b/default,
+  переименование и удаление. Создание профиля с ролью и неактивный default
+  сначала выявили KCheckRow-дефект, закрытый c385e2d.
+- 8992f6d: TestLiveManagedRoleRemovalReloadsOnItsOwnPermit красный до
+  изменения и зелёный после; соседние retirement-тесты и полные
+  ./internal/control/ и ./internal/config/ прошли.
+- 1ddd44d: TestStagedManagedRoleAddJoinsTheDurableDesiredState красный до и
+  зелёный после; полный ./internal/control/ прошёл, кроме двух ранее
+  падавших environment-dependent тестов; ./internal/config/ зелёный.
+- 018ae88: TestAllOffDurableDesiredReconciled проверил четыре случая
+  reconciliation/refusal; тесты StagedManagedRoleAdd и LiveManagedRoleRemoval
+  зелёные.
+- e60f964: TestSubscriptionFingerprintMovesWithTheMutationGates красный до,
+  зелёный после. VM ./internal/control/: новых отказов нет; падают только
+  два теста, известные также на исходном коммите.
+- ec1506c: renamedProfileReachesTheDrawerSelectorOptions красный до и зелёный
+  после; на VM ui-behavior-test 47/47 и ui-accessibility-test 14/14.
+- fd59b09: installed --phase profiles на кандидате ec1506c —
+  HARNESS_RC=0, 45 PASS; строки 12-14, 17, 18.
+- 763aa74: AT-SPI default-комбо стал искать элемент в корне приложения.
+  VM red дошёл до строки 11 и показал расхождение ID/display name;
+  py_compile и bash -n прошли.
+- 758cbba: выбор комбо сопоставляет стабильный ID роли с текущим display name.
+  VM red прошёл выбор default и дошёл до Apply строки 15, затем harness не
+  подтвердил новую Ready-генерацию за 90 секунд; py_compile и bash -n прошли.
+  Итоговый установленный acceptance пока не зелёный.
