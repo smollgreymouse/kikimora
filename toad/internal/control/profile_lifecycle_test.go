@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/smollgreymouse/kikimora/toad/internal/config"
+	"github.com/smollgreymouse/kikimora/toad/internal/core"
 )
 
 // 09G-W4.5-W4.7 gates: the complete profile lifecycle. Rename and remove edit
@@ -265,6 +266,43 @@ func TestDisconnectDefaultRoleIsTheValidOwnerAction(t *testing.T) {
 	}
 	if got := manager.ProfileDefault(manager.Snapshot().ActiveProfile); got != config.BypassDirect {
 		t.Fatalf("the active profile default = %q, want direct", got)
+	}
+}
+
+func TestDisconnectDefaultRoleDrainsRecoveringOwnerWithoutPublication(t *testing.T) {
+	manager, _ := managedBypassManager(t)
+	connectBypassRoles(t, manager, "one")
+	if err := manager.SetBypassMode("one"); err != nil {
+		t.Fatalf("SetBypassMode(one): %v", err)
+	}
+	intent := LeshyRouteIntent{Zone: config.BypassList, Prefix: "203.0.113.201/32", Source: LeshyRouteDNS}
+	if _, err := manager.selectedRoutes.Ensure(context.Background(), intent); err != nil {
+		t.Fatalf("Ensure bypass route: %v", err)
+	}
+
+	readyRuntimeForRole := manager.selectedRoutes.roleRuntime
+	manager.selectedRoutes.roleRuntime = func(role string) (core.RoleRuntime, bool) {
+		runtime, ok := readyRuntimeForRole(role)
+		if role == "one" {
+			runtime.State = core.RoleRecovering
+			runtime.Reason = "awaiting AWG2 handshake"
+			runtime.Publication.Published = false
+			runtime.Validation.Healthy = false
+		}
+		return runtime, ok
+	}
+
+	if err := manager.DisconnectDefaultRole(context.Background(), "one"); err != nil {
+		t.Fatalf("DisconnectDefaultRole(one) from Recovering: %v", err)
+	}
+	if got := manager.BypassMode(); got != config.BypassDirect {
+		t.Fatalf("effective default = %q, want direct", got)
+	}
+	if enabled, _ := roleFlags(manager, "one"); enabled {
+		t.Fatal("the recovering owner stayed desired after disconnect")
+	}
+	if entries := manager.selectedRoutes.RegistrySnapshot("one"); len(entries) != 0 {
+		t.Fatalf("selected-route ownership remained after disconnect: %#v", entries)
 	}
 }
 
