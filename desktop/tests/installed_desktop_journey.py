@@ -863,6 +863,27 @@ def profile_step_import(app, window, role, payload_path):
     close_profile_drawer(app)
 
 
+def profile_step_close_drawer(app, window):
+    """Exercise the installed profile drawer's accessible close action."""
+    if not [n for n in named_nodes(app, PROFILE_SETTINGS_COMBO) if is_showing(n)]:
+        close_role_drawer(app)
+        if press_named(window, ADD_TUNNEL) is None:
+            raise RuntimeError("the %r control has no press action" % ADD_TUNNEL)
+    if not wait_until(
+        lambda: [n for n in named_nodes(app, PROFILE_SETTINGS_COMBO) if is_showing(n)],
+        10.0,
+    ):
+        raise RuntimeError("the installed UI did not open the profile drawer")
+    close_profile_drawer(app)
+    if not wait_until(
+        lambda: not [n for n in named_nodes(app, PROFILE_SETTINGS_COMBO) if is_showing(n)],
+        10.0,
+    ):
+        raise RuntimeError("the profile drawer remained open after its accessible close action")
+    log_step("profile-drawer-close", True,
+             "closed through the named accessible button in the installed UI")
+
+
 def profile_step_role_action(app, window, role, button):
     """Press only the requested role's action inside its active detail drawer."""
     action_labels = {
@@ -1384,6 +1405,9 @@ def run_profile_step(step):
         return
     if kind == "disconnect-all":
         profile_step_disconnect_all(app, window)
+        return
+    if kind == "profile-close":
+        profile_step_close_drawer(app, window)
         return
     if kind == "import":
         role, _, payload = rest.partition(":")

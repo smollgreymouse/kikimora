@@ -997,6 +997,8 @@ run_role_config_recovery_journey() {
     profiles_check "no fixture endpoint NAT table remains" \
         bash -c '! nft list table ip w67_endpoint_nat >/dev/null 2>&1'
     profiles_check "host default route and LAN path are unchanged after fixture teardown" profiles_host_path_unchanged
+    profiles_row "supplemental: close ProfileDrawer through its accessible button"
+    profiles_ui_step "profile-close"
     profiles_snapshot
     cp "$ARTIFACT_DIR/core-snapshot.json" "$ARTIFACT_DIR/core-snapshot-final.json"
     printf 'role_config_recovery_journey_complete\n' | tee -a "$PROFILES_STEPS_LOG"
