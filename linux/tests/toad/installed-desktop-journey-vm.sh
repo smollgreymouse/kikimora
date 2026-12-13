@@ -715,13 +715,11 @@ run_profiles_journey() {
 run_role_config_recovery_journey() {
     local old_display old_endpoint old_generation new_generation ui_before ui_after core_before
     local core_before_ui core_restarts_before
-    local dest port marker_a fixture_state role_b_state role_b_desired
+    local dest port marker_a marker_b fixture_state role_b_state role_b_desired
     PROFILES_STEPS_LOG="$ARTIFACT_DIR/role-config-steps.log"
     PROFILES_CHECKS_LOG="$ARTIFACT_DIR/role-config-checks.log"
     : >"$PROFILES_STEPS_LOG"
     : >"$PROFILES_CHECKS_LOG"
-    core_before_ui="$(systemctl show kikimora-core -p InvocationID --value)"
-    printf '%s\n' "$core_before_ui" >"$ARTIFACT_DIR/core-invocation-before-ui-restart.txt"
     profiles_row "preconditions for rows 15-16, 19-21, 26"
     systemctl is-active --quiet kikimora-core.service || fail "role-config: kikimora-core.service is not active"
     profiles_snapshot
@@ -755,9 +753,31 @@ run_role_config_recovery_journey() {
         >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: fixture selftest failed"
     profiles_check "fixture endpoints stay pinned to the physical underlay" \
         bash -c 'ip -4 route get 10.99.11.2 | grep -q "table 51890" && ip -4 route get 10.99.11.2 | grep -q " via " && ! ip -4 route get 10.99.11.2 | grep -q "w67" && ip -4 route get 10.99.12.2 | grep -q "table 51890" && ip -4 route get 10.99.12.2 | grep -q " via " && ! ip -4 route get 10.99.12.2 | grep -q "w67"'
+
+    # Existing Toad sockets can already have conntrack entries for the
+    # configured endpoint before the fixture installs its local NAT. Restart
+    # Core now so each desired role opens a fresh UDP flow through that NAT;
+    # this keeps the fixture deterministic without changing the product's
+    # physical-underlay endpoint policy. Row 11's restart proof below remains
+    # a separate restart after the connected-role edit.
+    systemctl restart kikimora-core.service \
+        || fail "role-config: Core preflight restart failed"
+    for _ in $(seq 1 120); do
+        if systemctl is-active --quiet kikimora-core.service && \
+           kk status --json 2>/dev/null | grep -q '"startup_ready":true'; then
+            break
+        fi
+        sleep 1
+    done
+    systemctl is-active --quiet kikimora-core.service \
+        || fail "role-config: Core did not return after fixture preflight restart"
+    kk status --json 2>/dev/null | grep -q '"startup_ready":true' \
+        || fail "role-config: Core startup readiness gate failed after fixture preflight restart"
+
     dest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination"])' "$FIXTURE_DIR/fixture.json")"
     port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination_port"])' "$FIXTURE_DIR/fixture.json")"
     marker_a="$(cat "$FIXTURE_DIR/expect-a.txt")"
+    marker_b="$(cat "$FIXTURE_DIR/expect-b.txt")"
     profiles_note "fixture selftest passed; marker A is $marker_a"
 
     if [[ "$(profiles_field "$PROFILES_ROLE" 'r.get("desired_enabled")')" == True ]]; then
@@ -765,7 +785,11 @@ run_role_config_recovery_journey() {
     fi
     if [[ "$(profiles_field "$PROFILES_ROLE_B" 'r.get("desired_enabled")')" == True ]]; then
         profiles_wait_role "$PROFILES_ROLE_B" "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" 90 "role B reconnects to the matching fixture"
+        profiles_check "role B reaches its matching fixture marker after preflight restart" \
+            profiles_marker_by_address "$dest" "$port" "$marker_b"
     fi
+    core_before_ui="$(systemctl show kikimora-core -p InvocationID --value)"
+    printf '%s\n' "$core_before_ui" >"$ARTIFACT_DIR/core-invocation-before-ui-restart.txt"
 
     role_b_state="$(profiles_field "$PROFILES_ROLE_B" 'r.get("state")')"
     role_b_desired="$(profiles_field "$PROFILES_ROLE_B" 'r.get("desired_enabled")')"
@@ -778,6 +802,8 @@ run_role_config_recovery_journey() {
         profiles_role_unchanged "$PROFILES_ROLE_B" "$role_b_state" "$role_b_desired"
     profiles_ui_step "role-action:$PROFILES_ROLE:CONNECT"
     profiles_wait_role "$PROFILES_ROLE" "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" 90 "role A Ready before connected edit"
+    profiles_check "role A reaches its matching fixture marker before connected edit" \
+        profiles_marker_by_address "$dest" "$port" "$marker_a"
     profiles_check "per-role connect leaves role B unchanged" \
         profiles_role_unchanged "$PROFILES_ROLE_B" "$role_b_state" "$role_b_desired"
     if [[ "$(profiles_json 's.get("bypass_mode")')" != "$PROFILES_ROLE" ]]; then
