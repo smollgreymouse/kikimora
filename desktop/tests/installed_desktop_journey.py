@@ -597,7 +597,7 @@ def role_accessible_names(role):
     for the rejected-edit proof. Core status remains the authority for mapping
     that mutable label back to the requested role.
     """
-    names = [role]
+    names = []
     try:
         status = subprocess.run(["kk", "status", "--json"], check=True,
                                 capture_output=True, text=True, timeout=5)
@@ -606,10 +606,11 @@ def role_accessible_names(role):
                      if entry.get("id") == role), None)
         if item is not None:
             configured = item.get("configured") or {}
-            names.extend((item.get("id"), item.get("label"),
-                          configured.get("display_name")))
+            names.extend((configured.get("display_name"), item.get("label"),
+                          item.get("id")))
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
+    names.append(role)
     return list(dict.fromkeys(name for name in names
                               if isinstance(name, str) and name))
 
@@ -875,7 +876,7 @@ def profile_step_role_action(app, window, role, button):
     for _ in range(3):
         invoke_action(cards[0], "click")
         drawer = wait_until(lambda: active_role_drawer(app), 8.0)
-        if drawer is not None and any(named_nodes(drawer, name) for name in role_names):
+        if drawer is not None and named_nodes(drawer, role_names[0]):
             opened = True
             break
     if not opened:
@@ -920,7 +921,7 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
     if drawer is None:
         raise RuntimeError("the showing role drawer has no accessible detail panel; tree: %s"
                            % dump_tree(window, "role-config-active-panel"))
-    if not any(named_nodes(drawer, name) for name in role_names):
+    if not named_nodes(drawer, role_names[0]):
         raise RuntimeError("the active detail panel does not identify role %r; tree: %s"
                            % (role, dump_tree(window, "role-config-active-role")))
     inputs = wait_until(
