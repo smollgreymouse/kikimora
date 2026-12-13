@@ -13130,3 +13130,38 @@ Ubuntu production readiness remain open.
   `/var/tmp/kikimora-r8b-*` и durable журналы не удалялись и вручную не
   редактировались. R8A rows 15-16, 19-21, 26 и restart row 11 остаются
   открытыми.
+
+## R8A: recovery green и исправление role-config preflight — 2026-12-13
+
+- Кандидат `6e52a9f` собран штатным `packaging/linux/build-release.sh` из
+  чистого checkout; build-info подтверждает source
+  `6e52a9f96cf37ce51f095c0769afd06fe65d579c`, pinned Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`; deb SHA-256
+  `deed9588261d0686b0cf078bf29518f74b5a97e75b82de74f03da702ae80d907`,
+  core SHA-256 `354c06c15e30414f84667686e89b9099bc55f2f587d7c39aa63cb0adac5cf56c`,
+  UI SHA `ee17fe8b…`. После установки и controlled start Core, Leshy и DNS
+  active, `NRestarts=0`, snapshot `startup_ready=true`, `managed_mode=true`,
+  `bypass_mode=direct`, `route_authority_ready=true`, error отсутствует;
+  роли role-a/role-b Stopped и undesired. `profile-switch.json` и
+  `role-config-update.json` отсутствуют после завершения durable recovery.
+- Первый tracked `--phase role-config` на этом exact artifact остановился
+  перед строками 15-16. Fixture setup и независимый selftest прошли, затем
+  проверка требовала route lookup в table 51890 для обоих endpoints до
+  CONNECT. После безопасного all-off recovery policy rules отсутствуют, а
+  `ip route get 10.99.11.2/10.99.12.2` корректно показывает физический
+  gateway `192.168.1.1` на `enp0s3`; поэтому отказ был ошибочной предпосылкой
+  harness, а не product route failure. Fixture teardown прошёл; интерфейсов,
+  policy rules и endpoint NAT после неудачи не осталось. Harness log SHA
+  `d9db08f6…`, fixture log SHA `fa851992…`; run использовал harness SHA
+  `cdc57ac7…`, source SHA `6e52a9f…`.
+- `edbf9b4` исправляет acceptance sequence: до CONNECT проверяется
+  физический underlay для остановленных ролей; после CONNECT обязательная
+  проверка policy table 51890 подтверждает endpoint pin подключённой role A
+  и любой подключённой role B. Остановленная role B должна оставаться на
+  физическом маршруте; третье состояние закрывается отказом. На ВМ `bash -n`
+  для tracked harness прошёл. Изменение запушено; exact artifact от нового
+  HEAD ещё не собран и исправленный installed journey ещё не выполнен.
+- Текущий VM status после harness red: GDM/Core/Leshy/DNS active, all-off
+  snapshot сохранён, fixture residue отсутствует; `/` 25 GiB, свободно около
+  6 GiB. Открыты строки 15-16, 19-21, 26 и restart row 11; следующий шаг —
+  новый exact-head кандидат и повтор tracked `--phase role-config`.

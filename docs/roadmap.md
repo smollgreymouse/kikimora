@@ -4,8 +4,9 @@ Status: **MASTER EXECUTION ROADMAP / START HERE**
 
 ## R8A current status — 2026-12-13
 
-Текущий этап — R8A, ветка codex/kikimora-r8a-ubuntu-acceptance, HEAD
-3a731c85369ef71da7949f17fe3ce50a6014b654. Порядок: R8A -> R8B -> R8C ->
+Текущий этап — R8A, ветка codex/kikimora-r8a-ubuntu-acceptance; кодовый
+коммит `edbf9b4` (документы фиксируют следующий checkpoint). Порядок:
+R8A -> R8B -> R8C ->
 P1R2 -> X1R2 -> native C8R; нативный C8R не начинать. Выполненные
 профильные коммиты и проверки перечислены в execution log. Кандидат ec1506c
 прошёл tracked profiles phase на Ubuntu .51: HARNESS_RC=0, 45 PASS; строки
@@ -30,15 +31,26 @@ Leshy `b87fea8d`, UI SHA-256 `ee17fe8b…`) прошёл удаление ста
 checkpoint-owned route/park, затем отказал на проверке startup all-off
 reload permit: оставался восстановленный bypass transition. Исправление
 3a731c8 переносит снятие только checkpoint-derived blockers на время после
-route/checkpoint proof и до Leshy reload. Новый exact-head кандидат ещё не
-собран; установленная приёмка строк 15-16, 19-21, 26 и restart-сценария
-строки 11 не объявляется зелёной.
+route/checkpoint proof и до Leshy reload. Exact candidate `6e52a9f` (deb
+SHA-256 `deed9588261d0686b0cf078bf29518f74b5a97e75b82de74f03da702ae80d907`)
+после фикса `3a731c8` прошёл startup recovery на ВМ: Core, Leshy и DNS active,
+`startup_ready=true`, `route_authority_ready=true`, обе роли Stopped/undesired,
+StopRequest и связанный role-update journal завершены кодом продукта.
+
+Tracked `--phase role-config` на кандидате `6e52a9f` остановился до строк
+15-16: fixture selftest прошёл, но pre-CONNECT gate требовал table 51890 при
+all-off, когда обе остановленные роли не имеют endpoint policy rules и
+маршруты корректно идут через физический default route. `edbf9b4` исправляет
+порядок доказательства: physical underlay до CONNECT, обязательная table
+51890 для каждой подключённой роли после CONNECT. `bash -n` на ВМ зелёный;
+exact artifact с новой harness ещё не собран. Строки 15-16, 19-21, 26 и
+restart-сценарий строки 11 пока не пройдены.
 
 VM доступна через `scripts/lab/vm.py` на `192.168.1.51`. VDI расширен на 5
-GiB: ext4 `/` — 25 GiB, занято около 18 GiB, свободно около 6.2 GiB. GDM
-активен; Core остановлен после красного старта кандидата 65ee762, Leshy и
-Leshy-DNS неактивны. Архивы `/var/tmp/kikimora-r8b-*` и журналы приложения
-не удалялись и вручную не правились.
+GiB: ext4 `/` — 25 GiB, занято около 18 GiB, свободно около 6 GiB. GDM, Core,
+Leshy и Leshy-DNS active после recovery. Failed harness штатно убрал fixture
+interfaces/rules/NAT; residue не осталось. Архивы `/var/tmp/kikimora-r8b-*`
+и журналы приложения не удалялись и вручную не правились.
 
 Открыты строки 15-16; 19-21, 26 и restart-сценарий строки 11; внецелевые
 роли остаются Ready после переключения профиля; у ProfileDrawer нет
