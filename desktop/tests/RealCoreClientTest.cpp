@@ -964,6 +964,22 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(fixture.lastMethod(), QStringLiteral("DisconnectRole"), 1000);
     }
 
+    void defaultOwnerRoleActionUsesCompositeDisconnect()
+    {
+        const QString path = QDir::temp().filePath(QStringLiteral("kikimora-core-defaultdisc-%1.sock").arg(QCoreApplication::applicationPid()));
+        IpcFixture fixture(path);
+        RealCoreClient client(path, nullptr);
+
+        QTRY_COMPARE_WITH_TIMEOUT(client.revision(), static_cast<qulonglong>(1), 1000);
+        const int before = fixture.requestCount();
+        const QString request = client.roleActionByName(
+            QStringLiteral("office"), QStringLiteral("disconnect-and-direct"));
+
+        QVERIFY(!request.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.sawMethod(QStringLiteral("DisconnectDefaultRole")), 1000);
+        QVERIFY(fixture.requestCount() > before);
+    }
+
     void safePolicyBlocksAllCommandsBeforeHandshakeSnapshot()
     {
         const QString path = QDir::temp().filePath(QStringLiteral("kikimora-core-presnap-%1.sock").arg(QCoreApplication::applicationPid()));

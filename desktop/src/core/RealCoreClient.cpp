@@ -386,6 +386,8 @@ QString RealCoreClient::roleActionByName(const QString &roleId, const QString &a
 {
     const RoleSnapshot role = m_roles.roleAt(m_roles.rowForId(roleId));
     if (role.id != roleId) return {};
+    if (action == QStringLiteral("disconnect-and-direct"))
+        return disconnectDefaultRole(roleId);
     static const QHash<QString, QString> methods{
         {QStringLiteral("connect"), QStringLiteral("ConnectRole")},
         {QStringLiteral("disconnect"), QStringLiteral("DisconnectRole")},
