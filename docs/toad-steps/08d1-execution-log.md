@@ -12919,3 +12919,33 @@ Ubuntu production readiness remain open.
   isolated. `TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay`
   and `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay` fail on
   both the pre-edit commit and current code; cause unknown.
+
+## R8A: Apply и недоказанный rollback — 2026-12-13
+
+- `014d669`: исправлена QML-привязка `configSupported` к уведомляемому
+  `coreCapabilities`. `roleEditCapabilityTracksHandshakeAndDisconnect` на
+  Ubuntu `.51` красный до исправления (`/var/tmp/step2-capability-red2.log`)
+  и зелёный после (`/var/tmp/step2-capability-green.log`), Qt 6.10.2 offscreen.
+- Установленный кандидат `014d669`, deb SHA-256
+  `d8e34baad06c8ccf539a8c30b743090eb3fbad7177f184637eca1335324c1a48`,
+  UI SHA-256 `cb6e5338f38fde717656ec36d1b0ab3c78a07ab5daea96494e2a85772414d214`.
+  Точечный Apply отправлен в Core; прежний Toad не был остановлен, удержал
+  `kk-role-a`, а замена получила `TUNSETIFF: device or resource busy`.
+  После неудачного rollback `role-a` Failed и authority quarantined. Логи:
+  `/var/tmp/step2-focus-run10.log` и `journalctl -u kikimora-core`.
+- `0be50c3`: исправлена потеря handle прежнего Toad до остановки; при ошибке
+  остановки handle сохраняется, чтобы rollback не запустил новую генерацию
+  поверх непроверенного старого процесса. Тест порядка красный до изменения
+  (`/var/tmp/step2-reload-red.log`), оба теста проходят после
+  (`/var/tmp/step2-reload-green2.log`).
+- Кандидат `0be50c3` собран, deb SHA-256
+  `2e131277b80564457afef224285e4f72e4447a0fc2e90655feb32908d60ad6f1`;
+  установка завершилась `DPKG_RC=1` (`/var/tmp/step2-install-candidate2.log`),
+  так как Core отказался стартовать с сохранённым `rollback_unproven`.
+  Пакет half-configured, Core не запущен. Журнал и undo-образ сохранены;
+  не переводить их в доказанную фазу без доказательства.
+- Для экономии места распаковки кандидата в каталогах красных прогонов
+  `kikimora-profiles-step2-artifacts-r2` и `-r3` сжаты в
+  `prov-extract.tar.gz` и побайтово сверены до удаления распакованных копий.
+  Архивы `/var/tmp/kikimora-r8b-*` не затронуты.
+- Полная приёмка строк 15–16, 19–21, 26 и рестарта строки 11 не завершена.
