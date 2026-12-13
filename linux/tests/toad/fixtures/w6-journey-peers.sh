@@ -70,12 +70,14 @@ NS_VETH_C="w67cn"
 
 HOST_IP_A="10.99.11.1/30"
 PEER_IP_A="10.99.11.2/30"
+PEER_ENDPOINT_A="10.99.11.2/32"
 ENDPOINT_PORT_A="51831"
 TUN_PEER_A="10.77.1.1/24"
 TUN_CLIENT_A="10.77.1.2/24"
 
 HOST_IP_B="10.99.12.1/30"
 PEER_IP_B="10.99.12.2/30"
+PEER_ENDPOINT_B="10.99.12.2/32"
 ENDPOINT_PORT_B="51832"
 TUN_PEER_B="10.78.1.1/24"
 TUN_CLIENT_B="10.78.1.2/24"
@@ -422,16 +424,15 @@ cmd_up() {
     setup_peer a
     setup_peer b
 
-    # The product deliberately routes configured VPN endpoints through its
-    # fail-closed endpoint table (51890). These peers are synthetic hosts on
-    # root-namespace veth links, so bypass that endpoint table only for their
-    # two fixture addresses and consult main, where the direct veth routes
-    # live. This leaves the physical default/LAN path and all real endpoints
-    # unchanged; the exact exceptions are removed by cmd_down below.
-    ip -4 rule add priority 51 to 10.99.11.2/32 lookup main \
-        || fail "cannot route fixture peer A through its local veth"
-    ip -4 rule add priority 51 to 10.99.12.2/32 lookup main \
-        || fail "cannot route fixture peer B through its local veth"
+    # Preserve the product's strict endpoint-table check (rules 52/53) while
+    # making these synthetic peers reachable on their root-namespace veths.
+    # Only direct routes for the fixture's two /32 endpoints are installed;
+    # the physical default route, LAN path and real endpoint policy are
+    # untouched.
+    ip -4 route replace "$PEER_ENDPOINT_A" dev "$HOST_VETH_A" table 51890 \
+        || fail "cannot route fixture peer A through its local veth in endpoint table"
+    ip -4 route replace "$PEER_ENDPOINT_B" dev "$HOST_VETH_B" table 51890 \
+        || fail "cannot route fixture peer B through its local veth in endpoint table"
 
     write_payload "$DIR/payload-a.txt" "w67-peer-a" "W6.7 reference peer A" \
         "$(manifest_field "$DIR/manifest.json" a client private_key_base64)" \
@@ -535,8 +536,8 @@ cmd_status() {
 }
 
 cmd_down() {
-    ip -4 rule del priority 51 to 10.99.11.2/32 lookup main 2>/dev/null || true
-    ip -4 rule del priority 51 to 10.99.12.2/32 lookup main 2>/dev/null || true
+    ip -4 route del "$PEER_ENDPOINT_A" dev "$HOST_VETH_A" table 51890 2>/dev/null || true
+    ip -4 route del "$PEER_ENDPOINT_B" dev "$HOST_VETH_B" table 51890 2>/dev/null || true
     kill_pidfile "$DIR/pid-selftest" 2>/dev/null || true
     kill_pidfile "$DIR/pid-responder-a" 2>/dev/null || true
     kill_pidfile "$DIR/pid-responder-b" 2>/dev/null || true

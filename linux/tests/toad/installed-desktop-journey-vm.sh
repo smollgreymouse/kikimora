@@ -754,7 +754,7 @@ run_role_config_recovery_journey() {
         bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" selftest "$FIXTURE_DIR" \
         >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: fixture selftest failed"
     profiles_check "fixture endpoints route directly to their local peer links" \
-        bash -c 'ip -4 route get 10.99.11.2 | grep -q "dev w67ah" && ip -4 route get 10.99.12.2 | grep -q "dev w67bh"'
+        bash -c 'ip -4 route get 10.99.11.2 | grep -q "dev w67ah" && ip -4 route get 10.99.11.2 | grep -q "table 51890" && ! ip -4 route get 10.99.11.2 | grep -q " via " && ip -4 route get 10.99.12.2 | grep -q "dev w67bh" && ip -4 route get 10.99.12.2 | grep -q "table 51890" && ! ip -4 route get 10.99.12.2 | grep -q " via "'
     dest="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination"])' "$FIXTURE_DIR/fixture.json")"
     port="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["destination_port"])' "$FIXTURE_DIR/fixture.json")"
     marker_a="$(cat "$FIXTURE_DIR/expect-a.txt")"
@@ -890,8 +890,8 @@ run_role_config_recovery_journey() {
         bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" down "$FIXTURE_DIR" \
         >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: fixture teardown failed"
     profiles_check "no fixture interface remains" bash -c '! ip -o link show | grep -q "w67[ab]h"'
-    profiles_check "fixture endpoint rules return to the baseline" \
-        profiles_rules_unchanged "$PROFILES_INITIAL_RULES"
+    profiles_check "no fixture endpoint route remains in the policy table" \
+        bash -c '! ip -4 route show table 51890 | grep -E "10\\.99\\.11\\.2|10\\.99\\.12\\.2"'
     profiles_check "host default route and LAN path are unchanged after fixture teardown" profiles_host_path_unchanged
     profiles_snapshot
     cp "$ARTIFACT_DIR/core-snapshot.json" "$ARTIFACT_DIR/core-snapshot-final.json"
