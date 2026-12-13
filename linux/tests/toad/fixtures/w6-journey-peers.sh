@@ -422,6 +422,17 @@ cmd_up() {
     setup_peer a
     setup_peer b
 
+    # The product deliberately routes configured VPN endpoints through its
+    # fail-closed endpoint table (51890). These peers are synthetic hosts on
+    # root-namespace veth links, so bypass that endpoint table only for their
+    # two fixture addresses and consult main, where the direct veth routes
+    # live. This leaves the physical default/LAN path and all real endpoints
+    # unchanged; the exact exceptions are removed by cmd_down below.
+    ip -4 rule add priority 51 to 10.99.11.2/32 lookup main \
+        || fail "cannot route fixture peer A through its local veth"
+    ip -4 rule add priority 51 to 10.99.12.2/32 lookup main \
+        || fail "cannot route fixture peer B through its local veth"
+
     write_payload "$DIR/payload-a.txt" "w67-peer-a" "W6.7 reference peer A" \
         "$(manifest_field "$DIR/manifest.json" a client private_key_base64)" \
         "$(manifest_field "$DIR/manifest.json" a server public_key_base64)" \
@@ -524,6 +535,8 @@ cmd_status() {
 }
 
 cmd_down() {
+    ip -4 rule del priority 51 to 10.99.11.2/32 lookup main 2>/dev/null || true
+    ip -4 rule del priority 51 to 10.99.12.2/32 lookup main 2>/dev/null || true
     kill_pidfile "$DIR/pid-selftest" 2>/dev/null || true
     kill_pidfile "$DIR/pid-responder-a" 2>/dev/null || true
     kill_pidfile "$DIR/pid-responder-b" 2>/dev/null || true
