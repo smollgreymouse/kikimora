@@ -830,16 +830,27 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
     if not inputs:
         raise RuntimeError("role %r exposes no editable %r field; tree: %s"
                            % (role, field_names[field], dump_tree(window, "role-config")))
-    type_into_field(inputs[0], value, "the role %s field" % field)
-    save = wait_until(lambda: [n for n in named_nodes(app, "Применить •", BUTTON_ROLES)
-                               if pressable(n)
-                               and n.getState().contains(pyatspi.STATE_ENABLED)], 5.0)
+    save = []
+    input_errors = []
+    # Qt can expose the same drawer's parallel accessibility branch twice;
+    # only one copy is wired to the active draft. Try each accessible field
+    # and require that its corresponding mutation gate actually opens Apply.
+    for field_input in inputs:
+        try:
+            type_into_field(field_input, value, "the role %s field" % field)
+        except Exception as error:
+            input_errors.append(str(error))
+            continue
+        save = wait_until(
+            lambda: [n for name in ("Применить •", "Применить")
+                     for n in named_nodes(app, name, BUTTON_ROLES)
+                     if pressable(n) and n.getState().contains(pyatspi.STATE_ENABLED)], 3.0)
+        if save:
+            break
     if not save:
-        save = [n for n in named_nodes(app, "Применить", BUTTON_ROLES)
-                if pressable(n) and n.getState().contains(pyatspi.STATE_ENABLED)]
-    if not save:
-        raise RuntimeError("the dirty role form exposes no enabled Apply button; tree: %s"
-                           % dump_tree(window, "role-config"))
+        raise RuntimeError("none of %d accessible %r field(s) enabled Apply; field errors: %s; tree: %s"
+                           % (len(inputs), field_names[field], input_errors,
+                              dump_tree(window, "role-config")))
     invoke_action(save[0], "click")
     if expect_rejection:
         rejected = wait_until(
