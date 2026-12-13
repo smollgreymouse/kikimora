@@ -15,3 +15,9 @@ linux/files/* text eol=lf
 
 # Desktop shell runners must keep LF (the CRLF export broke the shebang on the lab VMs).
 desktop/tests/*.sh text eol=lf
+
+# Keep the roadmap and acceptance execution log in their documented line endings.
+/.gitattributes text eol=lf
+docs/roadmap.md text eol=crlf
+docs/toad-steps/** text eol=lf
+desktop/tests/*.py text eol=crlf

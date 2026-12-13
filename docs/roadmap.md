@@ -4,13 +4,16 @@ Status: **MASTER EXECUTION ROADMAP / START HERE**
 
 ## R8A current status — 2026-12-13
 
-Текущий этап — R8A, ветка codex/kikimora-r8a-ubuntu-acceptance; кодовый
-коммит `edbf9b4` (документы фиксируют следующий checkpoint). Порядок:
-R8A -> R8B -> R8C ->
-P1R2 -> X1R2 -> native C8R; нативный C8R не начинать. Выполненные
-профильные коммиты и проверки перечислены в execution log. Кандидат ec1506c
-прошёл tracked profiles phase на Ubuntu .51: HARNESS_RC=0, 45 PASS; строки
-12-14, 17 и 18 пройдены.
+Текущий этап — R8A, ветка `codex/kikimora-r8a-ubuntu-acceptance`. Порядок:
+R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R; нативный C8R не начинать.
+Кандидат из `7ac873f` установлен на Ubuntu `.51` и проверен: deb SHA-256
+`24f49617f14c95e912fc67e5fd1461f27e178604e3a95eb55fccf9e30a690d19`,
+`build-info.source_sha=7ac873f06400ae2fefcbb9c1bdf76be6c71198c8`, UI SHA-256
+`5f489e3e0a15209d3273a1a74a709371c117739eeb209792929e4742b12911b7`.
+Предыдущая попытка с тем же аргументом `--candidate` не была exact-candidate
+проверкой: в системе оставался пакет от `4d45ed9`, а harness сверял только
+версию `1.5.0`. После этого harness получил сравнение установленных Core,
+UI и build-info с payload переданного пакета.
 
 Review от 2026-12-09 классифицировал продвижение live staged-import при
 старте Core как рассмотренный контракт, а не дефект продукта.
@@ -37,27 +40,38 @@ SHA-256 `deed9588261d0686b0cf078bf29518f74b5a97e75b82de74f03da702ae80d907`)
 `startup_ready=true`, `route_authority_ready=true`, обе роли Stopped/undesired,
 StopRequest и связанный role-update journal завершены кодом продукта.
 
-Tracked `--phase role-config` на кандидате `6e52a9f` остановился до строк
-15-16: fixture selftest прошёл, но pre-CONNECT gate требовал table 51890 при
-all-off, когда обе остановленные роли не имеют endpoint policy rules и
-маршруты корректно идут через физический default route. `edbf9b4` исправляет
-порядок доказательства: physical underlay до CONNECT, обязательная table
-51890 для каждой подключённой роли после CONNECT. `bash -n` на ВМ зелёный;
-exact artifact с новой harness ещё не собран. Строки 15-16, 19-21, 26 и
-restart-сценарий строки 11 пока не пройдены.
+На exact кандидате `7ac873f` строка 15 прошла: Apply поменял display через
+безопасную перезагрузку, поколение процесса выросло, endpoint сохранился,
+роль вернулась в Ready, маркер `peer-A` прошёл по туннелю, default route и LAN
+остались прежними. Попытка строки 16 остановилась в UI-драйвере: Core показал
+видимый отказ `1 field(s) are invalid`, но драйвер распознавал только текст
+про whitespace/«пробел». По snapshot роль осталась Ready с прежним после
+строки 15 display и тем же поколением; `route_authority_ready=true`, default
+всё ещё принадлежал role-a, role-update journal отсутствовал. Постпроверка
+маркером после отказа в этой попытке не выполнялась. Исправление драйвера
+распознаёт новое явное сообщение о field validation; зелёное повторение
+строки 16 ещё требуется. Новая проверка harness побайтно сверяет Core, UI и
+build-info с exact `.deb`. На exact кандидате ещё не выполнялись строки
+19-21, 26 и restart-сценарий строки 11.
 
-VM доступна через `scripts/lab/vm.py` на `192.168.1.51`. VDI расширен на 5
-GiB: ext4 `/` — 25 GiB, занято около 18 GiB, свободно около 6 GiB. GDM, Core,
-Leshy и Leshy-DNS active после recovery. Failed harness штатно убрал fixture
-interfaces/rules/NAT; residue не осталось. Архивы `/var/tmp/kikimora-r8b-*`
-и журналы приложения не удалялись и вручную не правились.
+VM доступна через `scripts/lab/vm.py` на `192.168.1.51`. VDI имеет ёмкость
+26052 MB после увеличения на 5 GiB; внутри `/dev/sda2` ext4 `/` — 25 GiB,
+занято 19 GiB, свободно 5.5 GiB. После продуктового all-off recovery и
+установки exact-кандидата GDM, Core, Leshy и Leshy-DNS active; обе роли
+остановлены до acceptance. EXIT cleanup красного прогона погасил UI и fixture,
+сетевых остатков нет. Архивы `/var/tmp/kikimora-r8b-*` и журналы приложения
+не удалялись и вручную не правились.
 
-Открыты строки 15-16; 19-21, 26 и restart-сценарий строки 11; внецелевые
-роли остаются Ready после переключения профиля; у ProfileDrawer нет
-доступной кнопки закрытия; первый запуск Core задерживался на Leshy startup
-gate 1m15s; DISCONNECT отказывает на Recovering с умершими пирами; park-row
-quarantine trigger не изолирован. После R8A продолжить R8B -> R8C -> P1R2 ->
-X1R2; native C8R оставить последующим этапом.
+Незавершёнными остаются строка 16, строки 19-21, 26 и restart-сценарий
+строки 11; переключение профиля оставляет внецелевые роли Ready — решение
+по ожидаемому состоянию этой роли требуется. У ProfileDrawer
+нет доступной кнопки закрытия; первый запуск Core задерживался на Leshy
+startup gate 1m15s; DISCONNECT отказывает на Recovering с умершими пирами;
+park-row quarantine trigger не изолирован. Два теста
+`TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay` и
+`TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay` падают и до,
+и после изменений; причина не найдена. После R8A продолжить R8B -> R8C ->
+P1R2 -> X1R2; native C8R оставить последующим этапом.
 
 ### Historical status before VM recovery
 

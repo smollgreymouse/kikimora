@@ -580,6 +580,19 @@ def alert_texts(root):
     return texts
 
 
+def is_role_field_validation_message(text):
+    """Recognize an explicit field-validation refusal, not a transport error."""
+    normalized = str(text).casefold()
+    return any(phrase in normalized for phrase in (
+        "field(s) are invalid",
+        "fields are invalid",
+        "field is invalid",
+        "invalid field",
+        "whitespace",
+        "пробел",
+    ))
+
+
 def pressable(node):
     try:
         action = node.queryAction()
@@ -1005,16 +1018,18 @@ def profile_step_role_config(app, window, role, field, value, expect_rejection=F
         if pre_apply_generation <= 0:
             raise RuntimeError("Core status has no usable process generation for %r before Apply"
                                % role)
+    alerts_before = set(alert_texts(app)) if expect_rejection else set()
     invoke_action(active_save[0], "click")
     if expect_rejection:
         rejected = wait_until(
             lambda: [text for text in alert_texts(app)
-                     if "whitespace" in text.lower() or "пробел" in text.lower()], 12.0)
+                     if text not in alerts_before and is_role_field_validation_message(text)],
+            12.0)
         if not rejected:
             rejected = wait_until(
                 lambda: [n.name for n in walk_all(window)
-                         if n.name and ("whitespace" in n.name.lower()
-                                        or "пробел" in n.name.lower())], 5.0)
+                         if n.name and n.name not in alerts_before
+                         and is_role_field_validation_message(n.name)], 5.0)
         if not rejected:
             raise RuntimeError("the invalid role edit was not visibly rejected; tree: %s"
                                % dump_tree(window, "role-config-rejected"))

@@ -1041,7 +1041,13 @@ if [[ "$PHASE" == "profiles" || "$PHASE" == "role-config" ]]; then
         || fail "profiles: installed kikimora version ${installed_version:-none} != expected $EXPECTED_VERSION"
     dpkg --verify kikimora >"$ARTIFACT_DIR/verify.log" 2>&1 \
         || fail "profiles: installed files differ from the candidate package (see $ARTIFACT_DIR/verify.log)"
-    note "profiles: candidate $EXPECTED_VERSION is installed and verified (no reinstall)"
+    for relative in usr/local/bin/kikimora-core usr/bin/kikimora-ui usr/share/kikimora/build-info.json; do
+        [[ -f "$ARTIFACT_DIR/prov-extract/$relative" ]] \
+            || fail "profiles: candidate payload is missing $relative"
+        cmp -s "$ARTIFACT_DIR/prov-extract/$relative" "/$relative" \
+            || fail "profiles: installed $relative differs from the exact candidate payload"
+    done
+    note "profiles: candidate $EXPECTED_VERSION payload and installed Core/UI/build-info match exactly (no reinstall)"
 elif [[ "$PHASE" == "fresh" ]]; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "$CANDIDATE" \
         >"$ARTIFACT_DIR/install.log" 2>&1 || fail "candidate install failed (see $ARTIFACT_DIR/install.log)"
