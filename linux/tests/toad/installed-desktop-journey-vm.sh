@@ -540,6 +540,42 @@ run_profiles_journey() {
         test "$answer" = "$marker_a"
     profiles_check "host default route and LAN path unchanged after the switch back" profiles_host_path_unchanged
 
+    profiles_row "15: edit the connected role display name through safe reload"
+    old_display="$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("display_name")')"
+    old_endpoint="$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("awg", {}).get("endpoint")')"
+    old_generation="$(profiles_field "$PROFILES_ROLE" 'r.get("generation", 0)')"
+    [[ -n "$old_display" && -n "$old_endpoint" && "$old_generation" != 0 ]] \
+        || fail "profiles: role A has no display, endpoint or process generation baseline"
+    PROFILES_ROLE_DISPLAY="role-a safe reload"
+    profiles_ui_step "role-config:$PROFILES_ROLE:display:$PROFILES_ROLE_DISPLAY"
+    profiles_wait_role "$PROFILES_ROLE" "(r[\"state\"], r.get(\"generation\"), (r.get(\"configured\") or {}).get(\"display_name\")) if r[\"state\"] == \"Ready\" and r.get(\"generation\", 0) > $old_generation and (r.get(\"configured\") or {}).get(\"display_name\") == \"$PROFILES_ROLE_DISPLAY\" else None" 60 "replacement generation, display name and Ready state"
+    profiles_check "successful edit changes the display name" \
+        test "$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("display_name")')" != "$old_display"
+    profiles_check "successful edit preserves the configured endpoint" \
+        test "$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("awg", {}).get("endpoint")')" = "$old_endpoint"
+    profiles_check "successful edit leaves the default owner and policy healthy" \
+        bash -c "kk status --json | grep -q '\"bypass_mode\":\"$PROFILES_ROLE\"' && ! kk status --json | grep -q '\"route_authority_error\":\"'"
+    profiles_wait_role "$PROFILES_ROLE" "r[\"state\"] if r[\"state\"] == \"Ready\" else None" 20 "role Ready after successful edit"
+    profiles_check "marker after successful live configuration reload" \
+        bash -c "[[ \"\$(curl -s -m 8 --interface kk-$PROFILES_ROLE http://$dest:$port/)\" == \"$marker_a\" ]]"
+    profiles_check "host default route and LAN path unchanged after successful edit" profiles_host_path_unchanged
+
+    profiles_row "16: reject an invalid display edit and retain the working config"
+    rejected_generation="$(profiles_field "$PROFILES_ROLE" 'r.get("generation", 0)')"
+    profiles_ui_step "role-config-reject:$PROFILES_ROLE:display: bad "
+    profiles_snapshot
+    profiles_check "rejected edit leaves the configured display name unchanged" \
+        test "$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("display_name")')" = "$PROFILES_ROLE_DISPLAY"
+    profiles_check "rejected edit does not replace the running generation" \
+        test "$(profiles_field "$PROFILES_ROLE" 'r.get("generation", 0)')" = "$rejected_generation"
+    profiles_check "rejected edit leaves the role Ready" \
+        test "$(profiles_field "$PROFILES_ROLE" 'r.get("state")')" = Ready
+    profiles_check "rejected edit leaves the endpoint unchanged" \
+        test "$(profiles_field "$PROFILES_ROLE" '(r.get("configured") or {}).get("awg", {}).get("endpoint")')" = "$old_endpoint"
+    profiles_check "old config still carries the fixture marker after rejection" \
+        bash -c "[[ \"\$(curl -s -m 8 --interface kk-$PROFILES_ROLE http://$dest:$port/)\" == \"$marker_a\" ]]"
+    profiles_check "host default route and LAN path unchanged after rejected edit" profiles_host_path_unchanged
+
     profiles_row "18: rename and remove profile B"
     # Before the role removal: a retirement at resources_clean blocks policy
     # mutations until the next core start finalizes it.
@@ -567,8 +603,6 @@ run_profiles_journey() {
     profiles_check "the active profile is still default" python3 -c \
         'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("active_profile", "default") == "default" else 1)' \
         "$ARTIFACT_DIR/core-snapshot.json"
-    profiles_note "rows 15-16 (edit a connected role, force a rejected edit) are not in this phase yet"
-
     profiles_row "17: remove the stopped non-owner roles live"
     # Row 14 leaves the first role as the default owner and the second one
     # Ready. An owner cannot be retired, and a loaded role is not a "stopped

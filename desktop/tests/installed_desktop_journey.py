@@ -25,6 +25,8 @@ fixture between actions as root:
 
   import:<role>:<payload-file>   add a tunnel from a `vpn://` payload
   role-action:<role>:<button>    press the role card's showing button
+  role-config:<role>:<display|endpoint>:<value> edit a role field
+  role-config-reject:<role>:<display|endpoint>:<value> submit a rejected edit
   default:<target>               pick `target` in "Маршрут по умолчанию"
                                  (`direct` selects "Напрямую")
   role-remove:<role>             delete the role through its detail drawer
@@ -803,6 +805,71 @@ def profile_step_role_action(app, window, role, button):
     log_step("profile-role-action", True, "pressed %r on %r" % (button, role))
 
 
+def profile_step_role_config(app, window, role, field, value, expect_rejection=False):
+    """Edit one connection field through the accessible role detail drawer."""
+    field_names = {"display": "Название роли", "endpoint": "Сервер"}
+    if field not in field_names:
+        raise RuntimeError("role-config field must be display or endpoint")
+    close_role_drawer(app)
+    cards = [n for n in named_nodes(app, role, BUTTON_ROLES) if is_showing(n)]
+    if not cards:
+        raise RuntimeError("no showing card for role %r; tree: %s"
+                           % (role, dump_tree(window, "role-config")))
+    opened = False
+    for _ in range(3):
+        invoke_action(cards[0], "click")
+        if wait_until(lambda: drawer_showing(app), 8.0):
+            opened = True
+            break
+    if not opened:
+        raise RuntimeError("the detail drawer of %r did not open; tree: %s"
+                           % (role, dump_tree(window, "role-config")))
+    inputs = wait_until(
+        lambda: [n for n in named_nodes(app, field_names[field])
+                 if is_showing(n) and n.getRoleName() in ("text", "entry")], 8.0)
+    if not inputs:
+        raise RuntimeError("role %r exposes no editable %r field; tree: %s"
+                           % (role, field_names[field], dump_tree(window, "role-config")))
+    type_into_field(inputs[0], value, "the role %s field" % field)
+    save = wait_until(lambda: [n for n in named_nodes(app, "Применить •", BUTTON_ROLES)
+                               if is_showing(n) and pressable(n)], 5.0)
+    if not save:
+        save = [n for n in named_nodes(app, "Применить", BUTTON_ROLES)
+                if is_showing(n) and pressable(n)]
+    if not save:
+        raise RuntimeError("the dirty role form exposes no enabled Apply button; tree: %s"
+                           % dump_tree(window, "role-config"))
+    invoke_action(save[0], "click")
+    if expect_rejection:
+        rejected = wait_until(
+            lambda: [text for text in alert_texts(app)
+                     if "whitespace" in text.lower() or "пробел" in text.lower()], 12.0)
+        if not rejected:
+            rejected = wait_until(
+                lambda: [n.name for n in walk_all(window)
+                         if n.name and ("whitespace" in n.name.lower()
+                                        or "пробел" in n.name.lower())], 5.0)
+        if not rejected:
+            raise RuntimeError("the invalid role edit was not visibly rejected; tree: %s"
+                               % dump_tree(window, "role-config-rejected"))
+        log_step("profile-role-config-rejected", True,
+                 "%s edit for %r was rejected: %s" % (field, role, rejected))
+        close_role_drawer(app)
+        return
+    if refused_by_core(app):
+        raise RuntimeError("editing %s for %r was refused; alerts: %s"
+                           % (field, role, alert_texts(app)))
+    result = wait_until(
+        lambda: [n for n in named_nodes(app, field_names[field]) if is_showing(n)
+                 and node_text(n) == value], 40.0)
+    if not result:
+        raise RuntimeError("the edited value %r did not reach the live detail view; tree: %s"
+                           % (value, dump_tree(window, "role-config-applied")))
+    log_step("profile-role-config", True,
+             "%s for %r updated through the live role configuration form" % (field, role))
+    close_role_drawer(app)
+
+
 def profile_step_role_remove(app, window, role):
     """Row 18: delete a stopped non-owner role through its detail drawer."""
     card = [n for n in named_nodes(app, role, BUTTON_ROLES) if is_showing(n)]
@@ -1089,6 +1156,12 @@ def run_profile_step(step):
         if not role or not button:
             raise RuntimeError("role-action needs <role>:<button>")
         profile_step_role_action(app, window, role, button)
+    elif kind in ("role-config", "role-config-reject"):
+        parts = rest.split(":", 2)
+        if len(parts) != 3 or not all(parts):
+            raise RuntimeError("role-config needs <role>:<display|endpoint>:<value>")
+        profile_step_role_config(app, window, parts[0], parts[1], parts[2],
+                                 expect_rejection=(kind == "role-config-reject"))
     elif kind == "default":
         if not rest:
             raise RuntimeError("default needs <target>")
