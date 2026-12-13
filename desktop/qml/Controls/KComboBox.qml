@@ -20,6 +20,17 @@ ColumnLayout {
     readonly property alias count: combo.count
     property alias textRole: combo.textRole
     property string comboObjectName: ""
+    // The accessible shadow items below are rebuilt from the option texts,
+    // not from the option count: an in-place rename keeps the count, and
+    // items kept by index went on announcing the old name (W6.7 row 18: the
+    // drawer still offered 'profile-b' after the core had renamed it).
+    readonly property var accessibleOptions: {
+        const options = []
+        const count = combo.model === undefined ? 0 : combo.count
+        for (let index = 0; index < count; ++index)
+            options.push(String(combo.textAt(index)))
+        return options
+    }
     signal activated(int index)
 
     spacing: 4
@@ -116,14 +127,14 @@ ColumnLayout {
     // assistive technology reads them as the combo's choices and selects one
     // with the same effect as a click. They are invisible and take no room.
     Repeater {
-        model: combo.count
+        model: root.accessibleOptions
 
         Item {
             visible: false
             width: 0
             height: 0
             Accessible.role: Accessible.ListItem
-            Accessible.name: String(combo.textAt(index))
+            Accessible.name: String(modelData)
             Accessible.onPressAction: {
                 combo.currentIndex = index
                 combo.activated(index)

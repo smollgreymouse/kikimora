@@ -6,6 +6,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QLoggingCategory>
+#include <QAccessible>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QSysInfo>
@@ -1266,6 +1267,53 @@ private slots:
         // The active profile is "default" again, so its own preference is
         // direct; the row must NOT show the other profile's stored role.
         QCOMPARE(combo->property("currentIndex").toInt(), 0);
+    }
+
+// W6.7 row 18: a renamed profile is offered under its new name by the open
+// UI. The combo's options reach assistive technology through shadow items
+// that are recreated only when the option count changes, so an in-place
+// rename (same count) left the old name on them: on the lab VM
+// (2026-12-12) the drawer kept offering 'profile-b' after the core had
+// renamed it, and the removal of the renamed profile had no option to pick.
+    void renamedProfileReachesTheDrawerSelectorOptions()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.root);
+        QVERIFY(fixture.window);
+
+        fixture.core.setTunnelProfiles(QStringLiteral("primary"), {QStringLiteral("default")});
+        fixture.core.setTunnelProfiles(QStringLiteral("secondary"), {QStringLiteral("work")});
+
+        auto *openArea = qobject_cast<QQuickItem *>(itemByName(fixture.root, "openProfileDrawerArea"));
+        auto *profileDrawer = objectByName(fixture.root, "profileDrawer");
+        auto *selector = itemByName(fixture.root, "profileDrawerProfileSelector");
+        QVERIFY(openArea);
+        QVERIFY(profileDrawer);
+        QVERIFY(selector);
+        QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
+                          settledClickPoint(openArea, fixture.window));
+        QTRY_VERIFY_WITH_TIMEOUT(profileDrawer->property("opened").toBool(), 1000);
+
+        // Every accessible list item that belongs to the combo shell.
+        const auto optionNames = [selector]() {
+            QStringList names;
+            for (QQuickItem *item : selector->childItems()) {
+                auto *accessible = QAccessible::queryAccessibleInterface(item);
+                if (!accessible || accessible->role() != QAccessible::ListItem) continue;
+                names << accessible->text(QAccessible::Name);
+            }
+            return names;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(optionNames().contains(QStringLiteral("work")), 1000);
+        QVERIFY2(!optionNames().contains(QStringLiteral("work-renamed")),
+                 qPrintable(optionNames().join(QStringLiteral(", "))));
+
+        QVERIFY(!fixture.core.renameProfile(QStringLiteral("work"), QStringLiteral("work-renamed")).isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(fixture.core.profiles().contains(QStringLiteral("work-renamed"))
+                                 && !fixture.core.profiles().contains(QStringLiteral("work")), 1000);
+        // Same option count: the shadow items must still carry the new name.
+        QTRY_VERIFY_WITH_TIMEOUT(optionNames().contains(QStringLiteral("work-renamed"))
+                                 && !optionNames().contains(QStringLiteral("work")), 1000);
     }
 
     // W6.7 step 13: an inactive profile can store a disconnected role as its
