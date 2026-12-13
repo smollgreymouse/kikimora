@@ -891,8 +891,37 @@ def profile_step_role_action(app, window, role, button):
                            % (role, len(actions), expected,
                               dump_tree(window, "role-action-button")))
     invoke_action(actions[0], "click")
+    observed = None
+    if button.upper() in ("DISCONNECT", "CONNECT"):
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline:
+            try:
+                status = subprocess.run(["kk", "status", "--json"], check=True,
+                                        capture_output=True, text=True, timeout=5)
+                snapshot = json.loads(status.stdout)
+                current = next((item for item in snapshot.get("roles", [])
+                                if item.get("id") == role), None)
+                if current is not None:
+                    observed = (current.get("state"),
+                                current.get("desired_enabled"),
+                                snapshot.get("bypass_mode"))
+                    if button.upper() == "DISCONNECT" and observed[0] == "Stopped" \
+                            and not observed[1]:
+                        break
+                    if button.upper() == "CONNECT" and observed[0] == "Ready" \
+                            and observed[1]:
+                        break
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("Core did not apply %r for role %r after the UI action; "
+                               "observed=%r; tree: %s"
+                               % (button, role, observed,
+                                  dump_tree(window, "role-action-not-applied")))
     log_step("profile-role-action", True,
-             "pressed %r for %r in its active role drawer" % (button, role))
+             "Core applied %r to %r from its active role drawer (%r)"
+             % (button, role, observed))
     close_role_drawer(app)
 
 
