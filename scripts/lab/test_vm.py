@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import importlib.util
+import io
 import os
 from pathlib import Path
 import sys
@@ -172,6 +173,16 @@ class SSHConnectionTest(unittest.TestCase):
 
         self.assertEqual(len(fake.clients), 2)
         self.assertIn("password", fake.clients[1].calls[0])
+
+
+class ConsoleOutputTest(unittest.TestCase):
+    def test_remote_unicode_is_escaped_for_a_limited_console_encoding(self):
+        sink = io.BytesIO()
+        stream = io.TextIOWrapper(sink, encoding="cp1251", newline="\n")
+        vm.configure_console_output(stdout=stream, stderr=io.StringIO())
+        print("●", file=stream)
+        stream.flush()
+        self.assertEqual(sink.getvalue(), b"\\u25cf\n")
 
 
 if __name__ == "__main__":

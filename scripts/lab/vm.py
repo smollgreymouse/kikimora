@@ -176,6 +176,23 @@ def _load_paramiko():
     return paramiko
 
 
+def configure_console_output(stdout=None, stderr=None) -> None:
+    """Keep remote Unicode output from aborting on a restricted Windows code page."""
+    streams = (
+        sys.stdout if stdout is None else stdout,
+        sys.stderr if stderr is None else stderr,
+    )
+    for stream in streams:
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="backslashreplace")
+        except (OSError, ValueError):
+            # Embedded consoles may not expose a reconfigurable text stream.
+            pass
+
+
 def _candidate_key(explicit: Optional[str]) -> Optional[str]:
     if explicit:
         return str(Path(explicit).expanduser())
@@ -400,6 +417,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    configure_console_output()
     args = parser().parse_args(argv)
     target = TARGETS[args.target]
     host, source = resolve_host(target, getattr(args, "host", None))
