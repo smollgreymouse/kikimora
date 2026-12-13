@@ -42,6 +42,28 @@ it is not isolated; a default-route change while the core is starting is not
 covered. Rows 11 in its restart scenario and 12-21 and 26 remain open, and two
 desktop gaps are recorded (no action for system DNS; managed startup
 likewise). R8A remains the cursor.
+Latest R8A continuation (2026-12-13, branch `codex/kikimora-r8a-ubuntu-acceptance`,
+head `fd59b09`): the profiles phase was extended and passed on Ubuntu `.51`
+using the candidate from `ec1506c` (deb SHA-256
+`c34fa4c64934731590ad4da459bdc48d485462c15ced08fcae1434e1f9f13c4c`, UI
+`/usr/bin/kikimora-ui` SHA-256 `62a599f5…`, built from the same commit).
+`sudo bash /var/tmp/vm-run-profiles6.sh` returned `HARNESS_RC=0`, 45 PASS;
+rows 12-14, 17 and 18 pass. Row 18 proves removal through the UI; rows 12-14
+prove profile switching and UI rename/display behavior. See the 2026-12-13
+continuation in the audit packet and execution log for scope and open items.
+The phrase “live import is promoted only by a core start” is retained as the
+reviewed contract from 2026-12-09, not a product defect. The remaining
+decision is that switching profiles leaves roles outside the target profile
+untouched (the second role remains Ready after returning to `default`). The
+ProfileDrawer has no accessible close button. First package installation did
+not start Core on its first attempt because the Leshy startup gate timed out
+at 1m15s. DISCONNECT refuses roles in Recovering with dead peers. The park-row
+quarantine trigger is not isolated. Rows 15-16, 19-21 and 26, plus row 11's
+restart scenario, have not started. Two tests,
+`TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay` and
+`TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay`, fail both on
+the pre-edit commit and current code; their cause remains unknown. R8A remains
+the cursor; native C8R remains downstream of R8B -> R8C -> P1R2 -> X1R2.
 Latest R8A continuation (2026-12-09): `CreateOpenConnectTunnel → ok` durably
 stages a managed role; Core promotes it at startup, so the prior harness's
 immediate-snapshot assertion was wrong. After Asa's review and fresh user

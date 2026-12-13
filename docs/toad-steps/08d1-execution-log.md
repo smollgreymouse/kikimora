@@ -12881,3 +12881,41 @@ Ubuntu production readiness remain open.
   0); two regenerable Go build caches (`/root/.cache/go-build` 1.2G,
   `/home/greymouse/.cache/go-build` 903M) were removed, 2.1G free after.
   No Leshy build cache was found on the VM root disk.
+
+## R8A: W6.7 profiles rows 12-14, 17 and 18 pass - 2026-12-13
+
+- Starting repository state: branch `codex/kikimora-r8a-ubuntu-acceptance`,
+  head `fd59b09`; the unrelated `.gigacode/` and `Python/` directories were
+  left untouched. The pinned Leshy companion remains `b87fea8d`.
+- The ordered cursor remains R8A -> R8B -> R8C -> P1R2 -> X1R2; native C8R
+  was not started.
+- Work since the earlier profiles-phase run:
+  - `c385e2d`: each check row owns its accessible press action.
+  - `15180cf`: profile and switch driver steps.
+  - `8992f6d`: live role removal completes under the retirement permit.
+  - `1ddd44d`: a promoted staged role joins durable desired state.
+  - `018ae88`: all-off startup drain completes a durable desired state whose
+    role was not promoted.
+  - `e60f964`: subscription pushes follow mutation gates.
+  - `ec1506c`: renamed combo options are announced under the new display name.
+  - `fd59b09`: profiles harness rows 12-14, 17 and 18.
+- On Ubuntu `.51`, candidate `ec1506c` was installed: deb SHA-256
+  `c34fa4c64934731590ad4da459bdc48d485462c15ced08fcae1434e1f9f13c4c`;
+  `/usr/bin/kikimora-ui` SHA-256 `62a599f5…`, built from the same commit.
+  `sudo bash /var/tmp/vm-run-profiles6.sh` completed with
+  `HARNESS_RC=0`, 45 PASS. Rows 12-14, 17 and 18 pass. Log:
+  `/var/tmp/profiles6.log`; artifacts:
+  `/var/tmp/kikimora-profiles-artifacts`.
+- Reclassification: “live import is promoted only by a core start” records
+  the reviewed contract (2026-12-09), not a product defect.
+- Open: rows 15-16 (connected-role endpoint/display edit through safe reload,
+  including one rejected edit with proof that the old config still works),
+  rows 19-21, row 26 and row 11's restart scenario are not started. Switching
+  profiles leaves outside roles untouched; the second role remains Ready on
+  return to `default`, requiring a product decision. ProfileDrawer has no
+  accessible close button. First package installation missed Core startup on
+  the first attempt at the 1m15s Leshy startup gate. DISCONNECT refuses roles
+  in Recovering with dead peers. The park-row quarantine trigger is not
+  isolated. `TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay`
+  and `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay` fail on
+  both the pre-edit commit and current code; cause unknown.
