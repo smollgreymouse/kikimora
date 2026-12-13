@@ -13131,6 +13131,42 @@ Ubuntu production readiness remain open.
   редактировались. R8A rows 15-16, 19-21, 26 и restart row 11 остаются
   открытыми.
 
+## R8A: exact Apply trace на кандидате 77aa146 — 2026-12-13
+
+- Новый exact-кандидат собран штатным packaging/linux/build-release.sh из
+  source 77aa1465f713f19210c48b2abb50a763e84be5dd с pinned Leshy
+  b87fea8d0145f9c5261b9854f8af2ac659fc0695. Debian SHA-256
+  cb2a90301fa2d6ec2968558af6f467cf95129ea565217a98478c7ef50f2923ec, Core
+  payload SHA-256 66f8d4590e027331104e9e0296000a185bfc2214a4580c39c0462c8401adc2f1,
+  UI 5f489e3e0a15209d3273a1a74a709371c117739eeb209792929e4742b12911b7,
+  build-info ba102e77ba434827778d1df8686df143183fbd1d80da12d4bc732ed02ff038e6.
+- Exact tracked --phase role-config подтвердил source/deb provenance и
+  побайтную идентичность установленного Core, UI и build-info candidate
+  payload. Fixture selftest, CONNECT/Ready, marker, per-role independence,
+  physical-underlay/policy endpoint gates и default-owner preconditions прошли.
+- Строка 15 остановилась на UI Apply: generation 1797196170856012987 достиг
+  online/RouteReady и fixture probe получил peer-A, но Core не выполнил
+  validation/activation и не подтвердил новый display в Ready. По таймауту
+  начался rollback; его replacement 1797196200961265929 также оставался
+  Validating. Конечный status: role-a Recovering, route_authority_ready=false,
+  журнал /var/lib/kikimora/core/role-config-update.json — rollback_unproven.
+- Core trace: последнее успешное validation старого generation было до Apply;
+  при остановке старого Toad validation завершилась отказом на старом
+  generation, а фоновая recovery-попытка получила control.sock: no such file
+  or directory. Replacement продолжал отдавать принятые snapshots online,
+  route-ready с недавним AWG2 handshake, но complete-validation для нового
+  generation отсутствует. Это указывает на конфликт жизненного цикла
+  validation/recovery с edit transaction, но точная причина пока не доказана.
+- VM log /var/tmp/kikimora-r8a-77aa146-role-config.log, UI log и marker probe
+  в /var/tmp/kikimora-r8a-77aa146-role-config-artifacts. Harness SHA-256
+  bba07215dad902ee014046ce362a72aa4ef7b70a8e2450d588c416034e283b98. Fixture
+  namespace после EXIT cleanup отсутствовал; GDM/Core/Leshy/DNS active на
+  момент снимка. Не редактировать журнал вручную и не объявлять строку 15
+  зелёной; сначала воспроизвести блокировку, исправить и повторить exact-кандидат.
+- Exact 7ac873f ранее один раз прошёл строку 15, но это не устраняет красный
+  повтор на 77aa146. Строка 16, строки 19-21/26 и restart row 11 ещё не
+  запускались. Архивы /var/tmp/kikimora-r8b-* не удалялись.
+
 ## R8A: recovery green и исправление role-config preflight — 2026-12-13
 
 - Кандидат `6e52a9f` собран штатным `packaging/linux/build-release.sh` из
