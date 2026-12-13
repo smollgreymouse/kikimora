@@ -13373,3 +13373,25 @@ Ubuntu production readiness remain open.
   trigger. Leshy startup gate ранее один раз достиг 1m15s; требуется выяснить
   воспроизводимость. Архивы `/var/tmp/kikimora-r8b-*` не тронуты, live
   staged-import promotion не реализовывался.
+
+## R8A: исправление ложного отказа row 18 — 2026-12-14
+
+- Exact-кандидат из `5a0c9b9e1384dba52c9ffe0c8935dfaf44bf2de9` прошёл строки
+  12–16 на Ubuntu `.51`. На row 18 переименование профиля фактически
+  завершилось, но UI-драйвер отметил отказ из-за старого Core alert с em dash,
+  оставшегося после отклонённой правки row 16. Snapshot подтвердил профиль
+  `profile-b-renamed` и обновлённое значение default; продукт не отклонял
+  переименование. Попытка не считается зелёным проходом row 18.
+- `refused_by_core` теперь сравнивает список alerts до конкретного UI-действия
+  с последующим списком и возвращает только новый отказ. Baseline передаётся
+  для создания профиля, выбора профиля/default, переименования и удаления;
+  проверки закрытия диалога и фактического результата сохранены.
+- Локально `python -m py_compile desktop/tests/installed_desktop_journey.py`
+  и `git diff --check` прошли; CRLF-файл драйвера сохранил CRLF. Точный
+  установленный повтор на новом candidate ещё не запускался.
+- Прогон оставил установленную role-a в `Recovering` с недоступной peer и
+  текущим default-владением. Core отказал на защищённом переводе default в
+  `direct`, потому что у источника уже отсутствовала verified zone
+  publication; durable recovery остался pending и `route_authority_ready`
+  закрыт. Это отдельный продуктовый отказ R8A, требующий безопасного recovery
+  и regression до повторного acceptance.

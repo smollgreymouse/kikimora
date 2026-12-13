@@ -781,9 +781,21 @@ def drawer_combo(app, name):
     return (showing or combos)[0]
 
 
-def refused_by_core(app, seconds=15.0):
-    """The core's own refusal: an alert whose detail follows an em dash."""
-    return wait_until(lambda: [text for text in alert_texts(app) if "\u2014" in text], seconds)
+def refused_by_core(app, seconds=15.0, alerts_before=None):
+    """A new core refusal: an alert whose detail follows an em dash."""
+    baseline = list(alert_texts(app) if alerts_before is None else alerts_before)
+
+    def new_refusals():
+        remaining = list(baseline)
+        found = []
+        for text in alert_texts(app):
+            if text in remaining:
+                remaining.remove(text)
+            elif "\u2014" in text:
+                found.append(text)
+        return found
+
+    return wait_until(new_refusals, seconds)
 
 
 def check_nodes(app, name):
@@ -1236,8 +1248,9 @@ def profile_step_create_profile(app, window, name, roles):
               if is_showing(n)]
     if not submit:
         raise RuntimeError("no %r button in the profile dialog" % PROFILE_CREATE_SUBMIT)
+    alerts_before = alert_texts(app)
     invoke_action(submit[0], "click")
-    if refused_by_core(app):
+    if refused_by_core(app, alerts_before=alerts_before):
         raise RuntimeError("profile %r was refused; alerts: %s; tree: %s"
                            % (name, alert_texts(app), dump_tree(window, "profile-create")))
     # The tunnel drawer keeps its own "Создать" (the OpenConnect form), so
@@ -1254,9 +1267,10 @@ def profile_step_create_profile(app, window, name, roles):
 def profile_step_switch(app, window, name):
     """Row 14: switch the active profile in one combo action."""
     close_role_drawer(app)
+    alerts_before = alert_texts(app)
     select_combo_item(showing_combo(app, PROFILE_COMBO, "profile-switch"),
                       name, "profile-switch")
-    if refused_by_core(app):
+    if refused_by_core(app, alerts_before=alerts_before):
         raise RuntimeError("the switch to %r was refused; alerts: %s" % (name, alert_texts(app)))
     log_step("profile-switch", True, "selected profile %r in %r" % (name, PROFILE_COMBO))
 
@@ -1271,9 +1285,10 @@ def profile_step_profile_default(app, window, profile, target):
     option = DIRECT_OPTION if target == "direct" else target
     open_profile_drawer(app, window, "profile-profile-default")
     select_drawer_profile(app, profile, "profile-profile-default")
+    alerts_before = alert_texts(app)
     select_combo_item(
         drawer_combo(app, PROFILE_DEFAULT_COMBO + profile), option, "profile-profile-default")
-    if refused_by_core(app):
+    if refused_by_core(app, alerts_before=alerts_before):
         raise RuntimeError("the default %r for profile %r was refused; alerts: %s"
                            % (option, profile, alert_texts(app)))
     log_step("profile-profile-default", True,
@@ -1335,9 +1350,10 @@ def profile_step_rename_profile(app, window, profile, new_name):
     if not fields:
         raise RuntimeError("the rename dialog of %r exposes no name field" % profile)
     type_into_field(fields[0], new_name, "the profile rename field")
+    alerts_before = alert_texts(app)
     if not press_in_dialog(app, dialog[0], RENAME_PROFILE):
         raise RuntimeError("the rename dialog of %r has no %r" % (profile, RENAME_PROFILE))
-    if refused_by_core(app):
+    if refused_by_core(app, alerts_before=alerts_before):
         raise RuntimeError("renaming %r to %r was refused; alerts: %s"
                            % (profile, new_name, alert_texts(app)))
     closed = wait_until(lambda: not dialog_named(app, RENAME_DIALOG), 15.0)
@@ -1361,9 +1377,10 @@ def profile_step_remove_profile(app, window, profile):
     if not dialog:
         raise RuntimeError("the delete dialog of %r did not open; tree: %s"
                            % (profile, dump_tree(window, "profile-remove")))
+    alerts_before = alert_texts(app)
     if not press_in_dialog(app, dialog[0], CONFIRM_DELETE_PROFILE):
         raise RuntimeError("the delete dialog of %r has no %r" % (profile, CONFIRM_DELETE_PROFILE))
-    if refused_by_core(app):
+    if refused_by_core(app, alerts_before=alerts_before):
         raise RuntimeError("removing %r was refused; alerts: %s" % (profile, alert_texts(app)))
     closed = wait_until(lambda: not dialog_named(app, DELETE_DIALOG), 15.0)
     if not closed:
