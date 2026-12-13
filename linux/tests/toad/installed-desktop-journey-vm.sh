@@ -373,7 +373,8 @@ profiles_rules_unchanged() {
 profiles_marker_by_address() {
     # The role's own interface: proves the tunnel and the peer, independent of
     # the default-route policy.
-    [[ "$(curl -s -m 8 --interface "kk-$PROFILES_ROLE" "http://$1:$2/")" == "$3" ]]
+    local role="${4:-$PROFILES_ROLE}"
+    [[ "$(curl -s -m 8 --interface "kk-$role" "http://$1:$2/")" == "$3" ]]
 }
 
 profiles_name_address() {
@@ -786,7 +787,7 @@ run_role_config_recovery_journey() {
     if [[ "$(profiles_field "$PROFILES_ROLE_B" 'r.get("desired_enabled")')" == True ]]; then
         profiles_wait_role "$PROFILES_ROLE_B" "r[\"state\"] if r[\"state\"] == \"Ready\" and r.get(\"desired_enabled\") else None" 90 "role B reconnects to the matching fixture"
         profiles_check "role B reaches its matching fixture marker after preflight restart" \
-            profiles_marker_by_address "$dest" "$port" "$marker_b"
+            profiles_marker_by_address "$dest" "$port" "$marker_b" "$PROFILES_ROLE_B"
     fi
     core_before_ui="$(systemctl show kikimora-core -p InvocationID --value)"
     printf '%s\n' "$core_before_ui" >"$ARTIFACT_DIR/core-invocation-before-ui-restart.txt"
