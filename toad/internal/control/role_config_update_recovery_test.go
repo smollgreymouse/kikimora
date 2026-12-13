@@ -138,6 +138,12 @@ func TestOfflineInterruptedRoleUpdateDisconnectAllStartupCommitsAllOff(t *testin
 	if err != nil || !exists || recovered.Phase != roleConfigUpdateRollbackUnknown {
 		t.Fatalf("the unproved role update must remain until normal all-off proof: %+v exists=%v err=%v", recovered, exists, err)
 	}
+	stopJournal, exists, err := ReadProfileSwitchJournal(manager.stateDir)
+	if err != nil || !exists || stopJournal.Phase != ProfileSwitchBypassInProgress ||
+		stopJournal.StopRequest == nil || stopJournal.StopRequest.InterruptedRoleUpdate == nil ||
+		!interruptedRoleUpdateMatches(*stopJournal.StopRequest.InterruptedRoleUpdate, update) {
+		t.Fatalf("startup must preserve the linked StopRequest and advance its phase for all-off route recovery: %+v exists=%v err=%v", stopJournal, exists, err)
+	}
 }
 
 func TestOfflineInterruptedRoleUpdateDisconnectAllCompletesWithDirectOwnerWithoutDrainReceipt(t *testing.T) {

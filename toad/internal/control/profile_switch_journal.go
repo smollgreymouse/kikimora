@@ -1207,9 +1207,26 @@ func recoverAggregateDesiredTransition(
 			if !desiredStateAllOff(journal.TargetDesired) {
 				return fmt.Errorf("DisconnectAll recovery target enables a role")
 			}
+			switch journal.Phase {
+			case ProfileSwitchPrepared, ProfileSwitchBypassInProgress:
+			case ProfileSwitchDesiredCommitted:
+				if !journal.RolesReleased {
+					return fmt.Errorf("completed DisconnectAll recovery has no durable role-release proof")
+				}
+			default:
+				return fmt.Errorf("DisconnectAll recovery cannot resume linked role update from phase %q", journal.Phase)
+			}
 			if persistedDesiredStatesEqual(persisted, journal.PreviousDesired) ||
 				persistedDesiredStatesEqual(persisted, journal.TargetDesired) {
-				return commitTarget()
+				if err := commitTarget(); err != nil {
+					return err
+				}
+				if journal.Phase == ProfileSwitchPrepared {
+					// Write the route-recovery phase only after all-off intent is
+					// durable. A crash between these writes replays this exact branch.
+					return MarkProfileSwitchPhase(stateDir, journal.ID, ProfileSwitchBypassInProgress)
+				}
+				return nil
 			}
 			return fmt.Errorf("DisconnectAll recovery: durable desired state matches neither transaction side")
 		}

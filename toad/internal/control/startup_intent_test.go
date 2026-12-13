@@ -192,6 +192,12 @@ func TestStartupAllOffStopRequestProofRejectsIdentityAndTargetMismatch(t *testin
 		{name: "request activation", mutate: func(j *ProfileSwitchJournal) { j.StopRequest.ActivationID = strings.Repeat("d", 32) }},
 		{name: "request mode generation", mutate: func(j *ProfileSwitchJournal) { j.StopRequest.ModeGeneration++ }},
 		{name: "enabled target role", mutate: func(j *ProfileSwitchJournal) { j.TargetDesired.Roles["one"] = true }},
+		{name: "desired committed without release proof", mutate: func(j *ProfileSwitchJournal) {
+			j.Phase = ProfileSwitchDesiredCommitted
+		}},
+		{name: "in-progress phase claims released roles", mutate: func(j *ProfileSwitchJournal) {
+			j.RolesReleased = true
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			candidate := journal
@@ -297,6 +303,71 @@ func TestCompleteStartupAllOffStopRequestRetainsJournalUntilRolesAreStopped(t *t
 	}
 	if _, exists, err := ReadProfileSwitchJournal(stateDir); err != nil || exists {
 		t.Fatalf("fully proven StopRequest journal remains: exists=%t err=%v", exists, err)
+	}
+}
+
+func TestCompleteStartupAllOffStopRequestProvesLinkedRoleUpdateBeforeRemovingJournal(t *testing.T) {
+	manager, stateDir, journal := prepareAllOffStopRequestFinalizer(t)
+	manager.mu.Lock()
+	configPath := manager.roles["one"].configPath
+	request := *journal.StopRequest
+	manager.pendingStopRequest = &request
+	manager.mu.Unlock()
+	oldConfig, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("load role config: %v", err)
+	}
+	oldImage, err := snapshotPolicyFile(configPath)
+	if err != nil {
+		t.Fatalf("snapshot role config: %v", err)
+	}
+	candidate, fieldErrors, err := applyRolePatch(oldConfig, RolePatch{Role: "one", MTU: patchInt(1400)})
+	if err != nil {
+		t.Fatalf("prepare candidate role config (fields=%+v): %v", fieldErrors, err)
+	}
+	updateID, err := manager.prepareRoleConfigUpdateJournal("one", 1, oldImage, candidate, nil)
+	if err != nil {
+		t.Fatalf("prepare interrupted role update: %v", err)
+	}
+	if err := config.ReplaceTunnelConfig(configPath, candidate); err != nil {
+		t.Fatalf("write candidate role config: %v", err)
+	}
+	if err := markRoleConfigUpdatePhase(stateDir, updateID, roleConfigUpdateRollbackUnknown); err != nil {
+		t.Fatalf("mark interrupted role update unproved: %v", err)
+	}
+	update, exists, err := readRoleConfigUpdateJournal(stateDir)
+	if err != nil || !exists {
+		t.Fatalf("read interrupted role update: exists=%v err=%v", exists, err)
+	}
+	stopJournal, exists, err := ReadProfileSwitchJournal(stateDir)
+	if err != nil || !exists || stopJournal.ID != journal.ID || stopJournal.StopRequest == nil {
+		t.Fatalf("read StopRequest before linking role update: exists=%v err=%v", exists, err)
+	}
+	stopJournal.StopRequest.InterruptedRoleUpdate = &InterruptedRoleUpdate{
+		ID: update.ID, Role: update.Role, Token: update.Token,
+		ActivationID: update.ActivationID, ModeGeneration: update.ModeGeneration,
+	}
+	if err := WriteProfileSwitchJournal(stateDir, stopJournal); err != nil {
+		t.Fatalf("link StopRequest to interrupted role update: %v", err)
+	}
+	if err := RecoverRoleConfigUpdateJournal(stateDir, manager.configDir, manager.secretsDir); err != nil {
+		t.Fatalf("restore the exact old config under the queued StopRequest: %v", err)
+	}
+
+	if err := manager.completeStartupAllOffStopRequest(
+		context.Background(), stateDir, journal.ID, journal.StopRequest.ID,
+		[]string{"one", "two"}, "one", startupHandoverActivation, 1,
+	); err != nil {
+		t.Fatalf("complete all-off StopRequest with linked role update: %v", err)
+	}
+	if _, exists, err := readRoleConfigUpdateJournal(stateDir); err != nil || exists {
+		t.Fatalf("proven linked role update journal remains after StopRequest completion: exists=%v err=%v", exists, err)
+	}
+	if got := readRecoveryTestFile(t, configPath); hashImage(got) != update.ConfigOldHash {
+		t.Fatal("all-off proof changed the exact original role config")
+	}
+	if _, exists, err := ReadProfileSwitchJournal(stateDir); err != nil || exists {
+		t.Fatalf("fully proven StopRequest journal remains: exists=%v err=%v", exists, err)
 	}
 }
 

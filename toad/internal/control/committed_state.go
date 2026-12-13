@@ -852,21 +852,22 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 	return nil
 }
 
-// validateStartupAllOffStopRequestJournal recognizes only the durable
-// DisconnectAll transaction already restored by LoadPendingStopRequest. Its
-// early all-off route proof may proceed without a bypass handover only when the
-// journal identity is still the accepted request and the durable target is
-// exactly the all-off state. This does not consume or rewrite the journal; the
-// normal DisconnectAll handler completes the request after startup proof.
+// validateStartupAllOffStopRequestJournal recognizes the durable DisconnectAll
+// transaction restored by LoadPendingStopRequest. Early all-off route proof
+// may proceed without a bypass handover only while the journal is in progress,
+// or after it durably records that roles were released. The identity and
+// durable target must still match the accepted request.
 func (m *Manager) validateStartupAllOffStopRequestJournal(
 	ctx context.Context,
 	journal ProfileSwitchJournal,
 	activationID string,
 	modeGeneration uint64,
 ) error {
+	phaseValid := journal.Phase == ProfileSwitchBypassInProgress && !journal.RolesReleased ||
+		journal.Phase == ProfileSwitchDesiredCommitted && journal.RolesReleased
 	if journal.Operation != ProfileSwitchOperation || journal.Intent != ProfileSwitchIntentDisconnectAll ||
-		journal.Phase != ProfileSwitchBypassInProgress || journal.StopRequest == nil {
-		return fmt.Errorf("journal is not an in-progress DisconnectAll with a pending stop request")
+		!phaseValid || journal.StopRequest == nil {
+		return fmt.Errorf("journal is not an in-progress or proven all-off DisconnectAll with a pending stop request")
 	}
 	request := journal.StopRequest
 	if request.Intent != "all_off" || request.SwitchID != journal.ID ||
@@ -983,11 +984,26 @@ func (m *Manager) completeStartupAllOffStopRequest(
 	if err := m.validateStartupAllOffStopRequestJournal(ctx, journal, activationID, modeGeneration); err != nil {
 		return fmt.Errorf("final validation of the original StopRequest failed: %w", err)
 	}
+	journal.Phase = ProfileSwitchDesiredCommitted
+	journal.RolesReleased = true
+	if err := WriteProfileSwitchJournal(journalDir, journal); err != nil {
+		return fmt.Errorf("record the proven all-off role release before completing StopRequest: %w", err)
+	}
+	if journal.StopRequest.InterruptedRoleUpdate != nil {
+		if err := m.proveInterruptedRoleUpdateStopped(ctx, journal); err != nil {
+			return fmt.Errorf("prove the linked role update stopped before completing StopRequest: %w", err)
+		}
+	}
 	if err := RemoveProfileSwitchJournal(journalDir); err != nil {
 		return fmt.Errorf("durably remove the completed original StopRequest journal: %w", err)
 	}
 	if err := m.selectedRoutes.ReleaseBypassHandoverFences(journalID); err != nil {
 		return fmt.Errorf("release only the original StopRequest route fence: %w", err)
+	}
+	if interrupted := journal.StopRequest.InterruptedRoleUpdate; interrupted != nil {
+		if err := m.cleanupRoleConfigUpdateJournalIfProven(interrupted.ID); err != nil {
+			return fmt.Errorf("clean the proven interrupted role update after StopRequest completion: %w", err)
+		}
 	}
 
 	m.mu.Lock()
