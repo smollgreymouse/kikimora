@@ -1132,9 +1132,10 @@ def profile_step_default(app, window, target, combo_name=DEFAULT_ROUTE_COMBO):
 
     Two combos carry the same name - the main page's and the drawer's - and
     only the showing one is live, so the item is pressed in that combo's own
-    filler.
+    filler. Role choices are named by their current display name, not the
+    stable role id used by Core status.
     """
-    option = DIRECT_OPTION if target == "direct" else target
+    option = DIRECT_OPTION if target == "direct" else role_accessible_names(target)[0]
     # The role detail drawer covers the main page; its combo is not live.
     close_role_drawer(app)
     select_combo_item(showing_combo(app, combo_name, "default"), option, "default", app)
