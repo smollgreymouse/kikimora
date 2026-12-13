@@ -13290,3 +13290,55 @@ Ubuntu production readiness remain open.
   snapshot сохранён, fixture residue отсутствует; `/` 25 GiB, свободно около
   6 GiB. Открыты строки 15-16, 19-21, 26 и restart row 11; следующий шаг —
   новый exact-head кандидат и повтор tracked `--phase role-config`.
+
+## R8A: доступное закрытие ProfileDrawer и installed acceptance — 2026-12-14
+
+- `365d638efc503e65f5d3be940ea69b503e09c9ce` добавил кнопку «Закрыть» в
+  `ProfileDrawer.qml`, с accessible name «Закрыть настройки профиля», и
+  regression `profileDrawerHasAccessibleCloseButton`: проверяются role Button,
+  имя, доступный pressAction и фактическое закрытие drawer. Installed UI driver
+  вместо Escape требует эту кнопку и проверяет, что панель закрылась.
+- Красный прогон нового Qt-кейса на Ubuntu 26.04 / Qt 6.10.2 до QML-изменения:
+  `close` отсутствует (1 failed). После изменения QML:
+  `ui-accessibility-test` — 15 PASS, 0 fail/skip;
+  `ui-behavior-test` — 48 PASS, 0 fail/skip.
+- `86301bf3cae9abbb26f0e434b7c60ecf2863d5b0` добавил в tracked
+  role-config harness supplemental `profile-close` после fixture teardown.
+  Сценарий открывает installed ProfileDrawer, нажимает именованный close через
+  AT-SPI и проверяет закрытие. Harness SHA-256
+  `ab4b818c018216733ecf3c36a392e18d95d3c904264b3e8fc92029e167cee82b`;
+  installed driver SHA-256
+  `490ee09f41fd1158744d0972ba6c8c8414649d9f6499a9abce86123861ab26352`;
+  `bash -n` и `python3 -m py_compile` прошли на VM.
+- Чистый exact release `1.5.0` собран штатным
+  `packaging/linux/build-release.sh` из commit `365d638`, с pinned Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`; пакет установлен через apt
+  `--reinstall`. SHA-256: deb
+  `de706e59032fa5d75b800ab07a39627a5406acfd34c5698929f2a26c96f57c23`, Core
+  `aa27ee84960c69f7c657603d54ab4c7521abad23a48ce0631fffd53cd1e4efe1`, UI
+  `f0c84f7fd9f6762ce68e264e184dcd6855bea494f12d84d1b63f845fe0044d8c`.
+  `build-info.source_sha=365d638efc503e65f5d3be940ea69b503e09c9ce`; exact
+  candidate harness gate и `dpkg --verify kikimora` прошли.
+- Tracked `--phase role-config` RC=0, 36 PASS: повторены строки 15–16
+  (успешная safe reload connected display с новой Ready generation, endpoint
+  сохранён; единственная invalid правка отклонена, старая конфигурация осталась
+  Ready и передала marker), 19–21 и restart row 11 (installed UI/Core restart,
+  сохранён Ready default owner), row 26 (DisconnectAll доказал all-off без
+  TUN/routes/checkpoints/endpoint rules/park rows/journals). Дополнительный
+  AT-SPI шаг `profile-drawer-close` завершился `ok=true` на installed UI.
+- Evidence: `/var/tmp/kikimora-365d638-profileclose-artifacts-2/`; общий лог
+  `/var/tmp/kikimora-365d638-role-config-profileclose2.log` SHA-256
+  `d4c7827e93e622d659cd1fde93e60ecb9ab35142f6e6ab751a3aad835d1ceb15`,
+  `role-config-steps.log` SHA-256
+  `e5bb45e0d4aaacf0ae96a2a58d5335a60c44221f1e8d545976bbc9566c219244`,
+  `ui-journey.log` SHA-256
+  `ea0819bcc96aebb52f5524d1ab7c98473bcc05bbd87173f475e935f54739f6d9`,
+  `at-spi-steps.jsonl` SHA-256
+  `2c1abef859084eab038c4269f107144c7426d330ab42014c1989dd26deffed42`.
+- Post-run: GDM, Core, Leshy и Leshy-DNS active; role-a/role-b Stopped и
+  undesired; default direct, route authority ready без ошибки; fixture
+  namespaces/NAT, product TUN, endpoint policy rules, park rows и journals
+  отсутствуют. Архивы `/var/tmp/kikimora-r8b-*` сохранены. R8A остаётся
+  открытым: exact-candidate повтор rows 12–14/17/18, решение по внецелевой
+  Ready-роли, Recovering DISCONNECT, изоляция quarantine trigger, прежний
+  startup timeout и два pre-existing красных control-теста.

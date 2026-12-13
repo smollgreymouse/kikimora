@@ -2,44 +2,51 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — exact role-config/restart PASS 2026-12-14
+## R8A current status — role-config/restart и доступное закрытие ProfileDrawer PASS 2026-12-14
 
-Исправление validation ownership вошло в `a63ce34477a5697369d6ed4f2d75842010c42502`.
-Чистый exact-кандидат 1.5.0 собран штатным packaging с pinned Leshy
+Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, HEAD `86301bf`.
+UI исправление и regression вошли в exact release source `365d638`;
+supplemental installed-desktop шаг вошёл в `86301bf`. Кандидат 1.5.0 собран
+штатным `packaging/linux/build-release.sh` с pinned Leshy
 `b87fea8d0145f9c5261b9854f8af2ac659fc0695`: deb SHA-256
-`7501e065bcd80da96bdf9c6a69d93154d8a9473f238b2bf77287e1afa9bf2554`, Core
-`c6df3f5a3ec45f8e5841f4790711f580c89cd4a27f366c4218550ceb75ca5f00`, UI
-`287107a3b2a51f38ffe1443c790d15b18800f64620c105022fb57e61f5b352f4`.
-Tracked `--phase role-config` побайтно подтвердил установленный Core/UI/
-build-info и завершился `HARNESS_RC=0`, 36 PASS. На exact-кандидате прошли
-строки 15–16, 19–21, 26 и restart-сценарий строки 11: display изменён через
-safe reload на новой generation, endpoint сохранён; единственная invalid
-правка отклонена, старая конфигурация осталась Ready на прежней generation и
-продолжила передавать fixture marker; UI перезапущен через installed desktop
-entry; Core перезапущен с подключённым default owner и снова прошёл Ready;
-DisconnectAll доказал all-off без интерфейсов, выбранных маршрутов, endpoint
-rules, park rows и журналов.
+`de706e59032fa5d75b800ab07a39627a5406acfd34c5698929f2a26c96f57c23`, Core
+`aa27ee84960c69f7c657603d54ab4c7521abad23a48ce0631fffd53cd1e4efe1`, UI
+`f0c84f7fd9f6762ce68e264e184dcd6855bea494f12d84d1b63f845fe0044d8c`.
 
-Exact evidence: VM log `/var/tmp/kikimora-r8a-a63ce34-role-config2.log`,
-steps `/var/tmp/kikimora-r8a-a63ce34-role-config2-artifacts/role-config-steps.log`,
-harness SHA-256 `bba07215dad902ee014046ce362a72aa4ef7b70a8e2450d588c416034e283b98`,
-run log SHA-256 `3dba83176f69ea8cf23f0ec61bfc443cbab17107d7e2fb20941e6bbcf33ccd2b`,
-steps SHA-256 `e6e0f0cc1c2418a84d398eeba5f587410cfdd7931d1f2854a78d864a2ad30097`.
-Первый запуск остановился до начала строк на несовпавшем fixture manifest;
-повтор использовал сохранённую fixture с совпадающими ключами, не печатая их.
-После cleanup Core/GDM/Leshy/DNS active, обе роли Stopped/undesired, route
-authority healthy, fixture namespaces/journals отсутствуют. Архивы
+Installed tracked `--phase role-config` побайтно подтвердил candidate Core,
+UI и build-info; завершился с RC=0 и 36 PASS. Повторно прошли строки 15–16,
+19–21, 26 и restart-сценарий строки 11. Дополнительный tracked AT-SPI шаг
+открыл ProfileDrawer на установленном UI, нажал доступную кнопку закрытия и
+проверил, что панель закрылась. На VM-пакете `dpkg --verify kikimora` чист;
+GDM/Core/Leshy/Leshy-DNS active, роли Stopped/undesired, default direct,
+route authority ready без ошибки; туннелей, policy rules, park rows,
+journals и fixture residue нет.
+
+Кнопка ProfileDrawer закрыла свой дефект: новый accessibility test был красным
+до QML-правки (`close` отсутствует), затем `ui-accessibility-test` прошёл
+15/15, а `ui-behavior-test` — 48/48. Evidence exact installed run:
+`/var/tmp/kikimora-365d638-profileclose-artifacts-2/`; VM log
+`/var/tmp/kikimora-365d638-role-config-profileclose2.log`, steps
+`role-config-steps.log` SHA-256
+`e5bb45e0d4aaacf0ae96a2a58d5335a60c44221f1e8d545976bbc9566c219244`, UI
+journey SHA-256 `ea0819bcc96aebb52f5524d1ab7c98473bcc05bbd87173f475e935f54739f6d9`,
+AT-SPI steps SHA-256
+`2c1abef859084eab038c4269f107144c7426d330ab42014c1989dd26deffed42`.
+Tracked VM harness SHA-256
+`ab4b818c018216733ecf3c36a392e18d95d3c904264b3e8fc92029e167cee82b`; installed
+driver logged `profile-drawer-close: ok=true`. Архивы
 `/var/tmp/kikimora-r8b-*` не тронуты.
 
-R8A в целом остаётся открытым: решения требуют сохранение внецелевой Ready-роли
-при возврате на default, доступная кнопка закрытия ProfileDrawer и поведение
-Disconnect для Recovering-роли с умершими peers. Кроме того, не изолирован
-park-row quarantine trigger, одна установка пакета ранее не прошла Leshy
-startup gate за 1m15s, а два известных control-теста остаются красными как до,
-так и после этого исправления. Строки 12–14, 17 и 18 ранее прошли на
-`ec1506c`; полный набор не пересчитан на текущем кандидате. R8A остаётся
-текущим этапом; порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R
-сохраняется, нативный C8R не начинать.
+R8A остаётся открытым. Роли вне целевого профиля остаются Ready при возврате
+на `default` — ожидаемое поведение ещё требует решения. DISCONNECT для
+Recovering-роли с умершими peers отказал; park-row quarantine trigger не
+изолирован; один Leshy startup gate ранее истёк на 1m15s; два control-теста
+`TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay` и
+`TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay` падают также на
+коде до этой работы. Строки 12–14, 17 и 18 в последний раз прошли на
+`ec1506c`, их нужно пересчитать на одном exact candidate вместе с оставшимися
+R8A gates. Порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R сохраняется;
+нативный C8R не начинать.
 
 Текущий этап — R8A, ветка `codex/kikimora-r8a-ubuntu-acceptance`. Порядок:
 R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R; нативный C8R не начинать.
@@ -206,6 +213,18 @@ restart scenario, have not started. Two tests,
 `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay`, fail both on
 the pre-edit commit and current code; their cause remains unknown. R8A remains
 the cursor; native C8R remains downstream of R8B -> R8C -> P1R2 -> X1R2.
+Latest R8A continuation (2026-12-14, branch `codex/kikimora-r8a-ubuntu-acceptance`,
+head `86301bf`): `ProfileDrawer` gained a named accessible close button in
+`365d638`, with a regression test and installed driver update. The Qt test was
+red before the QML change and green afterward: `ui-accessibility-test` 15/15,
+`ui-behavior-test` 48/48. Exact release source `365d638` (deb SHA-256
+`de706e59032fa5d75b800ab07a39627a5406acfd34c5698929f2a26c96f57c23`, pinned
+Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`) passed tracked
+`--phase role-config`, 36 PASS, including a supplemental AT-SPI open/close of
+ProfileDrawer on the installed Wayland UI. Rows 15-16, 19-21, 26 and row 11's
+restart scenario were green on this artifact. Rows 12-14, 17 and 18 still need
+reconciliation on an exact candidate; other open R8A findings remain in the
+current status above and the audit packet.
 Latest R8A continuation (2026-12-09): `CreateOpenConnectTunnel → ok` durably
 stages a managed role; Core promotes it at startup, so the prior harness's
 immediate-snapshot assertion was wrong. After Asa's review and fresh user
