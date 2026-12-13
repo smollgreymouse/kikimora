@@ -656,17 +656,15 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 		}
 		hasDrainReceipt := journalExists && journal.DrainReceipt != nil
 		hasHandoverJournal := journalExists && (journal.BypassHandover != nil || hasDrainReceipt)
-		matchingStopRequest := false
 		if journalExists && !hasHandoverJournal {
 			if err := m.validateStartupAllOffStopRequestJournal(ctx, journal, activationID, modeGeneration); err != nil {
 				return fmt.Errorf("all-off startup cannot resume the pending durable profile operation: %w", err)
 			}
-			matchingStopRequest = true
 			pendingStopJournalDir = journalDir
 			pendingStopJournalID = journal.ID
 			pendingStopRequestID = journal.StopRequest.ID
 		}
-		if !journalExists || matchingStopRequest {
+		if !journalExists {
 			if err := m.selectedRoutes.ensureStartupAllOffCheckpointInventory(ctx, managed, activationID, modeGeneration); err != nil {
 				return fmt.Errorf("establish the complete all-off route checkpoint inventory: %w", err)
 			}
@@ -816,6 +814,12 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 		}
 	}
 	if pendingStopJournalID != "" {
+		if err := m.rebindStartupAllOffCheckpointBlockers(
+			ctx, pendingStopJournalDir, pendingStopJournalID, pendingStopRequestID,
+			owner, activationID, modeGeneration, managed,
+		); err != nil {
+			return fmt.Errorf("bind restored checkpoint recovery to the proven all-off request: %w", err)
+		}
 		if err := m.completeStartupAllOffStopRequest(
 			ctx, pendingStopJournalDir, pendingStopJournalID, pendingStopRequestID,
 			managed, owner, activationID, modeGeneration,
@@ -849,6 +853,91 @@ func (m *Manager) CompleteStartupBypassDrain(ctx context.Context) error {
 	m.startupBypassDrainOwner = ""
 	m.bumpLocked()
 	m.mu.Unlock()
+	return nil
+}
+
+// rebindStartupAllOffCheckpointBlockers transfers only checkpoint-restore
+// blockers to the durable DisconnectAll that authorized and proved their
+// drain. The selected-route checkpoint and live kernel inventory have already
+// been checked before the Leshy reload; unrelated handover owners remain
+// blockers and prevent StopRequest completion.
+func (m *Manager) rebindStartupAllOffCheckpointBlockers(
+	ctx context.Context,
+	journalDir string,
+	journalID string,
+	stopRequestID string,
+	owner string,
+	activationID string,
+	modeGeneration uint64,
+	managedRoles []string,
+) error {
+	journal, exists, err := ReadProfileSwitchJournal(journalDir)
+	if err != nil {
+		return fmt.Errorf("re-read the pending all-off journal before rebinding checkpoint recovery: %w", err)
+	}
+	if !exists || journal.ID != journalID || journal.StopRequest == nil || journal.StopRequest.ID != stopRequestID ||
+		journal.BypassHandover != nil || journal.DrainReceipt != nil {
+		return fmt.Errorf("the pending all-off journal changed before checkpoint recovery could be rebound")
+	}
+	if err := m.validateStartupAllOffStopRequestJournal(ctx, journal, activationID, modeGeneration); err != nil {
+		return fmt.Errorf("the durable all-off request no longer authorizes checkpoint recovery: %w", err)
+	}
+	configuredOwner, err := config.ReadBypassModeStrict(m.bypassPath())
+	if err != nil || configuredOwner != owner {
+		return fmt.Errorf("the configured bypass owner changed before checkpoint recovery could be rebound")
+	}
+
+	managed := make(map[string]bool, len(managedRoles))
+	for _, role := range managedRoles {
+		managed[role] = true
+	}
+	const checkpointBlocker = "selected-route checkpoint has an unresolved bypass entry"
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.managedActivationID != activationID || m.modeGeneration != modeGeneration {
+		return fmt.Errorf("the managed activation changed before checkpoint recovery could be rebound")
+	}
+	request := m.pendingStopRequest
+	if request == nil || request.ID != stopRequestID || request.SwitchID != journalID ||
+		request.ActivationID != activationID || request.ModeGeneration != modeGeneration || request.Intent != "all_off" {
+		return fmt.Errorf("the in-memory StopRequest changed before checkpoint recovery could be rebound")
+	}
+	checkpointRoles := make(map[string]bool)
+	for key, reason := range m.bypassHandoverBlockers {
+		if reason != checkpointBlocker || key.ActivationID != activationID || !managed[key.SourceRole] {
+			return fmt.Errorf("an unrelated bypass handover blocker for role %q remains", key.SourceRole)
+		}
+		checkpointRoles[key.SourceRole] = true
+	}
+	for role := range m.bypassRecoveryOwners {
+		if !checkpointRoles[role] {
+			return fmt.Errorf("an unrelated bypass recovery owner for role %q remains", role)
+		}
+	}
+	if current := m.bypassTransition; current.Active {
+		if current.ActivationID != activationID ||
+			(current.OperationID != journalID &&
+				(!managed[current.From] || (current.To != owner && current.To != config.BypassDirect) || !checkpointRoles[current.From])) {
+			return fmt.Errorf("the active bypass transition is unrelated to restored checkpoint recovery")
+		}
+	}
+	for key := range m.bypassHandoverBlockers {
+		delete(m.bypassHandoverBlockers, key)
+	}
+	for role := range checkpointRoles {
+		delete(m.bypassRecoveryOwners, role)
+	}
+	if len(m.bypassRecoveryOwners) != 0 || len(m.bypassHandoverBlockers) != 0 {
+		return fmt.Errorf("bypass recovery ownership changed while checkpoint blockers were rebound")
+	}
+	if len(checkpointRoles) > 0 {
+		m.bypassTransition = bypassTransition{
+			Active: true, From: owner, To: config.BypassDirect,
+			OperationID: journalID, ActivationID: activationID,
+		}
+		m.bumpLocked()
+	}
 	return nil
 }
 

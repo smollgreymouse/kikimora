@@ -371,6 +371,136 @@ func TestCompleteStartupAllOffStopRequestProvesLinkedRoleUpdateBeforeRemovingJou
 	}
 }
 
+func TestCompleteStartupBypassDrainFlushesRestoredCheckpointForPendingStop(t *testing.T) {
+	manager, fake := allOffStartupManager(t)
+	stateDir, handover, prefix := prepareAllOffHandoverJournal(t, manager, fake, "", false)
+	journal, exists, err := ReadProfileSwitchJournal(stateDir)
+	if err != nil || !exists {
+		t.Fatalf("read all-off fixture journal: exists=%v err=%v", exists, err)
+	}
+	stopID, err := NewProfileSwitchID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal.Schema = ProfileSwitchJournalSchema
+	journal.Phase = ProfileSwitchBypassInProgress
+	journal.Operation = ProfileSwitchOperation
+	journal.Intent = ProfileSwitchIntentDisconnectAll
+	journal.FromProfile, journal.ToProfile = "default", "default"
+	journal.FromDefault, journal.ToDefault = "one", config.BypassDirect
+	journal.ConfiguredDefault = "one"
+	journal.PreviousDesired = profileSwitchTestDesired("default", map[string]bool{"one": true, "two": true})
+	journal.TargetDesired = profileSwitchTestDesired("default", map[string]bool{"one": false, "two": false})
+	journal.StopRequest = &ProfileSwitchStopRequest{
+		ID: stopID, SwitchID: journal.ID, ActivationID: startupHandoverActivation,
+		ModeGeneration: 1, Intent: "all_off",
+	}
+	journal.BypassHandover = nil
+	journal.DrainReceipt = nil
+	journal.CheckpointCleanup = nil
+	if err := WriteProfileSwitchJournal(stateDir, journal); err != nil {
+		t.Fatalf("write pending DisconnectAll without a handover journal: %v", err)
+	}
+	if err := manager.desiredStore.Save(context.Background(), journal.TargetDesired); err != nil {
+		t.Fatalf("persist all-off target for pending StopRequest: %v", err)
+	}
+
+	entry := handover.Entries[0]
+	manager.mu.Lock()
+	iface := manager.roles["one"].cfg.Interface
+	manager.mu.Unlock()
+	owned := entry.SourceIdentity
+	park := entry.ExpectedPark
+	checkpointEntry := routing.SelectedRoute{
+		Role: "one", Zone: config.BypassList, Prefix: prefix, Source: routing.SelectedDNS,
+		ToadGeneration: 17, RouteGeneration: 2, Interface: iface,
+		Desired: owned, Owned: &owned, State: routing.SelectedActive,
+		Park: &routing.SelectedPark{State: routing.SelectedParkActive, Desired: park, Owned: &park},
+	}
+	roleDir, ok := manager.selectedRoutes.stateDir("one")
+	if !ok || roleDir == "" {
+		t.Fatal("fixture role has no selected-route checkpoint directory")
+	}
+	if err := os.MkdirAll(roleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := routing.SelectedRoutesCheckpoint{
+		Schema: 2, Role: "one", RouteGeneration: 2, Entries: []routing.SelectedRoute{checkpointEntry},
+		ActivationID: startupHandoverActivation, ModeGeneration: 1,
+		Platform: routing.RuntimeCheckpointPlatform(),
+	}
+	if err := routing.WriteSelectedRoutesCheckpoint(filepath.Join(roleDir, "selected-routes.json"), checkpoint); err != nil {
+		t.Fatalf("write pre-existing bypass ownership checkpoint: %v", err)
+	}
+	fake.mu.Lock()
+	fake.rows[prefix.String()] = []routing.SelectedKernelRow{{
+		Kind: routing.SelectedKernelPark, Park: park, Description: "exact checkpoint-owned park",
+	}}
+	fake.mu.Unlock()
+	restoreAllOffHandoverState(t, manager, stateDir)
+	manager.mu.Lock()
+	request := *journal.StopRequest
+	manager.pendingStopRequest = &request
+	manager.disconnectAllPending = true
+	manager.managedActivationID = startupHandoverActivation
+	manager.modeGeneration = 1
+	manager.recoveryDriver = NewRecoveryDriver(manager, RecoveryServices{})
+	manager.mu.Unlock()
+	if got := manager.selectedRoutes.RegistrySnapshot("one"); len(got) != 1 || got[0].Prefix != prefix {
+		t.Fatalf("startup did not restore the checkpoint-owned bypass entry: %#v", got)
+	}
+
+	if err := manager.CompleteStartupBypassDrain(context.Background()); err != nil {
+		t.Fatalf("drain the exact restored bypass checkpoint under DisconnectAll: %v", err)
+	}
+	if got := manager.selectedRoutes.RegistrySnapshot("one"); len(got) != 0 {
+		t.Fatalf("checkpoint-owned bypass entry survived all-off startup: %#v", got)
+	}
+	rows, err := fake.SnapshotSelectedRoutes(context.Background())
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("exact selected park survived all-off startup: rows=%#v err=%v", rows, err)
+	}
+	clean, err := routing.ReadSelectedRoutesCheckpoint(filepath.Join(roleDir, "selected-routes.json"))
+	if err != nil || len(clean.Entries) != 0 {
+		t.Fatalf("all-off startup did not persist an empty checkpoint: entries=%#v err=%v", clean.Entries, err)
+	}
+	if _, exists, err := ReadProfileSwitchJournal(stateDir); err != nil || exists {
+		t.Fatalf("completed pending StopRequest journal remains: exists=%v err=%v", exists, err)
+	}
+}
+
+func TestRebindStartupAllOffCheckpointBlockersKeepsUnrelatedRecoveryBlocker(t *testing.T) {
+	manager, stateDir, journal := prepareAllOffStopRequestFinalizer(t)
+	key := bypassHandoverBlockerKey{
+		SourceRole: "one", OperationID: strings.Repeat("c", 32), ActivationID: startupHandoverActivation,
+	}
+	manager.mu.Lock()
+	if manager.bypassRecoveryOwners == nil {
+		manager.bypassRecoveryOwners = make(map[string]bool)
+	}
+	if manager.bypassHandoverBlockers == nil {
+		manager.bypassHandoverBlockers = make(map[bypassHandoverBlockerKey]string)
+	}
+	manager.bypassRecoveryOwners["one"] = true
+	manager.bypassHandoverBlockers[key] = "durable handover journal is incomplete"
+	manager.mu.Unlock()
+
+	err := manager.rebindStartupAllOffCheckpointBlockers(
+		context.Background(), stateDir, journal.ID, journal.StopRequest.ID,
+		"one", startupHandoverActivation, 1, []string{"one", "two"},
+	)
+	if err == nil {
+		t.Fatal("an unrelated handover blocker was rebound to DisconnectAll")
+	}
+	manager.mu.Lock()
+	ownerPending := manager.bypassRecoveryOwners["one"]
+	blocker, blockerPending := manager.bypassHandoverBlockers[key]
+	manager.mu.Unlock()
+	if !ownerPending || !blockerPending || blocker != "durable handover journal is incomplete" {
+		t.Fatalf("the unrelated handover blocker was changed: owner=%t pending=%t reason=%q", ownerPending, blockerPending, blocker)
+	}
+}
+
 func TestValidateStartupDesiredPolicyAllOffKeepsOwnerDormant(t *testing.T) {
 	manager, _ := allOffStartupManager(t)
 	// Every configured role desired=false: explicit all-off. The configured
