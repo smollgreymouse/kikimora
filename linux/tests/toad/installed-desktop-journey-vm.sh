@@ -139,9 +139,15 @@ POLKIT_RULE="/etc/polkit-1/rules.d/49-kikimora-installed-journey.rules"
 USER_AUTOSTART="/home/$JOURNEY_USER/.config/autostart/kikimora.desktop"
 JOURNEY_LAUNCHER="/home/$JOURNEY_USER/.config/autostart/kikimora-journey-launch.desktop"
 # shellcheck disable=SC2317,SC2329  # reached through the EXIT trap, never directly.
+PROFILES_RELOAD_PROBE_PID=""
 cleanup() {
     rm -f "$POLKIT_RULE" 2>/dev/null || true
     rm -f "$JOURNEY_LAUNCHER" 2>/dev/null || true
+    if [[ -n "${PROFILES_RELOAD_PROBE_PID:-}" ]]; then
+        kill "$PROFILES_RELOAD_PROBE_PID" 2>/dev/null || true
+        wait "$PROFILES_RELOAD_PROBE_PID" 2>/dev/null || true
+        PROFILES_RELOAD_PROBE_PID=""
+    fi
     if [[ -n "${YDOTOOLD_PID:-}" ]]; then
         kill "$YDOTOOLD_PID" 2>/dev/null || true
         wait "$YDOTOOLD_PID" 2>/dev/null || true
@@ -245,6 +251,38 @@ profiles_wait_role() {
     done
     printf '    %s: %s\n' "$what" "$value" | tee -a "$PROFILES_STEPS_LOG"
     [[ "$value" != "None" && "$value" != "False" ]] || fail "profiles: $what was not reached (last: $value)"
+}
+
+profiles_probe_after_generation() {
+    # A newly replaced WireGuard process has not completed a handshake until
+    # traffic is emitted through its interface. Start the marker probe only
+    # after Core publishes a generation newer than the one being replaced;
+    # this avoids both probing the old TUN and waiting for Ready before sending
+    # the packet that establishes the replacement tunnel.
+    local role="$1" old_generation="$2" dest="$3" port="$4" marker="$5"
+    local generation="0" response=""
+    for _ in $(seq 1 120); do
+        generation="$(kk status --json 2>/dev/null | jq -r --arg role "$role" \
+            '.roles[] | select(.id == $role) | .generation // 0' 2>/dev/null || echo 0)"
+        if [[ "$generation" =~ ^[0-9]+$ ]] && (( generation > old_generation )); then
+            printf 'new_generation=%s; sending marker traffic\n' "$generation"
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "$generation" =~ ^[0-9]+$ ]] && (( generation > old_generation )) \
+        || { echo "replacement generation was not observed"; return 1; }
+    for _ in $(seq 1 24); do
+        response="$(curl -s -m 1 --interface "kk-$role" "http://$dest:$port/" 2>/dev/null || true)"
+        if [[ "$response" == "$marker" ]]; then
+            printf 'PASS marker=%s generation=%s\n' "$marker" "$generation"
+            return 0
+        fi
+        sleep 0.2
+    done
+    printf 'FAIL marker=%s generation=%s last_response=%s\n' "$marker" "$generation" \
+        "${response:-<none>}"
+    return 1
 }
 
 profiles_row() { printf '\nROW %s\n' "$1" | tee -a "$PROFILES_STEPS_LOG"; }
@@ -851,7 +889,14 @@ run_role_config_recovery_journey() {
     [[ -n "$old_display" && -n "$old_endpoint" && "$old_generation" != 0 ]] \
         || fail "role-config: role A has no endpoint/display/generation baseline"
     PROFILES_ROLE_DISPLAY="role-a safe reload $(date +%s)"
+    : >"$ARTIFACT_DIR/role-config-marker-probe.log"
+    profiles_probe_after_generation "$PROFILES_ROLE" "$old_generation" "$dest" "$port" "$marker_a" \
+        >>"$ARTIFACT_DIR/role-config-marker-probe.log" 2>&1 &
+    PROFILES_RELOAD_PROBE_PID=$!
     profiles_ui_step "role-config:$PROFILES_ROLE:display:$PROFILES_ROLE_DISPLAY"
+    wait "$PROFILES_RELOAD_PROBE_PID" || fail "role-config: replacement tunnel did not carry its fixture marker"
+    PROFILES_RELOAD_PROBE_PID=""
+    profiles_note "replacement generation carried the fixture marker while the UI awaited Ready"
     profiles_wait_role "$PROFILES_ROLE" "(r[\"state\"], r.get(\"generation\"), (r.get(\"configured\") or {}).get(\"display_name\")) if r[\"state\"] == \"Ready\" and r.get(\"generation\", 0) > $old_generation and (r.get(\"configured\") or {}).get(\"display_name\") == \"$PROFILES_ROLE_DISPLAY\" else None" 90 "replacement generation with edited display and Ready state"
     new_generation="$(profiles_field "$PROFILES_ROLE" 'r.get("generation", 0)')"
     profiles_check "safe reload advances the role process generation" test "$new_generation" -gt "$old_generation"
