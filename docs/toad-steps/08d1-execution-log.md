@@ -13090,3 +13090,43 @@ Ubuntu production readiness remain open.
   VM red прошёл выбор default и дошёл до Apply строки 15, затем harness не
   подтвердил новую Ready-генерацию за 90 секунд; py_compile и bash -n прошли.
   Итоговый установленный acceptance пока не зелёный.
+
+## R8A: recovery fresh all-off StopRequest на Ubuntu — 2026-12-13
+
+- `8272597` восстанавливает связанный interrupted role update после durable
+  DisconnectAll. Красный/зелёный unit-прогон подтвердил перевод StopRequest
+  из Prepared в BypassInProgress и доказанное завершение связанного
+  role-update journal. Первый установленный старт затем выявил следующий
+  дефект: старый role checkpoint содержал точный synthetic bypass park, а
+  ранний all-off inventory gate отказывал до безопасного `FlushBypassOwner`.
+- В `65ee762` ранний запрет заменён на drain в рамках валидированного
+  all-off StopRequest. Новый тест `TestCompleteStartupBypassDrainFlushesRestoredCheckpointForPendingStop`
+  на Ubuntu сначала красный с `checkpoint still has synthetic bypass ownership`
+  для точной checkpoint-owned записи, после фикса focused recovery-набор
+  зелёный. Первый release-кандидат 65ee762 собран штатным
+  `packaging/linux/build-release.sh` с pinned Leshy `b87fea8d` и установлен
+  как 1.5.0; deb SHA-256
+  `c6b3f2a2315477fd7b6b4eddc147a95ac1bbac262354c34cfda678b0db16959b`, build
+  metadata source SHA `65ee7629291af96cf281951c366b42f3b0011110`, установленный
+  UI SHA-256 `ee17fe8b3fe9e991056a5b792cdc2e6effb86a5285fc9491ba2342e4e6ed9b8d`.
+- Красный запуск точного установленного кандидата 65ee762 прошёл route/park
+  drain, но startup permit отказал: `the matching pending StopRequest still
+  has a live bypass handover`. Причина — restore-derived checkpoint blocker
+  и его переход оставались активными между proof пустого route/checkpoint
+  inventory и reload. `3a731c8` очищает только blockers восстановления
+  checkpoint текущей managed activation после route proof и до reload;
+  unrelated handover blockers и переходы по-прежнему дают отказ. Добавлен
+  тест `TestClearStartupAllOffCheckpointBlockersKeepsUnrelatedRecoveryBlocker`.
+- На ВМ для дерева с этим изменением: focused recovery-набор прошёл;
+  `go vet -p=1 ./...` завершился RC=0; `go test -p=1 -count=1 ./...`
+  завершился RC=1 только на двух ранее известных тестах
+  `TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay` и
+  `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay`; остальные
+  пакеты прошли.
+- `3a731c8` отправлен в origin. Он ещё не собран/установлен: повторный
+  installed red/green и tracked `--phase role-config` ожидают нового exact
+  кандидата. На VM GDM active, Core остановлен после red; Leshy и DNS
+  inactive. `/` — 25 GiB, свободно около 6.2 GiB. Архивы
+  `/var/tmp/kikimora-r8b-*` и durable журналы не удалялись и вручную не
+  редактировались. R8A rows 15-16, 19-21, 26 и restart row 11 остаются
+  открытыми.

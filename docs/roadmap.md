@@ -4,48 +4,48 @@ Status: **MASTER EXECUTION ROADMAP / START HERE**
 
 ## R8A current status — 2026-12-13
 
-Текущий этап — R8A, ветка codex/kikimora-r8a-ubuntu-acceptance, HEAD 758cbba.
-Порядок остаётся R8A -> R8B -> R8C -> P1R2 -> X1R2 -> native C8R; нативный
-C8R не начинать. Реализация и проверки коммитов c385e2d, 15180cf, 8992f6d,
-1ddd44d, 018ae88, e60f964, ec1506c и fd59b09 записаны в execution log.
-Кандидат ec1506c прошёл tracked profiles phase на Ubuntu .51: HARNESS_RC=0,
-45 PASS; строки 12-14, 17 и 18 пройдены.
+Текущий этап — R8A, ветка codex/kikimora-r8a-ubuntu-acceptance, HEAD
+3a731c85369ef71da7949f17fe3ce50a6014b654. Порядок: R8A -> R8B -> R8C ->
+P1R2 -> X1R2 -> native C8R; нативный C8R не начинать. Выполненные
+профильные коммиты и проверки перечислены в execution log. Кандидат ec1506c
+прошёл tracked profiles phase на Ubuntu .51: HARNESS_RC=0, 45 PASS; строки
+12-14, 17 и 18 пройдены.
 
 Review от 2026-12-09 классифицировал продвижение live staged-import при
-старте Core как принятый контракт, а не дефект продукта.
+старте Core как рассмотренный контракт, а не дефект продукта.
 
-Коммиты драйвера 763aa74 и 758cbba устраняют ошибки выбора пункта default-
-комбо: AT-SPI получает корень приложения, затем поиск использует актуальное
-display name. Красный installed --phase role-config на кандидате 758cbba
-(deb SHA-256 7bfaf94e8e41e624e708f53a5d803abe04fb9dcbfb9c39a6016e524d7abaa2ab,
-source SHA 758cbbabf50f01b2163de14f446562f042ec9630) дошёл до строки 15.
-UI-driver сообщил Apply success по новому configured display и Ready, но
-harness не увидел подтверждённую новую готовую генерацию за 90 секунд.
-Driver пока не требует смены поколения и мог подтвердить промежуточный
-снимок. После teardown fixture журнал роли остался rollback_unproven;
-готовность старого endpoint не доказана. Строки 15-16 не зелёные.
+Для fresh all-off StopRequest добавлены recovery fixes `8272597` и
+`3a731c8`: восстановленный checkpoint-owned bypass entry/park разрешено
+дренировать только после проверки durable all-off запроса; его startup
+blocker снимается только после доказательства пустых routes/checkpoints и
+перед выдачей Leshy reload permit. Посторонний bypass blocker по-прежнему
+останавливает recovery. Focused recovery-тесты и `go vet ./...` прошли на
+Ubuntu .51. `go test ./...` оставил только два ранее известные отказа:
+`TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay` и
+`TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay`.
 
-VDI VirtualBox имеет 26 052 MiB; ext4 / — 25 GiB, занято 17 GiB, свободно
-7,4 GiB. GDM, Core, Leshy и kikimora-leshy-dns работают. Роли Recovering;
-role-config-update a88a7e52… остаётся rollback_unproven. Вызов продуктового
-kikimora-core disconnect-all завершился RC=1: возник all-off stop-журнал
-ab5122fc… в фазе prepared, но handover от owner role-a не доказан. Durable
-desired.json all-off, прежние TUN/маршруты ещё присутствуют. Журналы,
-конфиги и kernel-маршруты вручную не менялись.
+Красный installed-кандидат 65ee762 (deb SHA-256
+c6b3f2a2315477fd7b6b4eddc147a95ac1bbac262354c34cfda678b0db16959b, pinned
+Leshy `b87fea8d`, UI SHA-256 `ee17fe8b…`) прошёл удаление старого
+checkpoint-owned route/park, затем отказал на проверке startup all-off
+reload permit: оставался восстановленный bypass transition. Исправление
+3a731c8 переносит снятие только checkpoint-derived blockers на время после
+route/checkpoint proof и до Leshy reload. Новый exact-head кандидат ещё не
+собран; установленная приёмка строк 15-16, 19-21, 26 и restart-сценария
+строки 11 не объявляется зелёной.
 
-Открыто: строки 15-16; 19-21, 26 и сценарий рестарта строки 11; безопасная
-обработка fresh DisconnectAll stop-запроса, связанного с незавершённым
-обновлением роли; внецелевые роли остаются Ready после переключения профиля;
-нет доступной кнопки закрытия ProfileDrawer; первый запуск Core задержался
-на Leshy startup gate 1m15s; DISCONNECT не проходит для Recovering с
-умершими пирами; park-row quarantine trigger не изолирован. Тесты
-TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay и
-TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay падают и до,
-и после предыдущих правок; причина неизвестна.
+VM доступна через `scripts/lab/vm.py` на `192.168.1.51`. VDI расширен на 5
+GiB: ext4 `/` — 25 GiB, занято около 18 GiB, свободно около 6.2 GiB. GDM
+активен; Core остановлен после красного старта кандидата 65ee762, Leshy и
+Leshy-DNS неактивны. Архивы `/var/tmp/kikimora-r8b-*` и журналы приложения
+не удалялись и вручную не правились.
 
-Не удалять архивы /var/tmp/kikimora-r8b-* и не менять reviewed staged-import
-contract. После R8A продолжить R8B -> R8C -> P1R2 -> X1R2; native C8R оставить
-последующим этапом.
+Открыты строки 15-16; 19-21, 26 и restart-сценарий строки 11; внецелевые
+роли остаются Ready после переключения профиля; у ProfileDrawer нет
+доступной кнопки закрытия; первый запуск Core задерживался на Leshy startup
+gate 1m15s; DISCONNECT отказывает на Recovering с умершими пирами; park-row
+quarantine trigger не изолирован. После R8A продолжить R8B -> R8C -> P1R2 ->
+X1R2; native C8R оставить последующим этапом.
 
 ### Historical status before VM recovery
 
