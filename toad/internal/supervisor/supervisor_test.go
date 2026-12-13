@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -12,6 +13,27 @@ import (
 type stubbornProcess struct {
 	killed chan struct{}
 	waits  int32
+}
+
+type exitedProcess struct{ done chan struct{} }
+
+func (p *exitedProcess) PID() int               { return 44 }
+func (p *exitedProcess) Wait() error            { <-p.done; return nil }
+func (p *exitedProcess) Signal(os.Signal) error { return syscall.ESRCH }
+func (p *exitedProcess) Kill() error            { return syscall.ESRCH }
+
+func TestStopAcceptsESRCHOnlyAfterWaitProof(t *testing.T) {
+	launcher := ExecLauncher{FinalGrace: 30 * time.Millisecond}
+	completed := &exitedProcess{done: make(chan struct{})}
+	close(completed.done)
+	if err := launcher.Stop(context.Background(), completed); err != nil {
+		t.Fatalf("already reaped process: %v", err)
+	}
+	unproved := &exitedProcess{done: make(chan struct{})}
+	defer close(unproved.done)
+	if err := launcher.Stop(context.Background(), unproved); err == nil {
+		t.Fatal("ESRCH without Wait proof must not be accepted")
+	}
 }
 
 func (p *stubbornProcess) PID() int { return 42 }

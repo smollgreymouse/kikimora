@@ -73,6 +73,13 @@ func (l ExecLauncher) Stop(ctx context.Context, p Process) error {
 		}
 		killErr := p.Kill()
 		if killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+			// Linux process-group signals can return ESRCH after the control
+			// Stop command already made the child exit. ESRCH alone is not
+			// proof of teardown: accept it only after this process's Wait
+			// completes within the bounded final grace period.
+			if errors.Is(killErr, syscall.ESRCH) && wait(final) {
+				return nil
+			}
 			return fmt.Errorf("interrupt process %d: %v; kill fallback: %w", p.PID(), err, killErr)
 		}
 		if errors.Is(killErr, os.ErrProcessDone) || wait(final) {
