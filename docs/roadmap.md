@@ -18,6 +18,8 @@ R8A is closed. Next execute R8B, then R8C -> P1R2 -> X1R2. Native C8R remains do
 
 R8B first exact-source matrix passed on `1cdbe83`: `mode-transition-crash-vm.sh` returned `RC=0`, `PASS=27 FAIL=0` across nine enable and nine disable crash boundaries plus eight negative cases. The final route/rule baseline was unchanged; Core, Leshy, Leshy-DNS and GDM were active, route authority was ready, and the mode journal was absent after cleanup. Log SHA-256 `765a60d8812783a5a301a956454ebfa203176fdbf8a423d7193e0ef7cbe9e5fe`; tagged Core SHA-256 `6ed9bcc1ac76ae2c339254ea75d2a67225d63e36b62efdedab68bf3bd0b02738`; harness SHA-256 `bb1f7adc299c46ee644b3234253e9575d56bad5a280c20c414306cc4ea149c2b`. R8B remains open for its remaining exact-source matrices and live-provider acceptance.
 
+R8B exact-source dual-profile D1–D18 прошёл на commit `87a6d268658a965b49f8cdb88f51f34a98e1b555`: `RC=0`, все D1–D18 PASS, включая обе ветки D16 и synthetic bypass в D18. До исправления красный прогон на `1cdbe83` прошёл D1–D5 и отказал на D6: explicit test reload использовал fixture Leshy из `/run`, а код сверял его с systemd `leshy.service` из `/etc`; API и rollback оба сообщили `service identity does not match the generated configuration`. В `87a6d26` fixture reload без systemd observer оставлен под закрытым transition fence, а production путь без custom hook сохраняет строгую service identity проверку. Regression и exact-source D1–D18 green; подробности в audit §0.20 и execution log. R8B остаётся открытым для остальных route/recovery/reboot/start-limit и real-provider gates.
+
 Предыдущий статус exact `1174a10`:
 
 ## Предыдущий статус — exact `1174a10`: rows 7–16,18 green; row 17 red; stale-snapshot fix ещё не установлен — 2026-12-14
