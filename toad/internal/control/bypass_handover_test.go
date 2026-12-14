@@ -994,3 +994,44 @@ func TestBypassHandoverRepairsPartialSourceWithdraw(t *testing.T) {
 		t.Fatalf("repaired handover remains pending: owners=%d fence=%v blockers=%d", pending, fenced, blockers)
 	}
 }
+
+func TestBypassHandoverToRoleDefersExactSourceAudit(t *testing.T) {
+	manager, _ := managedBypassManager(t)
+	connectBypassRoles(t, manager, "one", "two")
+	if err := manager.SetBypassMode("one"); err != nil {
+		t.Fatalf("SetBypassMode(one): %v", err)
+	}
+	intent := LeshyRouteIntent{Zone: config.BypassList, Prefix: "203.0.113.198/32", Source: LeshyRouteDNS}
+	if _, err := manager.selectedRoutes.Ensure(context.Background(), intent); err != nil {
+		t.Fatalf("Ensure source bypass prefix: %v", err)
+	}
+
+	record, ok := manager.selectedRoutes.registryEntry("one", netip.MustParsePrefix(intent.Prefix))
+	if !ok {
+		t.Fatal("source bypass record is missing")
+	}
+	intents, err := manager.selectedRoutes.PrepareBypassHandover(context.Background(), "one", "two")
+	if err != nil {
+		t.Fatalf("PrepareBypassHandover: %v", err)
+	}
+	manager.mu.Lock()
+	manager.beginBypassTransitionLocked("one", "two")
+	manager.mu.Unlock()
+	if _, _, err := manager.selectedRoutes.BeginBypassHandoverJournal("one", "two", intents); err != nil {
+		t.Fatalf("BeginBypassHandoverJournal: %v", err)
+	}
+
+	deferred, err := manager.selectedRoutes.bypassHandoverAuditDeferred("one", *record)
+	if err != nil {
+		t.Fatalf("bypassHandoverAuditDeferred: %v", err)
+	}
+	if !deferred {
+		t.Fatal("the exact source record was not deferred during its role-to-role handover")
+	}
+
+	changed := *record
+	changed.Desired.Metric++
+	if deferred, err := manager.selectedRoutes.bypassHandoverAuditDeferred("one", changed); err == nil || deferred {
+		t.Fatalf("a source record with a changed identity was deferred: deferred=%v err=%v", deferred, err)
+	}
+}

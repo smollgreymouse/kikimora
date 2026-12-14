@@ -1868,14 +1868,18 @@ func (m *SelectedRouteManager) bypassHandoverAuditDeferred(role string, record r
 	handover := journal.BypassHandover
 	directSource := handover.TargetKind == routing.HandoverTargetDirect &&
 		handover.SourceRole == role && handover.TargetRole == ""
-	if !directSource && handover.TargetRole != role {
+	roleSource := handover.SourceRole == role && handover.TargetRole != "" &&
+		!handover.TargetKind.IsSourceOnly()
+	sourceRecord := directSource || roleSource
+	targetRecord := handover.TargetRole == role
+	if !sourceRecord && !targetRecord {
 		return false, nil
 	}
 	for _, entry := range handover.Entries {
 		if entry.Prefix != record.Prefix {
 			continue
 		}
-		if directSource {
+		if sourceRecord {
 			if record.Source != entry.Source || record.Desired != entry.SourceIdentity ||
 				(record.Owned != nil && *record.Owned != entry.SourceIdentity) {
 				return false, fmt.Errorf("source bypass record %s does not match the durable handover identity", record.Prefix)
@@ -1898,6 +1902,11 @@ func (m *SelectedRouteManager) bypassHandoverAuditDeferred(role string, record r
 			transition.OperationID == journal.ID && transition.ActivationID == handover.ActivationID
 		if directSource {
 			transitionMatches = transitionMatches && transition.To == config.BypassDirect
+		} else if roleSource {
+			// The target activation fences the durable handover. While its
+			// transition is active, the source record is owned by this journal
+			// even before the target becomes the published bypass owner.
+			transitionMatches = transitionMatches && transition.To == handover.TargetRole
 		} else {
 			transitionMatches = transitionMatches && transition.To == handover.TargetRole &&
 				available && currentOwner == role
@@ -1905,7 +1914,11 @@ func (m *SelectedRouteManager) bypassHandoverAuditDeferred(role string, record r
 		if !transitionMatches {
 			return false, fmt.Errorf("durable bypass handover %s does not match the active owner transition", journal.ID)
 		}
-		fence, ok := m.activationFenceFor(role)
+		fenceRole := handover.TargetRole
+		if directSource {
+			fenceRole = handover.SourceRole
+		}
+		fence, ok := m.activationFenceFor(fenceRole)
 		if !ok || fence.ActivationID != handover.ActivationID || fence.ModeGeneration != handover.ModeGeneration {
 			return false, fmt.Errorf("durable bypass handover %s has a stale role activation", journal.ID)
 		}

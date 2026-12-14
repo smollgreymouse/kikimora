@@ -2,7 +2,13 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — exact candidate 6ca1ebc, profiles red на строке 14 — 2026-12-14
+## R8A current status — исправление source handover; installed retest pending — 2026-12-14
+
+На исходниках поверх `6ca1ebc2ade1c57572ff4e30bca3bdf8c611611f` устранён ещё один путь к ложному integrity quarantine: exact source bypass record во время handover между двумя managed roles теперь остаётся под durable handover journal до fresh route proof. Regression была красной до изменения и зелёной после; полный `internal/control`, `go test -p=1 -count=1 ./...` и `go vet ./...` на Ubuntu `.51` прошли. Точные log SHA-256 добавлены в execution log и audit.
+
+Исправление пока не собрано и не установлено. Установленным остаётся candidate `6ca1ebc`, для которого tracked `--phase profiles` остановился на строке 14 с DNS SERVFAIL; причина того controller deny ещё не установлена. Нельзя считать строки 12–14, 17–18 или другие installed gates пройденными новым source-тестом. Следующий шаг — коммит/пуш, штатная сборка exact release из нового HEAD, затем tracked `profiles` и `role-config` на ВМ. Порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 сохраняется; native C8R не начинать.
+
+## Предыдущий статус — exact candidate 6ca1ebc, profiles red на строке 14 — 2026-12-14
 
 Кандидат source `6ca1ebc2ade1c57572ff4e30bca3bdf8c611611f` собран с pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`, штатный release contract прошёл, exact deb (`4b54aed90b254484a4b16bf8d3b9a35e955a2dbe4b221eedbb6339df5536fe16`) установлен и проверен на Ubuntu `.51`. Tracked `--phase profiles` прошёл rows 7–13; row 14 завершился `RC=1` после switch в `profile-b`: role-b наблюдалась Ready, marker `peer-B` прошёл, но Leshy DNS A для `example.com` получил controller deny для `8.47.69.0/32` и `8.6.112.0/32` (`role-b generation 0 refused`). Строки 15–16, 17–21, 26 и restart row 11 на этом кандидате не начаты.
 
