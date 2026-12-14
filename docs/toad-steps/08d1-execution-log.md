@@ -13448,4 +13448,32 @@ Ubuntu production readiness remain open.
   bypass DNS route, выключить fixture peers, подтвердить `Recovering` и
   сохранённый route ownership, вызвать DISCONNECT через installed UI, затем
   проверить direct/Stopped/clean routes и восстановить fixture для строк
-  19–21/26. `bash -n` на Ubuntu и exact installed phase ещё не запускались.
+  19–21/26. На тот момент `bash -n` и exact installed phase ещё не запускались;
+  последующая попытка и её результат записаны ниже.
+
+## R8A — диагностика ожидания Recovering-owner — 2026-12-14
+
+- Первый exact installed `--phase role-config` source 3849 побайтно подтвердил
+  candidate Core/UI/build-info и прошёл строки 15–16. Он остановился с
+  `HARNESS_RC=1` в supplemental шаге: после остановки fixture harness ждал
+  `Recovering`, снятую публикацию и активное selected-route ownership 60 s,
+  но за отведённое время это состояние не наступило. Log
+  `/var/tmp/kikimora-r8a-3849b38-role-config.log`, SHA-256
+  `95074e2b9987617fc4171037257e66023334e7aa33c2738be2dd62bcd7194d46`; steps
+  `/var/tmp/kikimora-r8a-3849b38-role-config-artifacts/role-config-steps.log`,
+  SHA-256 `1bcdf179e03059204e1e0b1ab349c9f13142b591073182bcf37e476d5c58e629`.
+- После завершения harness без изменения состояния вручную read-only запрос
+  `kk status --json` подтвердил role-a `Recovering`, desired=true,
+  `publication.published=false`, 15 активных selected routes и
+  `route_authority_ready=true`. Код `toad/internal/backend/awg2/health.go`
+  задаёт `recentHandshakeWindow=180*time.Second` по REJECT_AFTER_TIME. Поэтому
+  красный результат выявил слишком короткое окно harness, а не опроверг
+  требуемое состояние продукта.
+- Harness сохранил прежний строгий предикат, а ожидание увеличено с 60 до
+  210 s с комментарием о 180-секундном протокольном окне. Обновлённый файл
+  загружен через `scripts/lab/vm.py put`; `bash -n` прошёл на Ubuntu. SHA-256
+  harness `b1b6a066f6a364ba3a1bbec462256717d4c5cc76a494d8986d7d2f365714bdb0`.
+  `git diff --check` выполнен до commit. Следом нужен новый exact installed
+  `--phase role-config`; Recovering-owner action, строки
+  19–21, 26 и restart row 11 пока открыты. Archive `/var/tmp/kikimora-r8b-*`
+  не удалялись.

@@ -5,23 +5,13 @@ Status: **MASTER EXECUTION ROADMAP / START HERE**
 ## R8A current status — exact candidate 3849 установлен; Recovering-owner installed acceptance pending — 2026-12-14
 
 Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, статус обновлён от
-`cacb4a1`.
-UI исправление и regression вошли в exact release source `365d638`;
-supplemental installed-desktop шаг вошёл в `86301bf`. Кандидат 1.5.0 собран
-штатным `packaging/linux/build-release.sh` с pinned Leshy
-`b87fea8d0145f9c5261b9854f8af2ac659fc0695`: deb SHA-256
-`de706e59032fa5d75b800ab07a39627a5406acfd34c5698929f2a26c96f57c23`, Core
-`aa27ee84960c69f7c657603d54ab4c7521abad23a48ce0631fffd53cd1e4efe1`, UI
-`f0c84f7fd9f6762ce68e264e184dcd6855bea494f12d84d1b63f845fe0044d8c`.
+`ce914d8`.
 
-Installed tracked `--phase role-config` побайтно подтвердил candidate Core,
-UI и build-info; завершился с RC=0 и 36 PASS. Повторно прошли строки 15–16,
-19–21, 26 и restart-сценарий строки 11. Дополнительный tracked AT-SPI шаг
-открыл ProfileDrawer на установленном UI, нажал доступную кнопку закрытия и
-проверил, что панель закрылась. На VM-пакете `dpkg --verify kikimora` чист;
-GDM/Core/Leshy/Leshy-DNS active, роли Stopped/undesired, default direct,
-route authority ready без ошибки; туннелей, policy rules, park rows,
-journals и fixture residue нет.
+Предыдущий exact candidate из source `365d638` (supplemental harness `86301bf`)
+прошёл tracked `--phase role-config`: 36 PASS, включая строки 15–16, 19–21,
+26 и restart-сценарий строки 11. Дополнительный tracked AT-SPI шаг проверил
+доступную кнопку закрытия ProfileDrawer. Это сохранённое evidence относится
+к тому кандидату, не к текущему source `3849`.
 
 Кнопка ProfileDrawer закрыла свой дефект: новый accessibility test был красным
 до QML-правки (`close` отсутствует), затем `ui-accessibility-test` прошёл
@@ -60,10 +50,17 @@ configure получила `RC=100`, потому что systemd Core startup ba
 Leshy и GDM active, route authority ready; role-a остаётся default owner в
 Recovering с desired=true, `kikimora-leshy-dns.service` failed на upstream
 `example.org` SERVFAIL при выключенном peer. Checkpoint-файлы selected-routes
-и parked unreachable rows отсутствуют; TUN и endpoint rule остаются, поэтому
-acceptance harness ещё не запускался. Нужен свежий tracked role-config прогон,
-который при живой fixture создаёт bypass записи, теряет peer и через UI
-выполняет DISCONNECT в Recovering.
+и parked unreachable rows отсутствуют; TUN и endpoint rule остаются.
+Tracked role-config harness запущен: строки 15–16 прошли на exact candidate
+3849. Первый supplemental прогон завершился с RC=1, потому что ожидал
+Recovering не дольше 60 s; после таймаута роль наблюдалась в Recovering с
+publication=false и 15 активными selected routes. AWG2 намеренно считает
+handshake свежим до 180 s (`REJECT_AFTER_TIME`), поэтому увеличено только окно
+ожидания до 210 s; критерии Recovering/publication/route ownership не менялись.
+Обновлённый tracked harness прошёл `bash -n` на Ubuntu; SHA-256
+`b1b6a066f6a364ba3a1bbec462256717d4c5cc76a494d8986d7d2f365714bdb0`.
+Повтор exact installed phase нужен для проверки DISCONNECT через UI и строк
+19–21/26.
 
 R8A остаётся открытым. Возврат на `default` оставляет роль B Ready, поскольку
 default-профиль включает все роли; это не подтверждённое нарушение границы

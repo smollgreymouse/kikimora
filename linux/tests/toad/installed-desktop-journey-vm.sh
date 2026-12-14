@@ -953,9 +953,12 @@ run_role_config_recovery_journey() {
     AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
         bash "$SCRIPT_DIR/fixtures/w6-journey-peers.sh" down "$FIXTURE_DIR" \
         >>"$ARTIFACT_DIR/fixture.log" 2>&1 || fail "role-config: could not stop the fixture peers for the recovery regression"
+    # AWG2 deliberately treats a handshake as recent for 180 seconds (the
+    # protocol's REJECT_AFTER_TIME). Keep the Recovering/publication/route
+    # assertions strict, but allow that full health window to expire.
     profiles_wait_role "$PROFILES_ROLE" \
         "(r[\"state\"], (r.get(\"publication\") or {}).get(\"published\"), r.get(\"selected_routes\", {}).get(\"active\", 0)) if r[\"state\"] == \"Recovering\" and not (r.get(\"publication\") or {}).get(\"published\") and r.get(\"selected_routes\", {}).get(\"active\", 0) > 0 else None" \
-        60 "the default owner is Recovering with its selected route evidence retained"
+        210 "the default owner is Recovering with its selected route evidence retained"
     profiles_check "route authority stays ready before the operator action" \
         bash -c 'kk status --json | grep -q "\"route_authority_ready\":true" && ! kk status --json | grep -q "\"route_authority_error\":\""'
     profiles_ui_step "role-action:$PROFILES_ROLE:DISCONNECT"
