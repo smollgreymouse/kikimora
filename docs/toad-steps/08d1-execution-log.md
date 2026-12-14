@@ -13502,3 +13502,27 @@ Ubuntu production readiness remain open.
   Новый exact run нужен для выяснения mismatch; строки 16, Recovering-owner
   DISCONNECT, 19–21, 26 и restart row 11 открыты. Архивы `/var/tmp/kikimora-r8b-*`
   и live staged-import contract не затрагивались.
+
+## R8A — timestamp маршрута при host path mismatch — 2026-12-14
+
+- Третий exact installed прогон source 3849 с harness `f45d2af` подтвердил
+  mismatch после row 16. Row 15 safe reload прошёл все проверки и host path
+  guard. Отклонённая правка строки 16 сохранила display, generation, Ready,
+  endpoint, marker и отсутствие update journal; только следующий host path
+  guard остановил прогон с `RC=1` до supplemental DISCONNECT.
+- Записанные исходные и фактические строки показывают одну разницу:
+  `default via 192.168.1.1 dev enp0s3 proto dhcp src 192.168.1.51 metric 20100`
+  стала `... metric 100`; gateway path остался `192.168.1.1 dev enp0s3 src
+  192.168.1.51 uid 0`. Baseline/mismatch artifacts в каталоге прогона,
+  mismatch log SHA-256
+  `b932bafd9017d76945fe7bbebc5a17ff2e2beffbdac1412b2d93d93b91dd407d`.
+  После cleanup default route и NM active profile показывали metric 100; Core,
+  Leshy-DNS и route authority были active/ready. Причина и момент смены metric
+  пока не установлены; не приписывать её продукту или harness без evidence.
+- Tracked harness дополнен `ip -ts monitor route` в role-config phase. Он
+  пишет timestamps в `host-route-monitor.log`, завершается EXIT cleanup;
+  проверка побайтного host path не менялась. Через `scripts/lab/vm.py put`
+  новый harness прошёл `bash -n` на Ubuntu, SHA-256
+  `4b5b761cedc266401ea50bc6816f681d40bfca3419cef8552972ffbf4aff6efb`.
+  Следом требуется exact повтор для фиксации route event; row 16 и сценарии
+  Recovering-owner, 19–21, 26 и restart row 11 остаются открытыми.

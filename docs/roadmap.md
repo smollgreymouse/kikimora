@@ -5,7 +5,7 @@ Status: **MASTER EXECUTION ROADMAP / START HERE**
 ## R8A current status — exact candidate 3849 установлен; Recovering-owner installed acceptance pending — 2026-12-14
 
 Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, статус обновлён от
-`a4f0336`.
+`f45d2af`.
 
 Предыдущий exact candidate из source `365d638` (supplemental harness `86301bf`)
 прошёл tracked `--phase role-config`: 36 PASS, включая строки 15–16, 19–21,
@@ -60,14 +60,16 @@ handshake свежим до 180 s (`REJECT_AFTER_TIME`), поэтому увел
 Обновлённый tracked harness прошёл `bash -n` на Ubuntu; SHA-256
 `b1b6a066f6a364ba3a1bbec462256717d4c5cc76a494d8986d7d2f365714bdb0`.
 Во втором exact прогоне safe reload дошёл до Ready, сохранил endpoint и marker,
-но row 15 остановился на сравнении host default/LAN path. Постфактум маршрут
-по-прежнему шёл через `192.168.1.1`/`enp0s3`; до этого harness не сохранял
-baseline, поэтому причину несоответствия нельзя установить. Добавлена запись
-baseline/current в artifacts только при mismatch, предикат не менялся; этот
-инструментированный harness прошёл `bash -n` на Ubuntu, SHA-256
-`2e4ecd28f85f4695612f455ab32c5c3582cb5a0a75fe7de8c51ba6770e5b6c20`.
-Повтор exact installed phase нужен для определения причины и проверки
-DISCONNECT через UI и строк 19–21/26.
+но row 15 остановился на сравнении host default/LAN path. Второй прогон с
+baseline/current диагностикой прошёл host path после row 15, затем упал после
+отклонённой правки row 16: default metric изменился с 20100 на 100 при тех же
+gateway/interface/source. После запуска metric=100 соответствует профилю
+NetworkManager, но пока не установлено, что создало переход в ходе сценария.
+Сравнение осталось строгим; добавлен `ip monitor route` с timestamp на время
+role-config и остановкой в EXIT cleanup. Instrumented harness прошёл `bash -n`
+на Ubuntu, SHA-256 `4b5b761cedc266401ea50bc6816f681d40bfca3419cef8552972ffbf4aff6efb`.
+Новый exact installed phase нужен для фиксации момента изменения и завершения
+row 16, Recovering-owner DISCONNECT и строк 19–21/26.
 
 R8A остаётся открытым. Возврат на `default` оставляет роль B Ready, поскольку
 default-профиль включает все роли; это не подтверждённое нарушение границы

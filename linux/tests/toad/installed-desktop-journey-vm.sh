@@ -140,6 +140,7 @@ USER_AUTOSTART="/home/$JOURNEY_USER/.config/autostart/kikimora.desktop"
 JOURNEY_LAUNCHER="/home/$JOURNEY_USER/.config/autostart/kikimora-journey-launch.desktop"
 # shellcheck disable=SC2317,SC2329  # reached through the EXIT trap, never directly.
 PROFILES_RELOAD_PROBE_PID=""
+PROFILES_ROUTE_MONITOR_PID=""
 cleanup() {
     rm -f "$POLKIT_RULE" 2>/dev/null || true
     rm -f "$JOURNEY_LAUNCHER" 2>/dev/null || true
@@ -147,6 +148,11 @@ cleanup() {
         kill "$PROFILES_RELOAD_PROBE_PID" 2>/dev/null || true
         wait "$PROFILES_RELOAD_PROBE_PID" 2>/dev/null || true
         PROFILES_RELOAD_PROBE_PID=""
+    fi
+    if [[ -n "${PROFILES_ROUTE_MONITOR_PID:-}" ]]; then
+        kill "$PROFILES_ROUTE_MONITOR_PID" 2>/dev/null || true
+        wait "$PROFILES_ROUTE_MONITOR_PID" 2>/dev/null || true
+        PROFILES_ROUTE_MONITOR_PID=""
     fi
     if [[ -n "${YDOTOOLD_PID:-}" ]]; then
         kill "$YDOTOOLD_PID" 2>/dev/null || true
@@ -825,6 +831,8 @@ run_role_config_recovery_journey() {
        "$(jq -r '.b.server.public_key_base64' "$FIXTURE_DIR/manifest.json")" ]] \
         || fail "role-config: fixture B key does not match the already imported role; reuse the profiles-phase fixture directory"
 
+    ip -ts monitor route >"$ARTIFACT_DIR/host-route-monitor.log" 2>&1 &
+    PROFILES_ROUTE_MONITOR_PID=$!
     profiles_host_path
     PROFILES_INITIAL_RULES="$(ip -4 rule show)"
     AWG_REF_BIN="$AWG_REF_BIN" W6_KEYGEN_BIN="$AWG_KEYGEN_BIN" \
