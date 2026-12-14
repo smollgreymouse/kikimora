@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -38,7 +39,7 @@ protocol = "openconnect"
 interface = "kklab"
 address = ["10.10.0.2/32"]
 mtu = 1380
-state_dir = "` + filepath.Join(root, "state", "lab") + `"
+state_dir = ` + tomlString(filepath.Join(root, "state", "lab")) + `
 profiles = ["default"]
 
 [openconnect]
@@ -52,7 +53,7 @@ protocol = "amneziawg2"
 interface = "kklab"
 address = ["10.10.0.2/32"]
 mtu = 1380
-state_dir = "` + filepath.Join(root, "state", "lab") + `"
+state_dir = ` + tomlString(filepath.Join(root, "state", "lab")) + `
 profiles = ["default"]
 
 [awg2]
@@ -115,7 +116,7 @@ func TestUpdateRoleStoppedRoleCommitsDurably(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Fatalf("config mode = %o, want 600", perm)
 	}
 	stored, err := config.Load(path)
@@ -369,7 +370,7 @@ func TestUpdateRoleOpenConnectSecretRoundTripsTheCoreOwnedFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the core-owned secret was not written: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Fatalf("secret mode = %o, want 600", perm)
 	}
 	raw, err := os.ReadFile(secretPath)

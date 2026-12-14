@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,7 +16,8 @@ import (
 
 // secretFixtureConfig builds a configuration whose credentials are literal
 // marker values, so a snapshot that leaks one is detectable.
-func secretFixtureConfig(name string) *config.Config {
+func secretFixtureConfig(t *testing.T, name string) *config.Config {
+	t.Helper()
 	return &config.Config{
 		Name:        name,
 		DisplayName: "Lab " + name,
@@ -23,7 +25,7 @@ func secretFixtureConfig(name string) *config.Config {
 		Interface:   "kk" + name,
 		Address:     []string{"10.10.0.2/32"},
 		MTU:         1380,
-		StateDir:    "/var/lib/kikimora/toads/" + name,
+		StateDir:    filepath.Join(t.TempDir(), "state", name),
 		Profiles:    []string{"default"},
 		AWG2: &config.AWG2Config{
 			PrivateKey:    "SECRET-PRIVATE-KEY-MARKER",
@@ -114,7 +116,7 @@ func TestDisplayNameIsNotIdentity(t *testing.T) {
 // TestConfiguredSnapshotNeverCarriesASecret is the safety gate: the encoded
 // snapshot must not contain any credential literal.
 func TestConfiguredSnapshotNeverCarriesASecret(t *testing.T) {
-	cfg := secretFixtureConfig("one")
+	cfg := secretFixtureConfig(t, "one")
 	projection := configuredRoleSnapshot(cfg)
 	encoded, err := json.Marshal(projection)
 	if err != nil {
@@ -196,7 +198,7 @@ func TestConfiguredFingerprintMovesOnConfiguredChange(t *testing.T) {
 // TestConfigCloneIsDeep is the copy contract applyRolePatch relies on: mutating
 // a clone must never touch the live configuration.
 func TestConfigCloneIsDeep(t *testing.T) {
-	original := secretFixtureConfig("one")
+	original := secretFixtureConfig(t, "one")
 	original.VLESS = &config.VLESSRealityConfig{
 		Endpoint: "example.com:443",
 		UUID:     "uuid-value",

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -369,6 +370,9 @@ func openManagedRetirementCrashManager(t *testing.T, fixture managedRetirementCr
 }
 
 func TestManagedRoleRetirementCrashRestartMatrix(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("crash/restart acceptance matrix requires Linux systemd startup gates")
+	}
 	if root := os.Getenv(managedRetirementCrashRootEnv); root != "" {
 		stage := os.Getenv(managedRetirementCrashStageEnv)
 		fixture := managedRetirementCrashFixture{

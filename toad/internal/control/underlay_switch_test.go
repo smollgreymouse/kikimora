@@ -77,15 +77,20 @@ func TestMaterialUnderlayChangeRevalidatesReadyRoleOnNewEpoch(t *testing.T) {
 	if live, accepted := manager.observeToadSnapshotForProcess("one", process, ready); !live || !accepted {
 		t.Fatalf("ready snapshot rejected: live=%v accepted=%v", live, accepted)
 	}
-	token, ok := manager.product.BeginValidation("one")
-	if !ok {
-		t.Fatal("ready role could not begin validation")
+	// The accepted snapshot starts a real asynchronous Validate request. Wait
+	// for that request to prove epoch 1 before switching underlays; an injected
+	// validation here could race the live completion and leave the role stuck
+	// Recovering when the second epoch arrives.
+	deadline = time.Now().Add(testWaitBudget)
+	for time.Now().Before(deadline) {
+		role, ok := manager.product.Role("one")
+		if ok && role.State == core.RoleReady && role.ValidatedEpoch == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	if !manager.product.CompleteValidation(token, toadctl.ValidationResult{Healthy: true, State: "ready"}) {
-		t.Fatal("ready role validation did not commit")
-	}
-	if role, _ := manager.product.Role("one"); role.ValidatedEpoch != 1 {
-		t.Fatalf("premise: role validated on epoch %d, want 1", role.ValidatedEpoch)
+	if role, _ := manager.product.Role("one"); role.State != core.RoleReady || role.ValidatedEpoch != 1 {
+		t.Fatalf("initial live validation did not prove epoch 1: state=%q validated_epoch=%d", role.State, role.ValidatedEpoch)
 	}
 
 	// The switch: a material underlay change (new interface identity) bumps the epoch.

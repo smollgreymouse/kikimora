@@ -2,6 +2,7 @@ package control
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -162,7 +163,7 @@ func patchStrings(values ...string) *[]string { return &values }
 // TestApplyRolePatchNeverMutatesTheLiveConfig is the fail-closed core of the
 // edit path: validation runs on a copy, so a rejected patch changes nothing.
 func TestApplyRolePatchNeverMutatesTheLiveConfig(t *testing.T) {
-	live := secretFixtureConfig("lab")
+	live := secretFixtureConfig(t, "lab")
 	before, err := json.Marshal(live)
 	if err != nil {
 		t.Fatal(err)
@@ -213,9 +214,10 @@ func TestApplyRolePatchNeverMutatesTheLiveConfig(t *testing.T) {
 // TestApplyRolePatchKeepsTechnicalIdentity: a patch may not move the fields the
 // operator does not own, whatever it carries.
 func TestApplyRolePatchKeepsTechnicalIdentity(t *testing.T) {
-	live := secretFixtureConfig("lab")
+	live := secretFixtureConfig(t, "lab")
+	stateDir := filepath.Join(t.TempDir(), "state", "lab")
 	live.Interface = "kklab"
-	live.StateDir = "/var/lib/kikimora/toads/lab"
+	live.StateDir = stateDir
 	live.LeshyZone = "lab-zone"
 	live.EndpointPolicy.RulePriority = 40
 	live.Profiles = []string{"default", "work"}
@@ -229,7 +231,7 @@ func TestApplyRolePatchKeepsTechnicalIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if candidate.Name != "lab" || candidate.Interface != "kklab" ||
-		candidate.StateDir != "/var/lib/kikimora/toads/lab" ||
+		candidate.StateDir != stateDir ||
 		candidate.LeshyZone != "lab-zone" ||
 		candidate.EndpointPolicy.RulePriority != 40 {
 		t.Fatalf("the technical identity moved: %+v", candidate)
@@ -242,7 +244,7 @@ func TestApplyRolePatchKeepsTechnicalIdentity(t *testing.T) {
 // TestApplyRolePatchProtocolRules: exactly one protocol section, and it must
 // match the role's immutable protocol.
 func TestApplyRolePatchProtocolRules(t *testing.T) {
-	live := secretFixtureConfig("lab")
+	live := secretFixtureConfig(t, "lab")
 
 	if _, _, err := applyRolePatch(live, RolePatch{
 		Role:  "lab",
@@ -268,7 +270,7 @@ func TestApplyRolePatchProtocolRules(t *testing.T) {
 // TestApplyRolePatchCredentialSemantics: a blank credential keeps the existing
 // one, a non-nil value replaces it, and clearing a PSK is explicit.
 func TestApplyRolePatchCredentialSemantics(t *testing.T) {
-	live := secretFixtureConfig("lab")
+	live := secretFixtureConfig(t, "lab")
 
 	kept, _, err := applyRolePatch(live, RolePatch{
 		Role: "lab",
@@ -316,7 +318,7 @@ func TestApplyRolePatchCredentialSemantics(t *testing.T) {
 // TestApplyRolePatchFieldErrorsAreStable: the desktop form addresses these exact
 // keys, and no secret value may appear in a message.
 func TestApplyRolePatchFieldErrorsAreStable(t *testing.T) {
-	live := secretFixtureConfig("lab")
+	live := secretFixtureConfig(t, "lab")
 	_, fieldErrors, err := applyRolePatch(live, RolePatch{
 		Role:        "lab",
 		DisplayName: patchString(" bad "),
@@ -343,13 +345,14 @@ func TestApplyRolePatchFieldErrorsAreStable(t *testing.T) {
 // TestApplyRolePatchOpenConnectSecretStaysOutOfTheToml: the pure builder never
 // writes the secret anywhere.
 func TestApplyRolePatchOpenConnectSecretStaysOutOfTheToml(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state", "oc")
 	live := &config.Config{
 		Name:      "oc",
 		Protocol:  config.ProtocolOpenConnect,
 		Interface: "kkoc",
 		Address:   []string{"10.0.0.2/32"},
 		MTU:       1380,
-		StateDir:  "/var/lib/kikimora/toads/oc",
+		StateDir:  stateDir,
 		Profiles:  []string{"default"},
 		OpenConnect: &config.OpenConnectConfig{
 			Gateway:   "vpn.example.com",

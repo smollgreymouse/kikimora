@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -20,11 +21,13 @@ func TestWriteRoleSecret(t *testing.T) {
 	if filepath.Base(path) != "office.password" {
 		t.Fatalf("secret path = %q, want office.password", path)
 	}
-	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("secret directory mode = %v, want 700", info.Mode().Perm())
-	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("secret file mode = %v, want 600", info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("secret directory mode = %v, want 700", info.Mode().Perm())
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("secret file mode = %v, want 600", info.Mode().Perm())
+		}
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "hunter2-value" {
 		t.Fatalf("secret content roundtrip failed: %v", err)

@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -60,7 +61,7 @@ func writeProfileSwitchFixture(t *testing.T) (configDir, stateDir, bypassPath st
 	} {
 		path := filepath.Join(configDir, name+".toml")
 		body := "name = \"" + name + "\"\nprotocol = \"openconnect\"\ninterface = \"toad-" + name +
-			"\"\nmtu = 1380\nstate_dir = \"" + filepath.Join(configDir, name) + "\"\nprofiles = ["
+			"\"\nmtu = 1380\nstate_dir = " + tomlString(filepath.Join(configDir, name)) + "\nprofiles = ["
 		first := true
 		for _, profile := range strings.Fields(profiles) {
 			if !first {
@@ -101,7 +102,7 @@ func TestProfileSwitchJournalRoundTripsAndRejectsMalformedRecords(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Fatalf("journal mode = %o, want 600", perm)
 	}
 

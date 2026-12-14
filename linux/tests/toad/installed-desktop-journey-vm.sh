@@ -242,7 +242,7 @@ profiles_field() {
     profiles_json "next(($2 for r in s[\"roles\"] if r[\"id\"] == \"$1\"), None)"
 }
 
-# shellcheck disable=SC2329  # called from the selected profile journey.
+# shellcheck disable=SC2317,SC2329  # called indirectly from the selected profile journey.
 profiles_role_unchanged() {
     # profiles_role_unchanged <role> <expected-state> <expected-desired>
     local role="$1" expected_state="$2" expected_desired="$3"
@@ -417,7 +417,7 @@ profiles_check() {
     fi
 }
 
-# shellcheck disable=SC2329  # invoked as a profiles_check callback.
+# shellcheck disable=SC2317,SC2329  # invoked indirectly as a profiles_check callback.
 profiles_no_selected_route_entries() {
     # A missing checkpoint is safe; every checkpoint that remains must be
     # structurally readable and contain no selected routes.
@@ -498,7 +498,7 @@ profiles_default_route_identity() {
     printf '%s\n' "$routes"
 }
 
-# shellcheck disable=SC2329  # invoked as a profiles_check callback.
+# shellcheck disable=SC2317,SC2329  # invoked indirectly as a profiles_check callback.
 profiles_host_path_unchanged() {
     local gateway current_default_raw current_default current_lan
     gateway="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | head -1)"
@@ -524,13 +524,13 @@ profiles_host_path_unchanged() {
     return 1
 }
 
-# shellcheck disable=SC2329  # invoked as a profiles_check callback.
+# shellcheck disable=SC2317,SC2329  # invoked indirectly as a profiles_check callback.
 profiles_rules_unchanged() {
     # profiles_rules_unchanged <reference rules>
     [[ "$(ip -4 rule show)" == "$1" ]]
 }
 
-# shellcheck disable=SC2329  # called from the selected phase journey.
+# shellcheck disable=SC2317,SC2329  # called indirectly from the selected phase journey.
 profiles_marker_by_address() {
     # The role's own interface: proves the tunnel and the peer, independent of
     # the default-route policy. Readiness is asynchronous: retry the exact

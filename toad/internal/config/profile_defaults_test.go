@@ -2,7 +2,7 @@ package config
 
 import (
 	"os"
-	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -30,7 +30,7 @@ func TestProfileDefaultsStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Fatalf("profile-defaults mode = %o, want 600", perm)
 	}
 	loaded, err := ReadProfileDefaults(dir)
@@ -95,5 +95,4 @@ func TestProfileDefaultsStore(t *testing.T) {
 	if err := RemoveProfileDefault(dir, "ghost"); err != nil {
 		t.Fatalf("remove(absent) = %v", err)
 	}
-	_ = filepath.Join
 }
