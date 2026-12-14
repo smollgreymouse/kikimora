@@ -13603,3 +13603,44 @@ Ubuntu production readiness remain open.
   штатный продуктовый путь и повторить tracked `profiles` и `role-config`.
   Строки 19–21, 26, restart row 11 и закрытие R8A не засчитаны; архивы
   `/var/tmp/kikimora-r8b-*` не тронуты, live staged-import не реализован.
+
+## R8A — exact candidate 6ca1ebc: profiles red на DNS после profile switch — 2026-12-14
+
+Новый release candidate собран штатным packaging script из source
+`6ca1ebc2ade1c57572ff4e30bca3bdf8c611611f` и pinned Leshy
+`b87fea8d0145f9c5261b9854f8af2ac659fc0695`; integrated release contract
+прошёл. Deb SHA-256 `4b54aed90b254484a4b16bf8d3b9a35e955a2dbe4b221eedbb6339df5536fe16`.
+Пакет установлен на Ubuntu `.51`, Core/UI/build-info соответствуют payload;
+Core, Leshy, Leshy-DNS и GDM active. Исходники и тесты находятся в чистом
+checkout на этой точной ревизии.
+
+Tracked `--phase profiles` на этом кандидате прошёл строки 7–13. В строке 14
+переключение на `profile-b` завершилось с ролью B в `Ready`, ролью A в
+`Stopped`, и маркер `peer-B` ответил через интерфейс `kk-role-b`. Следующая
+проверка `example.com` через Leshy вернула SERVFAIL: controller отказал
+динамическим A-маршрутам `8.47.69.0/32` и `8.6.112.0/32`; Leshy сообщил
+fallback `role 'role-b' generation 0 refused`. Run завершился `RC=1` до
+остальных проверок строки 14. Это точный отказ gate, проверка не ослаблялась.
+
+Route monitor в `02:10:06.732` зафиксировал изменение IPv6 default route на
+`enp0s3` (`metric 100 -> 20100`). Core в `02:10:06.984` обновил underlay
+epoch `1 -> 2` с причиной `default-interface-changed`; восстановление роли B
+сначала ожидало AWG2 handshake. DNS-запрос был отклонён в `02:10:17.164`.
+Связь отказа с этим событием пока не доказана: в записи controller verdict
+нет текста причины, поэтому требуется дополнительная диагностика причины
+deny, затем повтор прогона на устойчивом underlay. Не менять fail-closed
+route authority.
+
+Evidence: tracked harness SHA-256
+`5aa8d156b8bf5d966d3fd923db01648fa7ae594e9ca35875999f67456488312d`; VM log
+`/var/tmp/kikimora-r8a-6ca1ebc-profiles.log` SHA-256
+`e66a537ef34b972ac855bf82cc88cb76379e9f18726bc72c1f8b98a9249eaddf`;
+steps `70e75fe78dc974e35bda34e7f5f31289811964a659323f419ee3497a053268f1`;
+checks `fe629d5b7c1d8705e0540086910f5e48c0907d773849c1eb0ca50fbe7cf6050b`;
+timeline `db7fa55a95e96b8895c707a63f2686203549a6a43cdb17065d9967db93079f0d`;
+route monitor `7030eb0a84a0b36e33fd64234eb23d29c67ab610b84543576097642467c28908`;
+fixture log `01e270f95379e405b7eeefe0f67248ec8e0823bcc1242c0073365b8e28e3cc8f`.
+VM доступ и журнал проверялись только через `scripts/lab/vm.py`.
+Строки 15–16, 17–21, 26 и restart row 11 этим запуском не начаты и не
+засчитаны. Fixture был остановлен штатным EXIT cleanup; архивы
+`/var/tmp/kikimora-r8b-*` не тронуты.

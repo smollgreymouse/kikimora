@@ -2,12 +2,16 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — direct-handover fix green in source; installed retest pending — 2026-12-14
+## R8A current status — exact candidate 6ca1ebc, profiles red на строке 14 — 2026-12-14
 
-На installed candidate source 3849 диагностический `--phase profiles` прошёл rows 7–16 и 18, но row 17 выявил quarantine при direct handover. Узкий source fix прошёл красный/зелёный regression, полный `internal/control`, `go test ./...` и `go vet ./...` на Ubuntu. Установленный deb/UI пока остался старым кандидатом 3849; новый exact package и повтор acceptance ещё не выполнены.
+Кандидат source `6ca1ebc2ade1c57572ff4e30bca3bdf8c611611f` собран с pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`, штатный release contract прошёл, exact deb (`4b54aed90b254484a4b16bf8d3b9a35e955a2dbe4b221eedbb6339df5536fe16`) установлен и проверен на Ubuntu `.51`. Tracked `--phase profiles` прошёл rows 7–13; row 14 завершился `RC=1` после switch в `profile-b`: role-b наблюдалась Ready, marker `peer-B` прошёл, но Leshy DNS A для `example.com` получил controller deny для `8.47.69.0/32` и `8.6.112.0/32` (`role-b generation 0 refused`). Строки 15–16, 17–21, 26 и restart row 11 на этом кандидате не начаты.
 
-Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, статус обновлён от
-`b3fb662`.
+Коррелированное событие среды, причина отказа пока не доказана: в `02:10:06.732` IPv6 default route на `enp0s3` сменил metric `100 -> 20100`; Core обновил underlay epoch `1 -> 2` и запустил recovery роли B. Следующий шаг — диагностировать точный controller denial и повторить tracked acceptance при устойчивом underlay. Gates остаются строгими.
+
+R8A ещё открыт. Дальше порядок `R8A -> R8B -> R8C -> P1R2 -> X1R2`; нативный C8R не начинать. Review 2026-12-09 считает live продвижение staged-import рассмотренным контрактом, а не дефектом продукта; архивы `/var/tmp/kikimora-r8b-*` сохранены.
+
+Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`. Acceptance evidence и
+следующие действия зафиксированы в `docs/toad-steps/08d1-execution-log.md`.
 
 Предыдущий exact candidate из source `365d638` (supplemental harness `86301bf`)
 прошёл tracked `--phase role-config`: 36 PASS, включая строки 15–16, 19–21,
