@@ -24,9 +24,10 @@
 #                 product needs an operator for: it requires the core to run
 #                 in managed mode (the desktop cannot enable it; `kk start`)
 #                 and enables the DNS integration with `kk dns enable`.
-#   role-config — resume rows 15-16 and 19-21/26 on an installed candidate
-#                 that already has the two W6 fixture roles; it does not
-#                 reinstall, remove product data, or clean the VM state.
+#   role-config — ensure the two W6 fixture roles are available (promoting
+#                 staged imports only through the normal Core startup), then
+#                 resume rows 15-16 and 19-21/26 on an installed candidate;
+#                 it does not reinstall or remove product data.
 #
 # Session launch contract (W6.7 step 3): `gtk-launch kikimora` must run in the
 # local active GNOME session so the installed package desktop entry is the one
@@ -328,6 +329,7 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
     done
     if [[ -n "$staged" ]]; then
         profiles_note "OPEN GAP: the import of $role is staged and not listed live; the core promotes it only at startup"
+        PROFILES_PROMOTION_RESTARTS="${PROFILES_PROMOTION_RESTARTS:-0}"
         PROFILES_PROMOTION_RESTARTS=$((PROFILES_PROMOTION_RESTARTS + 1))
         systemctl reset-failed kikimora-core.service leshy.service kikimora-leshy-dns.service
         systemctl restart kikimora-core.service
@@ -344,6 +346,47 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
     # authority. The UI reconnects on its own; the step waits for its button.
     profiles_ui_step "wait-mutation"
 }
+
+profiles_seed_role_config_fixture_if_needed() {
+    # The profiles phase removes its roles in row 17, while role-config needs
+    # the same exact peer identities for rows 15-16 and 19-21/26. Re-import
+    # only missing roles through the installed UI and promote each staged add
+    # through the ordinary Core startup contract. A prior interrupted staged
+    # add is resumed instead of imported twice.
+    local role suffix payload staged
+    [[ -f "$FIXTURE_DIR/manifest.json" ]] \
+        || fail "role-config: fixture manifest is missing before role seeding"
+    for role in "$PROFILES_ROLE" "$PROFILES_ROLE_B"; do
+        profiles_snapshot
+        [[ "$(profiles_field "$role" 'r.get("id")')" != "None" ]] && continue
+        staged=""
+        if python3 -c 'import json,sys; p=sys.argv[2]; d=json.load(open(p)); sys.exit(0 if any(x.get("role")==sys.argv[1] for x in d.get("adds",[])) else 1)' \
+            "$role" /var/lib/kikimora/core/managed-role-lifecycle.json >/dev/null 2>&1; then
+            staged=1
+            profiles_note "role-config: resume the existing staged import for $role"
+        else
+            case "$role" in
+                "$PROFILES_ROLE") suffix="a" ;;
+                "$PROFILES_ROLE_B") suffix="b" ;;
+                *) fail "role-config: no fixture payload mapping for $role" ;;
+            esac
+            payload="$ARTIFACT_DIR/.role-config-$role.txt"
+            [[ -f "$FIXTURE_DIR/payload-$suffix.txt" ]] \
+                || fail "role-config: fixture payload is missing for $role"
+            install -o "$JOURNEY_USER" -g "$JOURNEY_USER" -m 0600 \
+                "$FIXTURE_DIR/payload-$suffix.txt" "$payload"
+            profiles_ui_step "import:$role:$payload"
+            rm -f "$payload"
+        fi
+        profiles_promote_staged_add "$role"
+        profiles_snapshot
+        profiles_wait_role "$role" \
+            "r[\"state\"] if r[\"state\"] == \"Stopped\" and not r.get(\"desired_enabled\") else None" \
+            90 "role-config fixture role $role is promoted and Stopped"
+        [[ -n "$staged" ]] || profiles_note "role-config: imported the matching fixture payload for $role"
+    done
+}
+
 profiles_note() {
     profiles_trace "NOTE $*"
     printf '    %s\n' "$*" | tee -a "$PROFILES_STEPS_LOG"
@@ -862,6 +905,11 @@ run_role_config_recovery_journey() {
     PROFILES_CHECKS_LOG="$ARTIFACT_DIR/role-config-checks.log"
     : >"$PROFILES_STEPS_LOG"
     : >"$PROFILES_CHECKS_LOG"
+    systemctl is-active --quiet kikimora-core.service || fail "role-config: kikimora-core.service is not active before fixture seeding"
+    profiles_snapshot
+    [[ "$(profiles_json 's.get("managed_mode")')" == "True" ]] \
+        || fail "role-config: managed routing is not active before fixture seeding"
+    profiles_seed_role_config_fixture_if_needed
     profiles_row "preconditions for rows 15-16, 19-21, 26"
     systemctl is-active --quiet kikimora-core.service || fail "role-config: kikimora-core.service is not active"
     profiles_snapshot
