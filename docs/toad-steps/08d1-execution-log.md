@@ -13716,3 +13716,61 @@ VM доступ и журнал проверялись только через `
   integrated release и повторить exact `profiles`. Строка 17 пока
   не зачтена. Строки 19–21, 26 и restart row 11 на новом candidate не начаты.
   Архивы `/var/tmp/kikimora-r8b-*` и live staged-import contract не менялись.
+
+## R8A — exact `1cdbe83`: установленная profiles-фаза зелёная — 2026-12-14
+
+- Ubuntu `.51` получила точный release-кандидат source
+  `1cdbe831dabbe51838bf5dff89a682327efdbfe2`, pinned Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`; deb SHA-256
+  `c8e4423add87bb650cf3e02fa4052f7aaa4ad4facf1867a144a73de980a1b0e4`, UI
+  SHA-256 `b7b0a6e69cdae2fdc9d134345a63de7a2deac42960ded6ba25fa5802ab64d1cd`.
+  Integrated release contract прошёл; harness до journey сверил версию,
+  `build-info`, установленный Core и UI с exact `.deb`.
+- Первый tracked `--phase profiles` на этом пакете прошёл rows 7–16 и 18,
+  но завершился `RC=1` на немедленной проверке lifecycle tombstone после
+  удаления обеих ролей. В тот момент обе конфигурации уже отсутствовали,
+  route authority оставалась healthy; read-only проверка через 37 секунд
+  показала, что Core завершил очистку journal самостоятельно. Причина — UI
+  убирает карточку сразу после удаления роли из in-memory registry, пока
+  тот же запрос Core ещё выполняет marker/config proof, разрешённый reload
+  Leshy и durable tombstone clear. Пакет/гейт не менялись.
+- В tracked `linux/tests/toad/installed-desktop-journey-vm.sh` добавлено
+  bounded ожидание завершения этого in-flight запроса (90 секунд); проверка
+  отсутствия journal осталась обязательной, после её таймаута harness падает.
+  Записанный до правки красный run: harness `5aa8d156b8bf5d966d3fd923db01648fa7ae594e9ca35875999f67456488312d`, log
+  SHA-256 `bd279e621fcd04790360a39e1f93ba51582207434ce660bc827a854cc93babd8`,
+  steps `1c0e4f8338bde090d0ac09a2e05cccf6ccfb9fc792814926e63cb65515bb89f`.
+  Изменённый harness прошёл `bash -n` на ВМ; SHA-256
+  `84f91dbeaff01df318b29e07fc62d2e84ad5c5deedc3c8b7441556aeb61b1268`.
+- Повтор tracked `--phase profiles` с тем же exact `.deb` завершился `RC=0`;
+  `profiles-steps.log` содержит 57 PASS. Rows 7–11, 12–14, 15–16, 17–18 и
+  teardown прошли. Row 15: display обновлён через safe reload, generation
+  выросла, endpoint сохранился, новая роль осталась Ready и передала `peer-A`.
+  Row 16: одна невалидная правка была отклонена; configured display,
+  generation, endpoint и Ready state не изменились, прежний tunnel передал
+  `peer-A`. Row 17 удалил обе остановленные роли без Core restart/quarantine;
+  lifecycle journal и marker без zones подтвердились до одного контролируемого
+  Core restart, который подтвердил устойчивое пустое состояние.
+- Row 14 записал наблюдение, не выдавая его за ошибку: после возврата на
+  `default` внецелевая role-b остаётся `Ready`, а сохранённый default профиля B
+  остаётся `role-b`. Решение о желаемой семантике переключения профилей
+  остаётся открытым. Review 2026-12-09 классифицирует staged import,
+  продвигаемый штатным стартом Core, как рассмотренный контракт, а не дефект;
+  live promotion не реализовывалась.
+- Green evidence: harness SHA-256
+  `84f91dbeaff01df318b29e07fc62d2e84ad5c5deedc3c8b7441556aeb61b1268`, общий
+  log `0be3e99a8d0136a872ec9f6e0aa06882ed36aa4a47bcfdba2aa471da92e72f88`,
+  steps `1060cee82999c0d49fe497a8420a5b5761b4376c67dbdaa8e380e4d8b027c114`,
+  checks `fe629d5b7c1d8705e0540086910f5e48c0907d773849c1eb0ca50fbe7cf6050b`,
+  timeline `c69211f0fe6625de2b1131b82cf02f7ceb827a38a0946fcf94999605f9435671`,
+  route monitor `4e36631493ed369783790f6e20a342af3997c908ecd1d4581cd12eb6ab39ed2f`,
+  fixture `505bd4e151fb8303e943a9c7a3592e51c5b5504153f2a19dd2450989d444386b`,
+  UI journey `bffe1349aff8886a9ba6be0bc27ad9fe2e0d63e8653d9830d037c69089abd581`,
+  AT-SPI steps `f16c74bc5ea305b5c80d5b23d91de06484a8d547177e9a91e4f78415d7a8f5f4`.
+  Final status: Core, Leshy, Leshy-DNS and GDM active; no roles, fixture
+  interfaces/routes, lifecycle/update journals or route-authority error.
+- Step 2 is complete for display safe reload/rejection. R8A remains open until
+  tracked `role-config` verifies Recovering-owner DISCONNECT, ProfileDrawer
+  close, rows 19–21, row 26 and row 11 restart proof on this exact installed
+  candidate. The two previously failing control tests remain unresolved; the
+  audit packet keeps their evidence and limits.

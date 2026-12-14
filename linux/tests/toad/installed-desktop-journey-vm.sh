@@ -803,9 +803,17 @@ run_profiles_journey() {
     [[ -n "$gone" ]] || fail "profiles: the role is still loaded after its removal"
     profiles_check "no role configuration remains" bash -c "! ls /etc/kikimora/toads/*.toml 2>/dev/null"
     profiles_no_restart "12-17"
-    # A live removal completes in the session: the retirement reloads Leshy on
-    # its own permit, rewrites the marker and clears its record. No core
-    # start is needed for it.
+    # The UI removes a role card as soon as Core drops it from the in-memory
+    # registry, before the same request finishes marker/config reconciliation,
+    # the permitted Leshy reload and the final durable tombstone clear. Wait
+    # for that in-flight live retirement to finish, but keep the check strict:
+    # a lifecycle record still present after this bounded window is a failure.
+    for _ in $(seq 1 90); do
+        [[ ! -e /var/lib/kikimora/core/managed-role-lifecycle.json ]] && break
+        sleep 1
+    done
+    # A live removal must finish in the session; no Core start is used to
+    # repair a stuck journal.
     profiles_check "no retirement is pending after the live removals" bash -c '! test -e /var/lib/kikimora/core/managed-role-lifecycle.json'
     profiles_check "the committed marker lists no zone after the live removals" python3 -c \
         'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["managed_zones"] == [] else 1)' \

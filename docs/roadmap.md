@@ -2,7 +2,17 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — exact `1174a10`: rows 7–16,18 green; row 17 red; stale-snapshot fix awaiting install — 2026-12-14
+## R8A current status — exact installed `1cdbe83`: profiles rows 7–18 green; role-config pending — 2026-12-14
+
+Exact package из source `1cdbe831dabbe51838bf5dff89a682327efdbfe2` и pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695` установлен на Ubuntu `.51`: deb SHA-256 `c8e4423add87bb650cf3e02fa4052f7aaa4ad4facf1867a144a73de980a1b0e4`, installed UI SHA-256 `b7b0a6e69cdae2fdc9d134345a63de7a2deac42960ded6ba25fa5802ab64d1cd`. Tracked `--phase profiles` с harness `84f91dbeaff01df318b29e07fc62d2e84ad5c5deedc3c8b7441556aeb61b1268` завершился `RC=0`, 57 PASS: rows 7–18 включают safe display reload/rejected edit и успешное удаление ролей без park quarantine. Перед этим красный run остановился только из-за мгновенной проверки tombstone до завершения уже запущенной операции; harness получил bounded ожидание 90 секунд с неизменённой обязательной проверкой отсутствия journal.
+
+Строки 15–16 подтверждены на exact candidate: новая display-конфигурация применилась безопасной перезагрузкой, endpoint/marker сохранились; одна invalid правка была отклонена, старая конфигурация осталась Ready и передавала marker. На row 17 обе остановленные роли удалены, lifecycle/marker и route authority проверены до контролируемого Core restart. Row 14 вновь зафиксировал внецелевую `role-b` в `Ready` после возврата на `default`; семантика внецелевых ролей требует решения и не засчитана как дефект.
+
+`role-config` на этом exact пакете ещё не запускался. Открыты строки 19–21, 26, restart proof строки 11, supplemental Recovering-owner DISCONNECT и установленная проверка кнопки закрытия ProfileDrawer. Один Leshy startup gate ранее истёк на 1m15s при установке другого кандидата. Два теста `TestManagedProcessExitReplaysSameReservationOnLatestUsableUnderlay` и `TestDisconnectBeforeManagedProcessExitHandoffPreventsReplay` падают и до, и после правок; причина неизвестна. Review 2026-12-09 считает staged-import promotion штатным стартом Core рассмотренным контрактом, а не дефектом; live promotion не реализовывать. Архивы `/var/tmp/kikimora-r8b-*` сохранены.
+
+Текущий этап R8A остаётся открытым. Далее `R8A -> R8B -> R8C -> P1R2 -> X1R2`; нативный C8R не начинать. Предыдущий статус exact `1174a10`:
+
+## Предыдущий статус — exact `1174a10`: rows 7–16,18 green; row 17 red; stale-snapshot fix ещё не установлен — 2026-12-14
 
 Exact package из source `1174a1062ad7a64b157eace481b52cc2f0d86ecc` и pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695` установлен на Ubuntu `.51`. Tracked `--phase profiles` прошёл rows 7–16 и 18; строка 17 опять завершилась на удалении `role-a` с unauthorized park для `185.125.190.100/32`. Route monitor подтвердил, что handover удалил exact unreachable parks до запроса удаления роли, а свежий `ip route` после отказа уже не видел их. Внецелевой `role-b` остался `Ready` после возврата на `default`; поведение записано для отдельного решения по профилям.
 
