@@ -26,7 +26,9 @@ func TestSubscriptionFingerprintMovesWithTheMutationGates(t *testing.T) {
 		{"route authority ready", func(s *Snapshot) { s.RouteAuthorityReady = true }},
 		{"mode transition", func(s *Snapshot) { s.ModeTransition = "bypass-to-managed" }},
 		{"mode generation", func(s *Snapshot) { s.ModeGeneration = 2 }},
-		{"composition transition", func(s *Snapshot) { s.CompositionTransition = CompositionTransitionSnapshot{Active: true, From: "default", To: "work"} }},
+		{"composition transition", func(s *Snapshot) {
+			s.CompositionTransition = CompositionTransitionSnapshot{Active: true, From: "default", To: "work"}
+		}},
 		{"managed mode", func(s *Snapshot) { s.ManagedMode = true }},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

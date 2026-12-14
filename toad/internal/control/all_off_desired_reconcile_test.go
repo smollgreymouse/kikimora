@@ -8,9 +8,9 @@ func TestAllOffDurableDesiredReconciled(t *testing.T) {
 	roleA := map[string]bool{"role-a": false}
 	roleAandB := map[string]bool{"role-a": false, "role-b": false}
 	cases := []struct {
-		name    string
-		durable PersistedDesiredState
-		desired PersistedDesiredState
+		name         string
+		durable      PersistedDesiredState
+		desired      PersistedDesiredState
 		wantRepaired bool
 	}{
 		{"a promoted disabled role is added to the durable state",

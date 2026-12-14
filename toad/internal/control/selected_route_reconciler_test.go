@@ -367,7 +367,7 @@ func TestStaleParkSnapshotCannotQuarantineAfterRouteEvent(t *testing.T) {
 	// The completed handover has restored the exact selected route and the
 	// native observer has advanced beyond the snapshot sequence.
 	h.obs.setRows(entry.Prefix, []routing.SelectedKernelRow{{
-		Kind: routing.SelectedKernelRoute,
+		Kind:  routing.SelectedKernelRoute,
 		Route: entry.Desired,
 	}})
 	h.obs.advance()
