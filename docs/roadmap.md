@@ -1,5 +1,13 @@
 # Kikimora authoritative implementation roadmap — 2026-11-11
 
+## R8B latest exact-head update — 2026-12-14
+
+На clean checkout 7e757a76095f465eeaf177ab2df3bdc9565725e7 Ubuntu .51 tracked managed-leshy-routing-netns.sh --suite full повторно прошёл все 16 строк (1, 1b, 2–18), RC=0. Harness SHA-256 403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e, log /var/tmp/kikimora-managed-full-7e757a7.log SHA-256 941000af11fb3320da1316b991dd1ab97b6772b8463cac3a7fcf42e546ff6d03. Cleanup оставил namespace отсутствующими, службы active и default route через 192.168.1.1 dev enp0s3 metric 100.
+
+На том же exact checkout актуальный tracked packaged-core-start-limit-vm.sh завершился PASS через systemd-run: оба сценария дали ровно пять уникальных Core invocation, шестой запуск был отклонён. Harness SHA-256 43995245a14a76e06798caef9eb586c5c6a6f61dc034945cb8cff256b6773a4d; candidate .deb SHA-256 90079ad70218b2cae38419370fc583bfaa06c221e35f2c4abf43ff4041687e29; лог /var/tmp/kikimora-core-start-limit-7e757a7/run.log SHA-256 cf2cda42b8bb364cd1480c31742769f95fb424f959bd4313714e4fe636d07531. Candidate не устанавливался; состояние служб, конфигурации и LAN route восстановлено.
+
+R8B остаётся открытым для live-provider G2/G6/G7: на Ubuntu .51 по-прежнему нет реального OpenConnect профиля и AWG handshake, локальный fixture .local-vm-fixtures/ve-ad-tech отсутствует. Эти ворота остаются NOT RUN; входные секреты в Git/чат не помещать. Архивы /var/tmp/kikimora-r8b-* сохранить; native C8R не начинать.
+
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
 ## R8B current status — R8A closed on exact source `1cdbe83` — 2026-12-14
@@ -16,7 +24,7 @@ Tracked `packaged-core-start-limit-vm.sh` v6 прошёл на clean release bui
 
 Tracked `selected-routes-netns.sh` прошёл на clean exact-head checkout `377aae5318d8705554accf168b6739cd673449de`: `TestManagedSelectedRoutesNetns` PASS, `RC=0`; harness SHA-256 `a3b95faec04048d5f319f67c74ce230b9e924c8f0f0576776a144eab3f3817d6`, log SHA-256 `485e19295b7ceafb86ce32fa84da74b905b4dbd22770ec98e6e20641feeccd6e`, test binary SHA-256 `4d50cf4f116d622c9cb2ad588246b67ca0dcf260ef6c2f110cf8011649b4ff0c`. Fixture namespace удалён; Core/Leshy/Leshy-DNS/GDM active, host default route прежний.
 
-Следом — оставшиеся R8B recovery/route и live-provider gates; R8B не закрыт. `/var/tmp/kikimora-r8b-*` сохранить, нативный C8R не начинать.
+Полный managed-routing suite повторно подтвердил route/recovery строки на exact source; packaged start-limit также повторён актуальным tracked harness. R8B остаётся открыт для live-provider G2/G6/G7; `/var/tmp/kikimora-r8b-*` сохранить, нативный C8R не начинать.
 
 На Ubuntu `.51` остаётся установлен exact package из source `1cdbe831dabbe51838bf5dff89a682327efdbfe2` и pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695`: deb SHA-256 `c8e4423add87bb650cf3e02fa4052f7aaa4ad4facf1867a144a73de980a1b0e4`, UI SHA-256 `b7b0a6e69cdae2fdc9d134345a63de7a2deac42960ded6ba25fa5802ab64d1cd`. `--phase profiles` прошёл rows 7–18 (57 PASS; harness SHA-256 `84f91dbeaff01df318b29e07fc62d2e84ad5c5deedc3c8b7441556aeb61b1268`). Tracked `--phase role-config` теперь завершился completion marker с 43 PASS и 0 FAIL на том же exact package; harness SHA-256 `b770b3bcb0a1526c0138ac26f2b733a614dd87da7e0853e53b55a82981312145`, VM log SHA-256 `de07329f3e33ad7d228e75f67072e3ee02b917aabbefdbd2a1922c0f8bbaf497`, steps SHA-256 `e12f6c905ebbcffb3eb96ac24b6d1dca1b113f5a6b998bb15c14828431a8dedd`. Detached runner did not persist a numeric shell RC; final marker is present, all checks logged PASS and no FAIL.
 

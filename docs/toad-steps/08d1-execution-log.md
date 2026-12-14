@@ -13864,3 +13864,36 @@ VM доступ и журнал проверялись только через `
 - D16b transient restart restored the selected checkpoint, retired parks and converged without manual retry. /etc/kikimora/leshy tree digest before/after was identical: 6d903fb89a69fe633adf68bf4943805aa87b04c97a175502ec0f1b758650870d. Cleanup verified: no namespace, Core/Leshy/Leshy-DNS/GDM active, default route through 192.168.1.1 dev enp0s3 metric 100.
 - Read-only live-provider inventory: active profile default; only role-a and role-b are configured, both amneziawg2 and Stopped; OpenConnect role absent. ve-ad-tech fixture is absent locally and on the guest. No provider connection was attempted. G2 remains blocked on the real OpenConnect profile and non-empty password; G6/G7 remain unrun pending a genuine AWG handshake and tunnel-bound DNS/HTTPS.
 - R8B remains open. Keep /var/tmp/kikimora-r8b-* archives; no native C8R work.
+
+## 2026-12-14 — R8B exact-head routing and packaged start-limit rerun
+
+step: R8B exact-head managed-routing full suite + packaged Core start-limit
+source SHA before: 7e757a76095f465eeaf177ab2df3bdc9565725e7
+source SHA after/commit: tested product and harness inputs remain 7e757a76095f465eeaf177ab2df3bdc9565725e7; documentation-only update
+files changed: docs/roadmap.md; docs/toad-steps/08d1-post-c709710-pre-c8r-audit-2026-11-17.md; docs/toad-steps/08d1-execution-log.md
+JRN findings advanced: none; exact-head gates repeated
+S-01..S-06 contracts rerun: NOT APPLICABLE — acceptance harness rerun, no product source change
+commands:
+  python scripts/lab/vm.py discover ubuntu --source
+  python scripts/lab/vm.py discover windows --source
+  python scripts/lab/vm.py run ubuntu "<tracked managed-leshy-routing-netns.sh --suite full via nohup>"
+  python scripts/lab/vm.py run ubuntu "sudo systemd-run ... packaged-core-start-limit-vm.sh ..."
+results:
+  passed:
+    - managed routing rows 1, 1b, 2–18: 16 PASS, RC=0
+    - package start-limit failures-only and success-plus-failures: five unique Core invocations each; sixth start denied in both cases; systemd-run unit success
+    - cleanup restored active services and original LAN default route; no test namespace or temporary start-limit drop-in/mask remained
+  failed: none
+  skipped:
+    - live-provider G2/G6/G7: NOT RUN because real OpenConnect profile/credential and a genuine AWG handshake are unavailable
+  QML warnings: n/a
+failpoint/crash rows: routing full suite included recovery rows 12–13 and restart row 16; this step did not run a separate crash matrix
+artifact/package identity:
+  - exact routing source 7e757a76095f465eeaf177ab2df3bdc9565725e7
+  - routing harness SHA-256 403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e
+  - routing log SHA-256 941000af11fb3320da1316b991dd1ab97b6772b8463cac3a7fcf42e546ff6d03
+  - candidate deb SHA-256 90079ad70218b2cae38419370fc583bfaa06c221e35f2c4abf43ff4041687e29; candidate not installed
+  - start-limit harness SHA-256 43995245a14a76e06798caef9eb586c5c6a6f61dc034945cb8cff256b6773a4d
+  - start-limit log SHA-256 cf2cda42b8bb364cd1480c31742769f95fb424f959bd4313714e4fe636d07531
+remaining blockers: live-provider G2/G6/G7; no local .local-vm-fixtures/ve-ad-tech, no configured OpenConnect role, and AWG roles are stopped without handshake
+notes: no /var/tmp/kikimora-r8b-* archive was deleted; /etc/kikimora, installed package and provider profiles were not intentionally changed. Branch HEAD before this documentation commit was a6c666024a27f392ed46da989c382960714dad50
