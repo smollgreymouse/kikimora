@@ -435,7 +435,7 @@ profiles_ui_step() {
     profiles_trace "UI START $step"
     # shellcheck disable=SC2024  # root appends the evidence; the driver runs as the desktop user.
     sudo -u "$JOURNEY_USER" env "${JOURNEY_ENV[@]}" python3 "$JOURNEY_PY" \
-        "$ARTIFACT_DIR/at-spi-steps.jsonl" "--profile=$step" >>"$JOURNEY_LOG" 2>&1 || rc=$?
+        "$STEP_LOG" "--profile=$step" >>"$JOURNEY_LOG" 2>&1 || rc=$?
     profiles_trace "UI EXIT $step rc=$rc"
     [[ "$rc" -eq 0 ]] || fail "profiles: the installed UI did not complete '$step' (exit $rc, see $JOURNEY_LOG)"
     grep -Fq "profiles_ok" "$JOURNEY_LOG" || fail "profiles: '$step' has no profiles_ok verdict"
@@ -1564,10 +1564,11 @@ fi
 # ---- step 8: the AT-SPI journey as the same user with the same session ----
 # Fresh runs authorize the first-run UI and then exercise the autostart
 # control through AT-SPI. Post-reboot phases observe the persisted state.
-JOURNEY_RUNTIME_DIR="$(mktemp -d "$RUNTIME_DIR/kikimora-installed-journey.XXXXXX")"
+JOURNEY_RUNTIME_DIR="$(mktemp -d "$RUNTIME_DIR/kikimora-installed-journey-XXXXXX")"
 chown "$JOURNEY_USER_UID:$JOURNEY_USER_UID" "$JOURNEY_RUNTIME_DIR"
 chmod 0700 "$JOURNEY_RUNTIME_DIR"
 STEP_LOG="$JOURNEY_RUNTIME_DIR/at-spi-steps.jsonl"
+install -o "$JOURNEY_USER" -g "$JOURNEY_USER" -m 0600 /dev/null "$STEP_LOG"
 JOURNEY_LOG="$ARTIFACT_DIR/ui-journey.log"
 JOURNEY_ENV=(
     "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
