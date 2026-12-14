@@ -827,6 +827,18 @@ def profile_step_import(app, window, role, payload_path):
         raise RuntimeError("the drawer did not expose %r" % ROLE_NAME_FIELD)
     type_into_field(fields[0], role, "the role name field")
 
+    def import_statuses():
+        statuses = []
+        for node in named_nodes(app, "tunnelImportStatus"):
+            if not is_showing(node):
+                continue
+            text = node_text(node) or node.name
+            if text:
+                statuses.append(text)
+        return statuses
+
+    previous_statuses = import_statuses()
+
     # The payload is too long to type: the drawer's own paste button reads the
     # Wayland clipboard, so the clipboard owner must outlive the press.
     with open(payload_path, encoding="utf-8") as handle:
@@ -854,21 +866,24 @@ def profile_step_import(app, window, role, payload_path):
         if not add.getState().contains(pyatspi.STATE_ENABLED):
             raise RuntimeError("the %r button stays disabled after the paste" % ADD_BUTTON)
         invoke_action(add, "click")
-        # A managed install stages the add and lists the role only after the
-        # core restarts (the known managed-add gap), so the page is not the
-        # verdict. The core's own refusal reaches the page as an alert that
-        # carries a detail after an em dash; without one the wrapper decides
-        # from the lifecycle record whether the add was staged.
-        refused = wait_until(
-            lambda: [text for text in alert_texts(app) if "\u2014" in text], 15.0)
-        if refused:
-            raise RuntimeError("role %r was refused; alerts: %s; tree: %s"
-                               % (role, refused, dump_tree(window, "import")))
+        # The operation-local status is the Core's response. A click or a
+        # stale role label alone does not prove that the request completed.
+        response = wait_until(
+            lambda: [text for text in import_statuses() if text not in previous_statuses],
+            20.0)
+        if not response:
+            raise RuntimeError("Core did not publish an import result for %r; tree: %s"
+                               % (role, dump_tree(window, "import-result")))
+        message = response[0]
+        if "staged for the next core restart" not in message \
+                and "the role is live and stopped" not in message:
+            raise RuntimeError("Core refused import of %r: %s; tree: %s"
+                               % (role, message, dump_tree(window, "import-result")))
         listed = [n for n in named_nodes(app, role) if is_showing(n)]
         log_step("profile-import", True,
-                 "role %r import accepted (%s); alerts: %s"
-                 % (role, "listed on the main page" if listed else "staged, not listed live",
-                    alert_texts(app)))
+                 "role %r import accepted (%s); Core response: %s"
+                 % (role, "listed on the main page" if listed else "not listed live",
+                    message))
     finally:
         clip.terminate()
         clip.wait(timeout=5)

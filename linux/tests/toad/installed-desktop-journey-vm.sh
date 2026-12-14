@@ -322,7 +322,7 @@ profiles_promote_staged_add() {
     # refused until the core restarts. Recorded as an open product gap on
     # every run: the live managed add is never promoted in-session. The
     # journey promotes it the only way the product offers.
-    local role="$1" staged=""
+    local role="$1" staged="" live="" role_id=""
     for _ in $(seq 1 20); do
         if python3 -c 'import json,sys
 sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2])).get("adds", [])) else 1)' \
@@ -330,7 +330,11 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
             staged=1; break
         fi
         profiles_snapshot
-        [[ "$(profiles_json "len(s.get(\"roles\", []))")" != "0" && -n "$(profiles_field "$role" "r[\"id\"]")" ]] && break
+        role_id="$(profiles_field "$role" 'r.get("id")')"
+        if [[ -n "$role_id" && "$role_id" != None ]]; then
+            live=1
+            break
+        fi
         sleep 1
     done
     if [[ -n "$staged" ]]; then
@@ -339,8 +343,10 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
         PROFILES_PROMOTION_RESTARTS=$((PROFILES_PROMOTION_RESTARTS + 1))
         systemctl reset-failed kikimora-core.service leshy.service kikimora-leshy-dns.service
         systemctl restart kikimora-core.service
-    else
+    elif [[ -n "$live" ]]; then
         profiles_note "$role is listed live after the import"
+    else
+        fail "profiles: import of $role was neither staged nor loaded by Core"
     fi
     for _ in $(seq 1 60); do
         kk status --json 2>/dev/null | grep -q '"startup_ready":true' && break
