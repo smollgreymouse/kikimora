@@ -8,6 +8,8 @@
 
 R8B остаётся открытым для live-provider G2/G6/G7: на Ubuntu .51 по-прежнему нет реального OpenConnect профиля и AWG handshake, локальный fixture .local-vm-fixtures/ve-ad-tech отсутствует. Эти ворота остаются NOT RUN; входные секреты в Git/чат не помещать. Архивы /var/tmp/kikimora-r8b-* сохранить; native C8R не начинать.
 
+Read-only inventory подтверждённого protected W6 backup /var/tmp/kikimora-w6-20261207 нашёл только synthetic acceptance fixtures reboot-matrix и mode-transition; файлов OpenConnect или .secret нет. Содержимое профилей не читалось, backup не менялся.
+
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
 ## R8B current status — R8A closed on exact source `1cdbe83` — 2026-12-14
@@ -35,6 +37,8 @@ The Recovering-owner DISCONNECT supplement passed with 15 live bypass routes: it
 The role-B `Ready` observation after return to `default` is valid because that profile contains both roles. Core-start promotion of staged imports is the reviewed 2026-12-09 contract. The one earlier 1m15s Leshy startup-gate timeout remains a package-install observation for later W6.6 candidate acceptance; it does not block the completed R8A source/installed gates.
 
 Exact-source `go test -p=1 -count=1 ./...` passed (`RC=0`, log SHA-256 `b42e8ce438422005a05f6de8ff8e23f698e2bb7328dfc9411bc75d22d42a4db6`) and `go vet ./...` passed (`RC=0`, empty log SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`). The full suite includes profile commit/recovery and marker ambiguity cases, strict RoleZones/orphan validation, staged-add replay, retirement crash/retry, and selected-route handover regressions; installed phases verify role/config and route lifecycle end to end. This supersedes older statements that the two managed-retry tests were unresolved: both focused tests and the complete Go suite pass with isolated temporary bypass configuration.
+
+### Historical status snapshot — R8B entry; superseded by exact-head results above
 
 R8A is closed. Next execute R8B, then R8C -> P1R2 -> X1R2. Native C8R remains downstream and untouched. Остаются R8B recovery/route и live-provider OpenConnect G2/G6/G7; для загрузки OpenConnect fixture требуется пароль. G4 reboot и packaged start-limit пройдены; `/var/tmp/kikimora-r8b-*` сохранить. Do not delete `/var/tmp/kikimora-r8b-*` archives.
 

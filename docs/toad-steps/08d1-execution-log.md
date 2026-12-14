@@ -13897,3 +13897,25 @@ artifact/package identity:
   - start-limit log SHA-256 cf2cda42b8bb364cd1480c31742769f95fb424f959bd4313714e4fe636d07531
 remaining blockers: live-provider G2/G6/G7; no local .local-vm-fixtures/ve-ad-tech, no configured OpenConnect role, and AWG roles are stopped without handshake
 notes: no /var/tmp/kikimora-r8b-* archive was deleted; /etc/kikimora, installed package and provider profiles were not intentionally changed. Branch HEAD before this documentation commit was a6c666024a27f392ed46da989c382960714dad50
+
+## 2026-12-14 — R8B read-only provider-source inventory
+
+step: inventory protected backup for existing real provider inputs
+source SHA before: 8bb5e4e5309051af9284d8217b359d613ddd820b
+source SHA after/commit: product and acceptance source unchanged; documentation-only update
+files changed: docs/roadmap.md; docs/toad-steps/08d1-post-c709710-pre-c8r-audit-2026-11-17.md; docs/toad-steps/08d1-execution-log.md
+JRN findings advanced: none
+S-01..S-06 contracts rerun: NOT APPLICABLE — read-only filename inventory
+commands:
+  python scripts/lab/vm.py discover ubuntu --source
+  python scripts/lab/vm.py discover windows --source
+  python scripts/lab/vm.py run ubuntu "sudo find /var/tmp/kikimora-w6-20261207 -maxdepth 4 -type f \( -iname '*.toml' -o -iname '*.conf' -o -iname '*.secret' \) -printf '%P\n'"
+results:
+  passed: inventory found only synthetic acceptance fixture names under reboot-matrix and mode-transition; no OpenConnect or .secret file; no file content was read or modified
+  failed: none; no acceptance gate was run in this inventory step
+  skipped: live-provider G2/G6/G7 remain NOT RUN pending real inputs
+  QML warnings: n/a
+failpoint/crash rows: n/a
+artifact/package identity: protected backup path /var/tmp/kikimora-w6-20261207; retained unchanged
+remaining blockers: real OpenConnect profile and credential for G2; genuine AWG peer handshake plus tunnel DNS/HTTPS for G6/G7
+notes: All VM access used scripts/lab/vm.py. No /var/tmp/kikimora-r8b-* archive was deleted. Branch HEAD before this documentation commit was 8bb5e4e5309051af9284d8217b359d613ddd820b
