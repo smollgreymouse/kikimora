@@ -827,17 +827,33 @@ def profile_step_import(app, window, role, payload_path):
         raise RuntimeError("the drawer did not expose %r" % ROLE_NAME_FIELD)
     type_into_field(fields[0], role, "the role name field")
 
-    def import_statuses():
-        statuses = []
-        for node in named_nodes(app, "tunnelImportStatus"):
-            if not is_showing(node):
+    def visible_status_texts():
+        texts = []
+        for node in walk_all(app):
+            try:
+                if not is_showing(node):
+                    continue
+            except Exception:
                 continue
-            text = node_text(node) or node.name
-            if text:
-                statuses.append(text)
-        return statuses
+            try:
+                candidates = (node.name, node_text(node))
+            except Exception:
+                continue
+            for text in candidates:
+                if text and len(text) <= 512 and text not in texts:
+                    texts.append(text)
+        return texts
 
-    previous_statuses = import_statuses()
+    def safe_status_text(text):
+        text = re.sub(r"(?i)(?:vpn|awg|amnezia|wireguard|vless)://\S+",
+                      "<share-payload-redacted>", text)
+        text = re.sub(r"(?i)\b(?:private[_ -]?key|password|psk|secret)\s*[:=]\s*\S+",
+                      "<secret-redacted>", text)
+        text = re.sub(r"(?<!\w)[A-Za-z0-9+/]{40,}={0,2}(?!\w)",
+                      "<key-redacted>", text)
+        return re.sub(r"\s+", " ", text)[:240]
+
+    previous_status_texts = visible_status_texts()
 
     # The payload is too long to type: the drawer's own paste button reads the
     # Wayland clipboard, so the clipboard owner must outlive the press.
@@ -868,17 +884,23 @@ def profile_step_import(app, window, role, payload_path):
         invoke_action(add, "click")
         # The operation-local status is the Core's response. A click or a
         # stale role label alone does not prove that the request completed.
+        expected_prefix = "imported %s;" % role
         response = wait_until(
-            lambda: [text for text in import_statuses() if text not in previous_statuses],
+            lambda: [text for text in visible_status_texts()
+                     if expected_prefix in text and text not in previous_status_texts],
             20.0)
         if not response:
-            raise RuntimeError("Core did not publish an import result for %r; tree: %s"
-                               % (role, dump_tree(window, "import-result")))
+            changed_texts = [text for text in visible_status_texts()
+                             if text not in previous_status_texts]
+            safe_texts = [safe_status_text(text) for text in changed_texts]
+            raise RuntimeError("Core did not report a successful import for %r; "
+                               "new visible status: %s"
+                               % (role, safe_texts[:12]))
         message = response[0]
         if "staged for the next core restart" not in message \
                 and "the role is live and stopped" not in message:
-            raise RuntimeError("Core refused import of %r: %s; tree: %s"
-                               % (role, message, dump_tree(window, "import-result")))
+            raise RuntimeError("Core returned an unexpected import status for %r: %s"
+                               % (role, safe_status_text(message)))
         listed = [n for n in named_nodes(app, role) if is_showing(n)]
         log_step("profile-import", True,
                  "role %r import accepted (%s); Core response: %s"
