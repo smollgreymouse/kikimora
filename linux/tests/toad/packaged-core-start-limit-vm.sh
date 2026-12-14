@@ -141,7 +141,9 @@ capture_state() {
     tree_hash /etc/kikimora >"$WORK_DIR/$prefix.etc-kikimora.sha256"
     local status_file="$WORK_DIR/$prefix.kk-status"
     /usr/local/sbin/kikimora status >"$status_file" 2>&1 || return 1
-    /usr/local/sbin/kikimora dns status >"$WORK_DIR/$prefix.dns-status" 2>&1 || return 1
+    # The kernel may assign a new ifindex when leshy-dns0 is recreated during restart.
+    # Normalize only that ephemeral number; interface, scope, server and DNS mode stay exact.
+    /usr/local/sbin/kikimora dns status 2>&1 | sed -E 's/^Link [0-9]+/Link/' >"$WORK_DIR/$prefix.dns-status" || return 1
     safe_core_snapshot "$WORK_DIR/$prefix.core.json" || return 1
 }
 
