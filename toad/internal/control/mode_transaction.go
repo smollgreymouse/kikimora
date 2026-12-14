@@ -303,6 +303,25 @@ func (m *Manager) EnableManagedLeshy(socket, authFile string, capabilities []str
 	if err := RemoveTransitionJournal(m.stateDir); err != nil {
 		return ManagedLeshyModeStatus{}, err
 	}
+	// Publish the descriptor for the transaction we just durably committed.
+	// Role creation consults startupCommitted to decide whether it must stage
+	// an addition for the next Core start or update the live Leshy policy.
+	// Leaving the startup snapshot at Local here would route the first live
+	// managed-mode import through the synchronous service-reload path.
+	m.mu.Lock()
+	m.startupCommitted = committedManagedState{
+		Generation: to,
+		Managed:    true,
+		Marker: &managedModeMarker{
+			Schema:         managedModeMarkerSchema,
+			Socket:         socket,
+			CoreVersion:    BuildVersion,
+			ManagedZones:   append([]string{}, zoneNames...),
+			ActivationID:   activationID,
+			ModeGeneration: to,
+		},
+	}
+	m.mu.Unlock()
 	return m.ManagedLeshyMode(), nil
 }
 
@@ -449,6 +468,13 @@ func (m *Manager) DisableManagedLeshy(authFile string) (ManagedLeshyModeStatus, 
 	if err := RemoveTransitionJournal(m.stateDir); err != nil {
 		return ManagedLeshyModeStatus{}, err
 	}
+	// Keep runtime decisions aligned with the committed marker/generation
+	// pair. In particular, role creation after a live disable must use the
+	// local live-update path rather than staging an addition for a mode that
+	// no longer exists.
+	m.mu.Lock()
+	m.startupCommitted = committedManagedState{Generation: to}
+	m.mu.Unlock()
 	return m.ManagedLeshyMode(), nil
 }
 

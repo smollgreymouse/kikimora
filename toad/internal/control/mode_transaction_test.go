@@ -102,6 +102,12 @@ func TestEnableManagedLeshyWritesTheWholeTransaction(t *testing.T) {
 	if status.Mode != string(ManagedLeshyLocal) || status.Generation != 2 {
 		t.Fatalf("status after disable: %#v", status)
 	}
+	manager.mu.Lock()
+	committed := manager.startupCommitted
+	manager.mu.Unlock()
+	if committed.Managed || committed.Generation != 2 || committed.Marker != nil {
+		t.Fatalf("live disable did not publish its committed descriptor: %+v", committed)
+	}
 	if _, err := os.Stat(filepath.Join(manager.configDir, "leshy-managed.json")); !os.IsNotExist(err) {
 		t.Fatal("the marker must be gone after disable")
 	}
@@ -113,6 +119,54 @@ func TestEnableManagedLeshyWritesTheWholeTransaction(t *testing.T) {
 		if strings.Contains(string(data), forbidden) {
 			t.Fatalf("local config still carries %q:\n%s", forbidden, data)
 		}
+	}
+}
+
+func TestManagedRoleAddUsesModeCommittedByLiveEnable(t *testing.T) {
+	manager, stateDir := transactionManager(t)
+	manager.SetLeshyReloadHook(func(context.Context) error { return nil })
+
+	if _, err := manager.EnableManagedLeshy("/run/kikimora/core.sock", "", testCapabilities()); err != nil {
+		t.Fatalf("enable managed mode: %v", err)
+	}
+	manager.mu.Lock()
+	committed := manager.startupCommitted
+	manager.mu.Unlock()
+	if !committed.Managed || committed.Generation != 1 || committed.Marker == nil {
+		t.Fatalf("live enable did not publish its committed descriptor: %+v", committed)
+	}
+
+	candidatePath := writeConfigWithZone(t, t.TempDir(), "candidate", "amneziawg2", "candidate-zone")
+	candidate, err := config.Load(candidatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate.EndpointPolicy.RulePriority = 1000
+
+	manager.policyMu.Lock()
+	name, err := manager.addRoleConfigLive(context.Background(), candidate, nil)
+	manager.policyMu.Unlock()
+	if err != nil {
+		t.Fatalf("add role after live managed-mode enable: %v", err)
+	}
+	if name != "candidate" {
+		t.Fatalf("staged role name = %q, want candidate", name)
+	}
+	if _, loaded := manager.roles[name]; loaded {
+		t.Fatal("role added after live enable was enrolled before Core restart")
+	}
+	if _, err := os.Stat(filepath.Join(manager.configDir, name+".toml")); !os.IsNotExist(err) {
+		t.Fatalf("role added after live enable appeared in the active config set: %v", err)
+	}
+	if _, err := os.Stat(managedRoleStagePath(stateDir, name)); err != nil {
+		t.Fatalf("staged role TOML missing: %v", err)
+	}
+	lifecycle, err := readManagedRoleLifecycle(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lifecycle.Adds) != 1 || lifecycle.Adds[0].Role != name {
+		t.Fatalf("managed lifecycle adds = %+v, want candidate", lifecycle.Adds)
 	}
 }
 
