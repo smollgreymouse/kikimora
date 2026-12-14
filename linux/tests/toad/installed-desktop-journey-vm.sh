@@ -130,11 +130,11 @@ note "source sha: $SOURCE_SHA"
 
 JOURNEY_USER_UID="$(id -u "$JOURNEY_USER")" || fail "user $JOURNEY_USER does not exist"
 RUNTIME_DIR="/run/user/$JOURNEY_USER_UID"
-# The AT-SPI driver runs as $JOURNEY_USER (step 8 runs the journey in the user's
-# own session) and appends at-spi-steps.jsonl inside the artifact directory, so
-# root ownership of that directory aborts the journey with EACCES after the UI is
-# already up. Hand the directory to the journey account.
+# Root-protected evidence directories may have an inaccessible parent even when
+# ARTIFACT_DIR itself is user-owned. Keep AT-SPI output in the user's runtime
+# directory, then copy the completed evidence back as root.
 chown "$JOURNEY_USER_UID:$JOURNEY_USER_UID" "$ARTIFACT_DIR" 2>/dev/null || true
+JOURNEY_RUNTIME_DIR=""
 
 POLKIT_RULE="/etc/polkit-1/rules.d/49-kikimora-installed-journey.rules"
 USER_AUTOSTART="/home/$JOURNEY_USER/.config/autostart/kikimora.desktop"
@@ -145,6 +145,10 @@ PROFILES_ROUTE_MONITOR_PID=""
 cleanup() {
     rm -f "$POLKIT_RULE" 2>/dev/null || true
     rm -f "$JOURNEY_LAUNCHER" 2>/dev/null || true
+    if [[ -n "$JOURNEY_RUNTIME_DIR" && "$JOURNEY_RUNTIME_DIR" == "$RUNTIME_DIR"/kikimora-installed-journey-* ]]; then
+        rm -rf -- "$JOURNEY_RUNTIME_DIR"
+        JOURNEY_RUNTIME_DIR=""
+    fi
     if [[ -n "${PROFILES_RELOAD_PROBE_PID:-}" ]]; then
         kill "$PROFILES_RELOAD_PROBE_PID" 2>/dev/null || true
         wait "$PROFILES_RELOAD_PROBE_PID" 2>/dev/null || true
@@ -1560,13 +1564,16 @@ fi
 # ---- step 8: the AT-SPI journey as the same user with the same session ----
 # Fresh runs authorize the first-run UI and then exercise the autostart
 # control through AT-SPI. Post-reboot phases observe the persisted state.
-STEP_LOG="$ARTIFACT_DIR/at-spi-steps.jsonl"
+JOURNEY_RUNTIME_DIR="$(mktemp -d "$RUNTIME_DIR/kikimora-installed-journey.XXXXXX")"
+chown "$JOURNEY_USER_UID:$JOURNEY_USER_UID" "$JOURNEY_RUNTIME_DIR"
+chmod 0700 "$JOURNEY_RUNTIME_DIR"
+STEP_LOG="$JOURNEY_RUNTIME_DIR/at-spi-steps.jsonl"
 JOURNEY_LOG="$ARTIFACT_DIR/ui-journey.log"
 JOURNEY_ENV=(
     "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
     # The driver dumps the accessible tree it saw next to the step log when
-    # a tree-shaped assertion fails; it needs the directory to write into.
-    "JOURNEY_ARTIFACT_DIR=$ARTIFACT_DIR"
+    # a tree-shaped assertion fails; use a path traversable by the desktop user.
+    "JOURNEY_ARTIFACT_DIR=$JOURNEY_RUNTIME_DIR"
     "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
     "XDG_SESSION_TYPE=$USER_XDG_SESSION_TYPE"
 )
@@ -1582,10 +1589,9 @@ elif [[ "$PHASE" == role-config ]]; then
 elif [[ "$PHASE" == "fresh" ]]; then
     JOURNEY_RC=0
     # The journey runs as the desktop user; the log redirect must also be
-    # written by that user, or root's shell would create a root-owned file. The
-    # redirect itself is opened by this root shell into an already user-owned
-    # file, which is exactly the intent (no second identity switch).
+    # written by that user. The step log lives in the accessible runtime dir.
     install -o "$JOURNEY_USER" -g "$JOURNEY_USER" -m 0600 /dev/null "$JOURNEY_LOG"
+    install -o "$JOURNEY_USER" -g "$JOURNEY_USER" -m 0600 /dev/null "$STEP_LOG"
     # shellcheck disable=SC2024
     sudo -u "$JOURNEY_USER" env "${JOURNEY_ENV[@]}" python3 "$JOURNEY_PY" "$STEP_LOG" --autostart=on \
         >>"$JOURNEY_LOG" 2>&1 || JOURNEY_RC=$?
@@ -1623,6 +1629,10 @@ if [[ "$PHASE" == "post-reboot" && "$AUTOSTART" == "on" ]]; then
     [[ ! -e "$USER_AUTOSTART" ]] \
         || fail "autostart remains enabled after the accessible UI toggle"
     note "autostart disabled through the UI; reboot and rerun with --autostart off"
+fi
+
+if [[ -d "$JOURNEY_RUNTIME_DIR" ]]; then
+    cp -a -- "$JOURNEY_RUNTIME_DIR/." "$ARTIFACT_DIR/"
 fi
 
 # ---- step 10: collect evidence ----
