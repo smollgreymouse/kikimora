@@ -505,6 +505,8 @@ pass "row 1: role Ready, both families, generation $GEN1"
 # late.test is never queried before row 15 so the fail-closed proof there is
 # a genuine classification (the fixture answers every name identically).
 printf 'example.com
+ipv6-loss.test
+ipv6-restored.test
 late.test
 ' > /etc/kikimora/leshy/domains/primary.txt
 
@@ -854,9 +856,9 @@ until [[ "$(status_field recovery.step)" == "" ]]; do
     [[ $deadline -gt 0 ]] || die "row 14: the family-drift revalidation never settled (step=$(status_field recovery.step))"
     sleep 0.1
 done
-A_AFTER_LOSS=$(dnsq "ipv6-loss.$ZONE_DOMAIN" 1)
+A_AFTER_LOSS=$(dnsq "ipv6-loss.test" 1)
 [[ "$A_AFTER_LOSS" == "rcode=0 answers=1"* ]] || die "row 14: the A query broke after the IPv6 loss: $A_AFTER_LOSS"
-AAAA_SUPPRESSED=$(dnsq "ipv6-loss.$ZONE_DOMAIN" 28)
+AAAA_SUPPRESSED=$(dnsq "ipv6-loss.test" 28)
 [[ "$AAAA_SUPPRESSED" == "rcode=0 answers=0"* ]] || die "row 14: AAAA must be family-suppressed (NODATA) after the loss: $AAAA_SUPPRESSED"
 selected_v4_present || die "row 14: the v4 selected row disappeared during suppression"
 ip -n "$NS" address add 2001:db8:203::1/64 dev "$MANAGED_IF"
@@ -874,7 +876,7 @@ until [[ "$(status_field recovery.step)" == "" ]]; do
     [[ $deadline -gt 0 ]] || die "row 14: the IPv6 re-validation never settled (step=$(status_field recovery.step))"
     sleep 0.1
 done
-AAAA_RESTORED=$(dnsq "ipv6-restored.$ZONE_DOMAIN" 28)
+AAAA_RESTORED=$(dnsq "ipv6-restored.test" 28)
 [[ "$AAAA_RESTORED" == "rcode=0 answers=1"* ]] || die "row 14: the AAAA answer did not return after address restoration: $AAAA_RESTORED"
 pass "row 14: family suppression engaged and recovered with the address"
 

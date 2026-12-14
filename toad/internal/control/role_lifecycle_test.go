@@ -142,8 +142,10 @@ func TestLiveCreateRollsBackWhenDesiredStoreFails(t *testing.T) {
 	dir := t.TempDir()
 	one := writeConfig(t, dir, "one", "openconnect")
 	manager := hermeticLifecycleManager(t, dir, []string{one})
-	// A store whose directory cannot exist: Save fails on every call.
-	manager.SetDesiredStateStore(FileDesiredStateStore{Path: "/proc/kikimora-no/desired.json"})
+	// An injected store makes the persistence failure deterministic across
+	// operating systems; a path under /proc is not reliably unwritable on
+	// Windows and can let this rollback test pass its create unexpectedly.
+	manager.SetDesiredStateStore(&failingDesiredStateStore{})
 
 	created := manager.Handle(context.Background(), Request{
 		Version: 3, Method: "ImportTunnel",
