@@ -13526,3 +13526,34 @@ Ubuntu production readiness remain open.
   `4b5b761cedc266401ea50bc6816f681d40bfca3419cef8552972ffbf4aff6efb`.
   Следом требуется exact повтор для фиксации route event; row 16 и сценарии
   Recovering-owner, 19–21, 26 и restart row 11 остаются открытыми.
+
+## R8A — NetworkManager connectivity обновляет metric default route — 2026-12-14
+
+- Exact installed role-config source 3849 с harness `b3fb662` прошёл строки
+  15–16, включая одну безопасную правку display и одну отклонённую правку с
+  доказательством работы прежней конфигурации. Supplemental DISCONNECT на
+  Recovering owner прошёл: route authority осталась ready, selected-route
+  checkpoints, интерфейс, endpoint rule и unreachable parks удалены; роль
+  восстановлена через UI. Row 19 перезапустил UI и сохранил Core invocation.
+- Row 20 действительно перезапустил Core; роль вернулась Ready/published,
+  marker и отсутствие automatic Core restart подтвердились. Затем неизменный
+  host route guard выявил metric `20100 -> 100` и остановил прогон перед row
+  21; row 26 не запускался. Log SHA-256
+  `b8907850cdf0dbd9555ddb020b9ff2d6205a07aed86a9114a7372428ad078cd6`, steps
+  SHA-256 `05f589c85b8bf70bd63f236e0c1dc8169990a376795ba05a558477cae8c6a480`,
+  route monitor SHA-256
+  `544364f4e86c127fcff63f19b723fd7627577f5cc26e673283b13f48640ef460`.
+- `ip -ts monitor route` зафиксировал add default metric 100 в
+  `00:29:05.696806` и delete metric 20100 в `00:29:05.696857`. NetworkManager
+  записал `CONNECTED_GLOBAL` в `00:29:05.6956`; позже он записал
+  `CONNECTED_SITE` в `00:34:10`, и default route снова был metric 20100. Весь
+  цикл сохранил gateway `192.168.1.1`, interface `enp0s3` и source
+  `192.168.1.51`. Это объясняет наблюдаемое изменение как NM connectivity
+  update; тестовый route guard не менялся. На момент проверки Core/DNS active,
+  route authority ready; после fixture cleanup роль ждёт peer в Recovering.
+  Не приписывать route metric update продукту без дополнительного evidence.
+- Следующий шаг — выяснить, как провести строгую acceptance проверку при
+  нестабильном connectivity state ВМ, не менять route predicate и не менять
+  системную сеть гостя без необходимости. Строки 21, 26 и restart row 11
+  остаются открытыми; archive `/var/tmp/kikimora-r8b-*` и live staged-import
+  contract не затрагивались.

@@ -2,10 +2,10 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — exact candidate 3849 установлен; Recovering-owner installed acceptance pending — 2026-12-14
+## R8A current status — candidate 3849: rows 15–16 and Recovering DISCONNECT green; row 20 route guard open — 2026-12-14
 
 Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, статус обновлён от
-`f45d2af`.
+`b3fb662`.
 
 Предыдущий exact candidate из source `365d638` (supplemental harness `86301bf`)
 прошёл tracked `--phase role-config`: 36 PASS, включая строки 15–16, 19–21,
@@ -60,16 +60,19 @@ handshake свежим до 180 s (`REJECT_AFTER_TIME`), поэтому увел
 Обновлённый tracked harness прошёл `bash -n` на Ubuntu; SHA-256
 `b1b6a066f6a364ba3a1bbec462256717d4c5cc76a494d8986d7d2f365714bdb0`.
 Во втором exact прогоне safe reload дошёл до Ready, сохранил endpoint и marker,
-но row 15 остановился на сравнении host default/LAN path. Второй прогон с
-baseline/current диагностикой прошёл host path после row 15, затем упал после
-отклонённой правки row 16: default metric изменился с 20100 на 100 при тех же
-gateway/interface/source. После запуска metric=100 соответствует профилю
-NetworkManager, но пока не установлено, что создало переход в ходе сценария.
-Сравнение осталось строгим; добавлен `ip monitor route` с timestamp на время
-role-config и остановкой в EXIT cleanup. Instrumented harness прошёл `bash -n`
-на Ubuntu, SHA-256 `4b5b761cedc266401ea50bc6816f681d40bfca3419cef8552972ffbf4aff6efb`.
-Новый exact installed phase нужен для фиксации момента изменения и завершения
-row 16, Recovering-owner DISCONNECT и строк 19–21/26.
+Прогон `a4f0336` остановился на row 15 host path guard; следующий прогон
+`f45d2af` прошёл row 15, затем остановился на том же guard после rejected edit
+row 16. Добавлена запись baseline/current, после чего следующий exact прогон
+`b3fb662` прошёл rows 15–16, supplemental Recovering-owner DISCONNECT и row 19.
+На row 20 guard отказал при смене default metric `20100 -> 100`; gateway,
+interface и source не менялись. В тот же момент NetworkManager записал
+`CONNECTED_GLOBAL`, а netlink monitor увидел add metric 100 и delete metric
+20100; при последующем `CONNECTED_SITE` маршрут снова был metric 20100. Это
+сильное свидетельство динамического NetworkManager connectivity update, но
+acceptance gate остаётся строгим и row 20 пока красный. Rows 21/26 не начаты.
+Log SHA-256 `b8907850cdf0dbd9555ddb020b9ff2d6205a07aed86a9114a7372428ad078cd6`,
+steps `05f589c85b8bf70bd63f236e0c1dc8169990a376795ba05a558477cae8c6a480`,
+monitor `544364f4e86c127fcff63f19b723fd7627577f5cc26e673283b13f48640ef460`.
 
 R8A остаётся открытым. Возврат на `default` оставляет роль B Ready, поскольку
 default-профиль включает все роли; это не подтверждённое нарушение границы
