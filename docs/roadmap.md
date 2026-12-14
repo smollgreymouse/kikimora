@@ -16,6 +16,8 @@ Exact-source `go test -p=1 -count=1 ./...` passed (`RC=0`, log SHA-256 `b42e8ce4
 
 R8A is closed. Next execute R8B, then R8C -> P1R2 -> X1R2. Native C8R remains downstream and untouched. Real-provider OpenConnect G2 and exact-source R8B recovery/route matrices are still open; the OpenConnect password remains required before that fixture can be uploaded. Do not delete `/var/tmp/kikimora-r8b-*` archives.
 
+R8B first exact-source matrix passed on `1cdbe83`: `mode-transition-crash-vm.sh` returned `RC=0`, `PASS=27 FAIL=0` across nine enable and nine disable crash boundaries plus eight negative cases. The final route/rule baseline was unchanged; Core, Leshy, Leshy-DNS and GDM were active, route authority was ready, and the mode journal was absent after cleanup. Log SHA-256 `765a60d8812783a5a301a956454ebfa203176fdbf8a423d7193e0ef7cbe9e5fe`; tagged Core SHA-256 `6ed9bcc1ac76ae2c339254ea75d2a67225d63e36b62efdedab68bf3bd0b02738`; harness SHA-256 `bb1f7adc299c46ee644b3234253e9575d56bad5a280c20c414306cc4ea149c2b`. R8B remains open for its remaining exact-source matrices and live-provider acceptance.
+
 Предыдущий статус exact `1174a10`:
 
 ## Предыдущий статус — exact `1174a10`: rows 7–16,18 green; row 17 red; stale-snapshot fix ещё не установлен — 2026-12-14
