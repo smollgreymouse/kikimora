@@ -154,6 +154,7 @@ jobs:
         run: |
           sudo mkdir -p /etc/kikimora/leshy
           sudo chown -R "$(id -un):$(id -gn)" /etc/kikimora
+          sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /run/kikimora
       - name: Symbol and string absence proof
         run: |
           set -euo pipefail

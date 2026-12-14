@@ -78,6 +78,12 @@ route_failure_mode = "servfail"
 TOML
 printf 'example.com\n' > /etc/kikimora/leshy/domains/primary.txt
 
+cat > "$ROOT/ownership.conf" <<'OWN'
+routing_owner = "go"
+tunnel_owner = "go"
+endpoint_owner = "go"
+OWN
+
 ip netns exec "$NS" env KK_SMOKE=1 python3 "$FIXTURES/dns-stub.py" &
 STUB_PID=$!
 
@@ -86,14 +92,26 @@ ip netns exec "$NS" "$KK" serve \
     --state-dir "$ROOT/state" \
     --leshy-publication-dir "$ROOT/leshy-vpn" \
     --config-dir "$ROOT/config" \
-    --leshy-reload=false &
+    --ownership-config "$ROOT/ownership.conf" \
+    --bypass-config "$ROOT/state/bypass-mode.json" \
+    --leshy-startup-gate-socket "$ROOT/leshy-startup.sock" \
+    --leshy-reload=false >"$ROOT/core.log" 2>&1 &
 CORE_PID=$!
 
-sleep 1
+if ! "$KK" wait-startup --socket "$SOCKET" --timeout 30s; then
+    echo "FAIL: the core did not prove startup policy before managed mode enable" >&2
+    tail -50 "$ROOT/core.log" >&2 || true
+    exit 1
+fi
 "$KK" leshy-mode enable --leshy "$LESHY" --socket "$SOCKET" \
     --auth-file "$ROOT/state/control-route-auth.key" \
     --control-socket "$SOCKET" \
-    || { echo "FAIL: leshy-mode enable failed"; exit 1; }
+    || {
+        echo "FAIL: leshy-mode enable failed" >&2
+        "$KK" status --socket "$SOCKET" --json >&2 || true
+        tail -50 "$ROOT/core.log" >&2 || true
+        exit 1
+    }
 grep -q '^kikimora_activation_id' /etc/kikimora/leshy/config.toml \
     || { echo "FAIL: the generated managed config carries no activation fence"; exit 1; }
 

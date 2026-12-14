@@ -4061,14 +4061,16 @@ func TestNetworkManagerManagedBlocksAndUnblockedByWatcher(t *testing.T) {
 // scriptedNMVerifier implements both ManagedInterfaceVerifier and
 // ManagedInterfaceWatcher with scripted attempt behavior.
 type scriptedNMVerifier struct {
-	mu         sync.Mutex
-	state      platform.ManagedInterfaceOwnership
-	err        error
-	swMu       sync.Mutex
-	swAttempts int
-	swEvents   chan struct{}
-	callLog    []string
-	callMu     sync.Mutex
+	mu                     sync.Mutex
+	state                  platform.ManagedInterfaceOwnership
+	err                    error
+	swMu                   sync.Mutex
+	swAttempts             int
+	swEvents               chan struct{}
+	firstWatchStarted      chan struct{}
+	allowFirstWatchFailure chan struct{}
+	callLog                []string
+	callMu                 sync.Mutex
 }
 
 func (v *scriptedNMVerifier) logCall(msg string) {
@@ -4096,7 +4098,13 @@ func (v *scriptedNMVerifier) WatchManagedInterfaces(ctx context.Context, events 
 	v.logCall(fmt.Sprintf("Watch attempt %d", attempt))
 
 	if attempt == 1 {
-		return errors.New("first watch attempt failed")
+		close(v.firstWatchStarted)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-v.allowFirstWatchFailure:
+			return errors.New("first watch attempt failed")
+		}
 	}
 	// Second attempt: stay alive and accept events.
 	for {
@@ -4120,8 +4128,10 @@ func TestNetworkManagerWatcherReconnects(t *testing.T) {
 	dir := t.TempDir()
 
 	fakeNM := &scriptedNMVerifier{
-		state:    platform.ManagedInterfaceOwnership{Present: false, Managed: false},
-		swEvents: make(chan struct{}, 8),
+		state:                  platform.ManagedInterfaceOwnership{Present: false, Managed: false},
+		swEvents:               make(chan struct{}, 8),
+		firstWatchStarted:      make(chan struct{}),
+		allowFirstWatchFailure: make(chan struct{}),
 	}
 
 	manager, err := newManagerWithDeps(
@@ -4136,23 +4146,30 @@ func TestNetworkManagerWatcherReconnects(t *testing.T) {
 	}
 	defer manager.Close()
 
-	// First failure should make NM observer unhealthy.
-	// The watcher sets healthy=true before calling Watch, so the test may
-	// initially see healthy=true before the error propagates.
+	// Hold the first watcher open until the test has observed its healthy state;
+	// this makes the unhealthy transition and reconnect assertion deterministic.
+	select {
+	case <-fakeNM.firstWatchStarted:
+	case <-time.After(8 * time.Second):
+		t.Fatal("first NetworkManager watch attempt did not start")
+	}
+	if !manager.Snapshot().Observers.NetworkManagerHealthy {
+		t.Fatal("NM observer should be healthy while the first watch is running")
+	}
+	close(fakeNM.allowFirstWatchFailure)
 	waitForCondition(t, 8*time.Second, 20*time.Millisecond,
 		func() bool { return !manager.Snapshot().Observers.NetworkManagerHealthy },
 	)
-	if manager.Snapshot().Observers.NetworkManagerHealthy {
-		snap := manager.Snapshot()
-		t.Fatalf("NM observer should be unhealthy after first watch failure: obs=%#v", snap.Observers)
-	}
 
 	// Second attempt should occur after bounded backoff and observer becomes healthy.
 	waitForCondition(t, 8*time.Second, 20*time.Millisecond,
 		func() bool { return manager.Snapshot().Observers.NetworkManagerHealthy },
 	)
-	if !manager.Snapshot().Observers.NetworkManagerHealthy {
-		t.Fatal("NM observer should be healthy after reconnect")
+	fakeNM.swMu.Lock()
+	attempts := fakeNM.swAttempts
+	fakeNM.swMu.Unlock()
+	if attempts < 2 {
+		t.Fatalf("NM observer became healthy without reconnecting: watch attempts=%d", attempts)
 	}
 
 	// Send an event and verify EnsureUnmanaged is called.

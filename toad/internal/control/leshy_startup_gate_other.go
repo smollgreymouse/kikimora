@@ -27,6 +27,10 @@ func waitForCoreStartupBarrier(string, time.Duration) error {
 	return fmt.Errorf("the Core startup barrier is supported only on Linux")
 }
 
+func leshyUnitJob() (id, jobType string, active bool, err error) {
+	return "", "", false, fmt.Errorf("Leshy systemd unit jobs are supported only on Linux")
+}
+
 func platformReadLeshyServiceIdentity() (leshyServiceIdentity, error) {
 	return leshyServiceIdentity{}, fmt.Errorf("Leshy systemd identity is supported only on Linux")
 }

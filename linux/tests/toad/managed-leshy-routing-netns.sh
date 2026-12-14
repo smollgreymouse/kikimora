@@ -670,8 +670,9 @@ if [[ "$SUITE" == "full" ]]; then
     mkdir -p "$ROOT/barrier"
     rm -f "$ROOT/barrier"/primary.*.waiting "$ROOT/barrier"/primary.*.continue
     touch "$ROOT/barrier/armed"
-    selected_v4_present && selected_v6_present \
-        || die "row 12/13 setup: tagged core did not restore the selected routes"
+    if ! selected_v4_present || ! selected_v6_present; then
+        die "row 12/13 setup: tagged core did not restore the selected routes"
+    fi
 
     note "row 12: managed recovery proves park/withdraw/restore ordering"
     TOAD_PID=$(status_field pid)
@@ -682,36 +683,43 @@ if [[ "$SUITE" == "full" ]]; then
         wait_for_barrier "$step"
         case "$step" in
             park)
-                selected_v4_present && selected_v6_present \
-                    || die "row 12: selected routes must coexist with parks after Park"
-                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
-                    || die "row 12: exact IPv4/IPv6 parks are missing after Park"
+                if ! selected_v4_present || ! selected_v6_present; then
+                    die "row 12: selected routes must coexist with parks after Park"
+                fi
+                if [[ "$(status_field parking.count)" == "0" ]] || ! park_v4_present || ! park_v6_present; then
+                    die "row 12: exact IPv4/IPv6 parks are missing after Park"
+                fi
                 ;;
             withdraw-selected)
-                selected_v4_present && die "row 12: /32 survived WithdrawSelected"
-                selected_v6_present && die "row 12: /128 survived WithdrawSelected"
-                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
-                    || die "row 12: exact parks did not protect both prefixes after WithdrawSelected"
+                if selected_v4_present; then die "row 12: /32 survived WithdrawSelected"; fi
+                if selected_v6_present; then die "row 12: /128 survived WithdrawSelected"; fi
+                if [[ "$(status_field parking.count)" == "0" ]] || ! park_v4_present || ! park_v6_present; then
+                    die "row 12: exact parks did not protect both prefixes after WithdrawSelected"
+                fi
                 ;;
             restore-selected)
-                selected_v4_present && selected_v6_present \
-                    || die "row 12: selected routes were not restored before park retirement"
-                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
-                    || die "row 12: parks retired before selected-route restoration"
+                if ! selected_v4_present || ! selected_v6_present; then
+                    die "row 12: selected routes were not restored before park retirement"
+                fi
+                if [[ "$(status_field parking.count)" == "0" ]] || ! park_v4_present || ! park_v6_present; then
+                    die "row 12: parks retired before selected-route restoration"
+                fi
                 ;;
             observe-restoration)
-                selected_v4_present && selected_v6_present \
-                    || die "row 12: selected routes disappeared during restoration proof"
-                [[ "$(status_field parking.count)" == "0" ]] \
-                    && ! park_v4_present && ! park_v6_present \
-                    || die "row 12: parks survived ObserveRestore"
+                if ! selected_v4_present || ! selected_v6_present; then
+                    die "row 12: selected routes disappeared during restoration proof"
+                fi
+                if [[ "$(status_field parking.count)" != "0" ]] || park_v4_present || park_v6_present; then
+                    die "row 12: parks survived ObserveRestore"
+                fi
                 ;;
             unfreeze-selected)
-                selected_v4_present && selected_v6_present \
-                    || die "row 12: selected routes disappeared before unfreeze"
-                [[ "$(status_field parking.count)" == "0" ]] \
-                    && ! park_v4_present && ! park_v6_present \
-                    || die "row 12: parking remained active at unfreeze"
+                if ! selected_v4_present || ! selected_v6_present; then
+                    die "row 12: selected routes disappeared before unfreeze"
+                fi
+                if [[ "$(status_field parking.count)" != "0" ]] || park_v4_present || park_v6_present; then
+                    die "row 12: parking remained active at unfreeze"
+                fi
                 [[ "$(status_field state)" == "Ready" && "$(status_field recovery.step)" == "" ]] \
                     || die "row 12: Ready finalization or recovery-step clear did not precede the unfreeze barrier"
                 capture_selected_route_diagnostics row12-unfreeze-selected
@@ -746,16 +754,19 @@ if [[ "$SUITE" == "full" ]]; then
         wait_for_barrier "$step"
         case "$step" in
             park)
-                selected_v4_present && selected_v6_present \
-                    || die "row 13: selected routes must coexist with parks after Park"
-                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
-                    || die "row 13: exact parks are missing after Park"
+                if ! selected_v4_present || ! selected_v6_present; then
+                    die "row 13: selected routes must coexist with parks after Park"
+                fi
+                if [[ "$(status_field parking.count)" == "0" ]] || ! park_v4_present || ! park_v6_present; then
+                    die "row 13: exact parks are missing after Park"
+                fi
                 ;;
             withdraw-selected)
-                selected_v4_present && die "row 13: /32 survived WithdrawSelected"
-                selected_v6_present && die "row 13: /128 survived WithdrawSelected"
-                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
-                    || die "row 13: exact parks are not winning after WithdrawSelected"
+                if selected_v4_present; then die "row 13: /32 survived WithdrawSelected"; fi
+                if selected_v6_present; then die "row 13: /128 survived WithdrawSelected"; fi
+                if [[ "$(status_field parking.count)" == "0" ]] || ! park_v4_present || ! park_v6_present; then
+                    die "row 13: exact parks are not winning after WithdrawSelected"
+                fi
                 ip -n "$NS" link del "$MANAGED_IF" \
                     || die "row 13: could not remove the old managed fixture interface"
                 ip -n "$NS" link add "$MANAGED_IF" type dummy \
@@ -766,30 +777,35 @@ if [[ "$SUITE" == "full" ]]; then
                 RECREATED_IFINDEX=$(ip -n "$NS" -o link show "$MANAGED_IF" | cut -d: -f1)
                 [[ "$RECREATED_IFINDEX" =~ ^[1-9][0-9]*$ && "$RECREATED_IFINDEX" != "$TOAD_IFINDEX_BEFORE" ]] \
                     || die "row 13: recreated interface did not get a new ifindex ($TOAD_IFINDEX_BEFORE -> $RECREATED_IFINDEX)"
-                park_v4_present && park_v6_present \
-                    || die "row 13: parks disappeared while the interface was replaced"
+                if ! park_v4_present || ! park_v6_present; then
+                    die "row 13: parks disappeared while the interface was replaced"
+                fi
                 ;;
             restore-selected)
                 [[ "$(status_field interface.ifindex)" == "$RECREATED_IFINDEX" ]] \
                     || die "row 13: Toad did not observe the recreated interface before selected restore"
-                selected_v4_present && selected_v6_present \
-                    || die "row 13: selected routes were not restored to the recreated interface"
-                [[ "$(status_field parking.count)" != "0" ]] && park_v4_present && park_v6_present \
-                    || die "row 13: parks retired before restored routes were observed"
+                if ! selected_v4_present || ! selected_v6_present; then
+                    die "row 13: selected routes were not restored to the recreated interface"
+                fi
+                if [[ "$(status_field parking.count)" == "0" ]] || ! park_v4_present || ! park_v6_present; then
+                    die "row 13: parks retired before restored routes were observed"
+                fi
                 ;;
             observe-restoration)
-                selected_v4_present && selected_v6_present \
-                    || die "row 13: selected routes disappeared during restoration proof"
-                [[ "$(status_field parking.count)" == "0" ]] \
-                    && ! park_v4_present && ! park_v6_present \
-                    || die "row 13: parks survived ObserveRestore"
+                if ! selected_v4_present || ! selected_v6_present; then
+                    die "row 13: selected routes disappeared during restoration proof"
+                fi
+                if [[ "$(status_field parking.count)" != "0" ]] || park_v4_present || park_v6_present; then
+                    die "row 13: parks survived ObserveRestore"
+                fi
                 ;;
             unfreeze-selected)
-                selected_v4_present && selected_v6_present \
-                    || die "row 13: selected routes disappeared before unfreeze"
-                [[ "$(status_field parking.count)" == "0" ]] \
-                    && ! park_v4_present && ! park_v6_present \
-                    || die "row 13: parking remained active at unfreeze"
+                if ! selected_v4_present || ! selected_v6_present; then
+                    die "row 13: selected routes disappeared before unfreeze"
+                fi
+                if [[ "$(status_field parking.count)" != "0" ]] || park_v4_present || park_v6_present; then
+                    die "row 13: parking remained active at unfreeze"
+                fi
                 [[ "$(status_field state)" == "Ready" && "$(status_field recovery.step)" == "" ]] \
                     || die "row 13: Ready finalization or recovery-step clear did not precede the unfreeze barrier"
                 ;;
@@ -812,8 +828,9 @@ if [[ "$SUITE" == "full" ]]; then
         || die "row 13: Toad did not retain the recreated ifindex ($TOAD_IFINDEX_BEFORE -> $TOAD_IFINDEX_AFTER)"
     [[ "$CHECKPOINT_IFINDEX_AFTER" == "$TOAD_IFINDEX_AFTER" ]] \
         || die "row 13: checkpoint owns ifindex $CHECKPOINT_IFINDEX_AFTER, device is $TOAD_IFINDEX_AFTER"
-    selected_v4_present && selected_v6_present \
-        || die "row 13: selected routes were not restored on the recreated interface"
+    if ! selected_v4_present || ! selected_v6_present; then
+        die "row 13: selected routes were not restored on the recreated interface"
+    fi
     pass "row 13: recovery replaced ifindex $TOAD_IFINDEX_BEFORE with $TOAD_IFINDEX_AFTER and restored ownership"
     A_RESTORED=$(dnsq "$ZONE_DOMAIN" 1)
     [[ "$A_RESTORED" == "rcode=0 answers=1"* ]] || die "row 13: the A query broke after the recovery: $A_RESTORED"
@@ -903,8 +920,9 @@ if [[ "$SUITE" == "full" ]]; then
         || die "row 16: restarted Core did not reconstruct both checkpointed selected routes"
     [[ "$(status_field selected_routes.active)" == "2" ]] \
         || die "row 16: restarted Core did not restore both checkpointed ownership records"
-    selected_v4_present && selected_v6_present \
-        || die "row 16: the restarted Core did not retain both exact selected kernel routes"
+    if ! selected_v4_present || ! selected_v6_present; then
+        die "row 16: the restarted Core did not retain both exact selected kernel routes"
+    fi
     pass "row 16: the new Core reconstructed both checkpointed ownership records without DNS"
 else
     # The hosted suite skips the tagged recovery barriers (rows 12-13) and the
