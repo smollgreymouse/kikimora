@@ -1136,11 +1136,17 @@ def profile_step_disconnect_all(app, window):
 
 
 def profile_step_role_remove(app, window, role):
-    """Row 18: delete a stopped non-owner role through its detail drawer."""
-    card = [n for n in named_nodes(app, role, BUTTON_ROLES) if is_showing(n)]
+    """W6.7 row 17: delete a stopped non-owner role through its detail drawer."""
+    # Removal rows can follow a successful display-name edit. The Core id is
+    # stable, but the role card's Accessible.name is the current display name.
+    # Keep the names captured before deletion so both lookup and disappearance
+    # verification use the same identity set.
+    role_names = role_accessible_names(role)
+    card = [node for name in role_names
+            for node in named_nodes(app, name, BUTTON_ROLES) if is_showing(node)]
     if not card:
-        raise RuntimeError("no showing card for role %r; %s; tree: %s"
-                           % (role, describe_named(window, role),
+        raise RuntimeError("no showing card for role %r (accessible names %r); tree: %s"
+                           % (role, role_names,
                               dump_tree(window, "role-remove")))
     # The tree keeps a stale copy of every drawer control after it closed, so
     # the removal button's presence says nothing. The drawer is open when its
@@ -1176,7 +1182,8 @@ def profile_step_role_remove(app, window, role):
                            % (role, CONFIRM_REMOVE, dump_tree(window, "role-remove")))
     invoke_action(confirm[0], "click")
     gone = wait_until(
-        lambda: not [n for n in named_nodes(app, role) if is_showing(n)], 20.0)
+        lambda: not [node for name in role_names
+                     for node in named_nodes(app, name) if is_showing(node)], 20.0)
     if gone:
         log_step("profile-role-remove", True, "role %r removed through the drawer" % role)
         return

@@ -13557,3 +13557,49 @@ Ubuntu production readiness remain open.
   системную сеть гостя без необходимости. Строки 21, 26 и restart row 11
   остаются открытыми; archive `/var/tmp/kikimora-r8b-*` и live staged-import
   contract не затрагивались.
+
+## R8A — причина quarantine на direct handover и исправление — 2026-12-14
+
+- Диагностический `--phase profiles` на установленном кандидате source
+  `3849b386a9d6d8cb26e266ccf2968c7c2e9257f5` прошёл rows 7–16 и 18. Row 17
+  завершился `RC=1` при удалении остановленной `role-a`: Core сообщил
+  `foreign same-prefix row ... unauthorized park row` для
+  `91.189.91.62/32`. VM log
+  `/var/tmp/kikimora-r8a-3849-profiles-diag/profiles-run-20261214-2.log`,
+  SHA-256 `ebb95d30a12a445c997df69f8ce864ac1df5a9826b76568629e7066ad6a67bcc`;
+  timeline SHA-256
+  `85d26ece9416f8d7f8edf56b8511043e490cf577832c5d2ceeb614b4e081f770`;
+  route monitor SHA-256
+  `77fcba668af298cc4b3f6e52c1928018be0519b2f30fc554ca84b3a5cfcb4071`.
+- Timeline показывает `default:direct` с `01:29:10.813` до `01:29:13.874`,
+  а затем DISCONNECT role-a; route monitor зафиксировал установку exact
+  unreachable parks в `01:29:13.990–01:29:14.095` и их удаление в
+  `01:29:14.884–01:29:14.955`. UI начала удаление role-a в `01:29:23.131`,
+  когда park уже отсутствовал. Это изолировало источник сохранённого
+  quarantine до краткого прямого handover, а не до произвольного позднего
+  route row.
+- Причина в `bypassHandoverAuditDeferred`: проверка учитывала только target
+  role. У direct handover target role пуст, поэтому source record попадал в
+  обычный `PlanSelectedRoute` во время временного authorized park, и аудит
+  ошибочно переводил роль в integrity quarantine. Добавлена отдельная узкая
+  ветка для source: совпадают source role, prefix, source kind, route/owned
+  identity, park identity (если он уже записан), активный переход с теми же
+  journal ID, activation ID, from-role и target `direct`, плюс activation и
+  mode-generation fence. Неподходящая identity завершается ошибкой; обычные
+  planner и fresh final proof handover не менялись.
+- Новый regression `TestBypassHandoverToDirectDefersExactSourceAudit` был
+  красным до исправления (`the exact source record was not deferred`), log
+  SHA-256 `17a5c928c95c63704887e2bceaee2042468510fccc4e7b858ac095cfd2540d80`;
+  после исправления зелёный, log SHA-256
+  `7d5a176c043f850666bafa53b0cad6f33f4eb870b0fb4bac330bc53ac2bdeea4`.
+  `go test ./internal/control -count=1` прошёл за 58.657 s (log SHA-256
+  `61732f995080ff9d971e267f457cb84676b19c5c301842100f5dcec0a6b38d74`),
+  `go test -p=1 -count=1 ./...` прошёл целиком (log SHA-256
+  `448fce202edeb87e708ff4cf2e4abc8c0af40dda3f9fd0ff0a9ce55edfab92a1`),
+  `go vet ./...` завершился с RC=0 без сообщений.
+- Исправление проверено на Ubuntu checkout через штатный `scripts/lab/vm.py`.
+  Установленный deb/UI пока остался кандидатом 3849 без этого изменения;
+  требуется собрать и установить exact candidate, восстановить VM через
+  штатный продуктовый путь и повторить tracked `profiles` и `role-config`.
+  Строки 19–21, 26, restart row 11 и закрытие R8A не засчитаны; архивы
+  `/var/tmp/kikimora-r8b-*` не тронуты, live staged-import не реализован.

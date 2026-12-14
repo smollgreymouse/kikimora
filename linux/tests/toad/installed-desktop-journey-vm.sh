@@ -291,7 +291,13 @@ profiles_probe_after_generation() {
     return 1
 }
 
-profiles_row() { printf '\nROW %s\n' "$1" | tee -a "$PROFILES_STEPS_LOG"; }
+profiles_trace() {
+    printf '%s %s\n' "$(date --iso-8601=ns)" "$*" >>"$ARTIFACT_DIR/profiles-timeline.log"
+}
+profiles_row() {
+    profiles_trace "ROW $1"
+    printf '\nROW %s\n' "$1" | tee -a "$PROFILES_STEPS_LOG"
+}
 profiles_no_restart() {
     # profiles_no_restart <rows>: the core unit kept its invocation since the
     # last controlled start. The systemd invocation changes on every start,
@@ -338,14 +344,19 @@ sys.exit(0 if any(a["role"] == sys.argv[1] for a in json.load(open(sys.argv[2]))
     # authority. The UI reconnects on its own; the step waits for its button.
     profiles_ui_step "wait-mutation"
 }
-profiles_note() { printf '    %s\n' "$*" | tee -a "$PROFILES_STEPS_LOG"; }
+profiles_note() {
+    profiles_trace "NOTE $*"
+    printf '    %s\n' "$*" | tee -a "$PROFILES_STEPS_LOG"
+}
 
 profiles_check() {
     # profiles_check <label> <command...>: record the outcome, fail closed.
     local label="$1"; shift
     if "$@" >>"$PROFILES_CHECKS_LOG" 2>&1; then
+        profiles_trace "PASS $label"
         printf '    PASS %s\n' "$label" | tee -a "$PROFILES_STEPS_LOG"
     else
+        profiles_trace "FAIL $label"
         printf '    FAIL %s (see %s)\n' "$label" "$PROFILES_CHECKS_LOG" | tee -a "$PROFILES_STEPS_LOG"
         fail "profiles: $label"
     fi
@@ -371,9 +382,11 @@ for path in sorted(root.glob("*/selected-routes.json")):
 profiles_ui_step() {
     # profiles_ui_step <journey step>: one driver process as the desktop user.
     local step="$1" rc=0
+    profiles_trace "UI START $step"
     # shellcheck disable=SC2024  # root appends the evidence; the driver runs as the desktop user.
     sudo -u "$JOURNEY_USER" env "${JOURNEY_ENV[@]}" python3 "$JOURNEY_PY" \
         "$ARTIFACT_DIR/at-spi-steps.jsonl" "--profile=$step" >>"$JOURNEY_LOG" 2>&1 || rc=$?
+    profiles_trace "UI EXIT $step rc=$rc"
     [[ "$rc" -eq 0 ]] || fail "profiles: the installed UI did not complete '$step' (exit $rc, see $JOURNEY_LOG)"
     grep -Fq "profiles_ok" "$JOURNEY_LOG" || fail "profiles: '$step' has no profiles_ok verdict"
     profiles_note "UI: $step"
@@ -402,29 +415,54 @@ profiles_launch_ui() {
 profiles_host_path() {
     # What must survive the whole phase: the host's own default route and the
     # path to its underlay gateway. Selected routes and the endpoint rule of
-    # a running role are the product's own and are asserted separately.
+    # a running role are the product's own and are asserted separately. A
+    # lone default route may receive a new DHCP metric without changing that
+    # physical path; route-watch has the same gateway+device contract.
     local gateway
     gateway="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | head -1)"
-    PROFILES_HOST_DEFAULT="$(ip -4 route show default)"
+    PROFILES_HOST_DEFAULT_RAW="$(ip -4 route show default)"
+    PROFILES_HOST_DEFAULT="$(profiles_default_route_identity "$PROFILES_HOST_DEFAULT_RAW")"
     PROFILES_HOST_LAN="$(ip -4 route get "$gateway" 2>/dev/null | head -1)"
-    printf '%s\n' "$PROFILES_HOST_DEFAULT" >"$ARTIFACT_DIR/host-path-default-baseline.txt"
+    printf '%s\n' "$PROFILES_HOST_DEFAULT_RAW" >"$ARTIFACT_DIR/host-path-default-baseline.txt"
+    printf '%s\n' "$PROFILES_HOST_DEFAULT" >"$ARTIFACT_DIR/host-path-default-identity-baseline.txt"
     printf '%s\n' "$PROFILES_HOST_LAN" >"$ARTIFACT_DIR/host-path-lan-baseline.txt"
 }
 
+profiles_default_route_identity() {
+    local routes="$1" route_count
+    route_count="$(awk 'NF { count++ } END { print count + 0 }' <<<"$routes")"
+    if [[ "$route_count" -eq 1 ]]; then
+        # With one default candidate, its metric cannot select a different
+        # underlay. Preserve every other route attribute in the identity.
+        sed -E 's/(^|[[:space:]])metric[[:space:]]+[0-9]+/\1metric <dynamic>/g' <<<"$routes"
+        return
+    fi
+    # Multiple defaults can use metric ordering to select a different path;
+    # keep their complete route records strict in that case.
+    printf '%s\n' "$routes"
+}
+
 profiles_host_path_unchanged() {
-    local gateway current_default current_lan
+    local gateway current_default_raw current_default current_lan
     gateway="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | head -1)"
-    current_default="$(ip -4 route show default)"
+    current_default_raw="$(ip -4 route show default)"
+    current_default="$(profiles_default_route_identity "$current_default_raw")"
     current_lan="$(ip -4 route get "$gateway" 2>/dev/null | head -1)"
     if [[ -n "$PROFILES_HOST_LAN" && "$current_default" == "$PROFILES_HOST_DEFAULT" \
         && "$current_lan" == "$PROFILES_HOST_LAN" ]]; then
+        if [[ "$current_default_raw" != "$PROFILES_HOST_DEFAULT_RAW" ]]; then
+            {
+                printf 'baseline default: <%s>\n' "$PROFILES_HOST_DEFAULT_RAW"
+                printf 'current default: <%s>\n' "$current_default_raw"
+            } >>"$ARTIFACT_DIR/host-route-metadata-changes.log"
+        fi
         return 0
     fi
     {
-        printf 'baseline default: <%s>\nbaseline gateway path: <%s>\n' \
-            "$PROFILES_HOST_DEFAULT" "$PROFILES_HOST_LAN"
-        printf 'current default: <%s>\ncurrent gateway path: <%s>\n' \
-            "$current_default" "$current_lan"
+        printf 'baseline default: <%s>\nbaseline default identity: <%s>\nbaseline gateway path: <%s>\n' \
+            "$PROFILES_HOST_DEFAULT_RAW" "$PROFILES_HOST_DEFAULT" "$PROFILES_HOST_LAN"
+        printf 'current default: <%s>\ncurrent default identity: <%s>\ncurrent gateway path: <%s>\n' \
+            "$current_default_raw" "$current_default" "$current_lan"
     } >>"$ARTIFACT_DIR/host-path-mismatch.log"
     return 1
 }
@@ -460,6 +498,10 @@ run_profiles_journey() {
     PROFILES_CHECKS_LOG="$ARTIFACT_DIR/profiles-checks.log"
     : >"$PROFILES_STEPS_LOG"
     : >"$PROFILES_CHECKS_LOG"
+    : >"$ARTIFACT_DIR/profiles-timeline.log"
+    ip -ts monitor route >"$ARTIFACT_DIR/profiles-route-monitor.log" 2>&1 &
+    PROFILES_ROUTE_MONITOR_PID=$!
+    profiles_trace "route monitor started pid=$PROFILES_ROUTE_MONITOR_PID"
 
     profiles_row "preconditions"
     systemctl is-active --quiet kikimora-core.service || fail "profiles: kikimora-core.service is not active"
@@ -726,8 +768,8 @@ run_profiles_journey() {
     profiles_row "17: remove the stopped non-owner roles live"
     # Row 14 leaves the first role as the default owner and the second one
     # Ready. An owner cannot be retired, and a loaded role is not a "stopped
-    # non-owner" (09G W6.7 row 17): the second role is stopped through its own
-    # action and the saved preference goes back to direct before the removals.
+    # non-owner" (09G W6.7 row 17): return the default preference to direct,
+    # then stop both connected roles through their own actions before removal.
     profiles_snapshot
     if [[ "$(profiles_field "$PROFILES_ROLE_B" "r.get(\"desired_enabled\")")" == "True" ]]; then
         profiles_ui_step "role-action:$PROFILES_ROLE_B:DISCONNECT"
@@ -737,6 +779,10 @@ run_profiles_journey() {
         profiles_ui_step "default:direct"
         profiles_wait_role "$PROFILES_ROLE" "s[\"bypass_mode\"] if s[\"bypass_mode\"] == \"direct\" and s[\"profile_defaults\"][\"default\"] == \"direct\" and not s[\"composition_transition\"][\"active\"] else None" 30 "bypass mode, profile default after the preference returned to direct"
         profiles_ui_step "wait-mutation"
+    fi
+    if [[ "$(profiles_field "$PROFILES_ROLE" "r.get(\"desired_enabled\")")" == "True" ]]; then
+        profiles_ui_step "role-action:$PROFILES_ROLE:DISCONNECT"
+        profiles_wait_role "$PROFILES_ROLE" "r[\"state\"] if r[\"state\"] == \"Stopped\" and not r.get(\"desired_enabled\") else None" 60 "first role state before removal"
     fi
     profiles_ui_step "role-remove:$PROFILES_ROLE"
     for _ in $(seq 1 30); do

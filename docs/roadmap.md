@@ -2,7 +2,9 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — candidate 3849: rows 15–16 and Recovering DISCONNECT green; row 20 route guard open — 2026-12-14
+## R8A current status — direct-handover fix green in source; installed retest pending — 2026-12-14
+
+На installed candidate source 3849 диагностический `--phase profiles` прошёл rows 7–16 и 18, но row 17 выявил quarantine при direct handover. Узкий source fix прошёл красный/зелёный regression, полный `internal/control`, `go test ./...` и `go vet ./...` на Ubuntu. Установленный deb/UI пока остался старым кандидатом 3849; новый exact package и повтор acceptance ещё не выполнены.
 
 Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, статус обновлён от
 `b3fb662`.

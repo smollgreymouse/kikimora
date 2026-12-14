@@ -1846,9 +1846,10 @@ func (m *SelectedRouteManager) bypassHandoverSourceRole() (string, error) {
 	return journal.BypassHandover.SourceRole, nil
 }
 
-// bypassHandoverAuditDeferred reports whether one exact target bypass record
-// is still owned by an unfinished durable handover. The audit must not run the
-// ordinary planner for that record until park removal is durably proven.
+// bypassHandoverAuditDeferred reports whether one exact source or target
+// bypass record is still owned by an unfinished durable handover. The audit
+// must not run the ordinary planner for that record until park removal is
+// durably proven.
 func (m *SelectedRouteManager) bypassHandoverAuditDeferred(role string, record routing.SelectedRoute) (bool, error) {
 	if record.Role != role || record.Zone != config.BypassList || record.Prefix == (netip.Prefix{}) {
 		return false, nil
@@ -1861,15 +1862,29 @@ func (m *SelectedRouteManager) bypassHandoverAuditDeferred(role string, record r
 	if err != nil {
 		return false, err
 	}
-	if !exists || journal.BypassHandover == nil || journal.BypassHandover.TargetRole != role {
+	if !exists || journal.BypassHandover == nil {
 		return false, nil
 	}
 	handover := journal.BypassHandover
+	directSource := handover.TargetKind == routing.HandoverTargetDirect &&
+		handover.SourceRole == role && handover.TargetRole == ""
+	if !directSource && handover.TargetRole != role {
+		return false, nil
+	}
 	for _, entry := range handover.Entries {
 		if entry.Prefix != record.Prefix {
 			continue
 		}
-		if record.Zone != config.BypassList || record.Role != role || record.Desired != entry.TargetIdentity {
+		if directSource {
+			if record.Source != entry.Source || record.Desired != entry.SourceIdentity ||
+				(record.Owned != nil && *record.Owned != entry.SourceIdentity) {
+				return false, fmt.Errorf("source bypass record %s does not match the durable handover identity", record.Prefix)
+			}
+			if record.Park != nil && (record.Park.Desired != entry.ExpectedPark ||
+				(record.Park.Owned != nil && *record.Park.Owned != entry.ExpectedPark)) {
+				return false, fmt.Errorf("source bypass park %s does not match the durable handover identity", record.Prefix)
+			}
+		} else if record.Desired != entry.TargetIdentity {
 			return false, fmt.Errorf("target bypass record %s does not match the durable handover identity", record.Prefix)
 		}
 		if m.owner == nil {
@@ -1879,17 +1894,23 @@ func (m *SelectedRouteManager) bypassHandoverAuditDeferred(role string, record r
 		transition := m.owner.bypassTransition
 		currentOwner, available := m.owner.bypassOwnerLocked()
 		m.owner.mu.Unlock()
-		if !transition.Active || transition.From != handover.SourceRole || transition.To != handover.TargetRole ||
-			transition.OperationID != journal.ID || transition.ActivationID != handover.ActivationID ||
-			!available || currentOwner != role {
+		transitionMatches := transition.Active && transition.From == handover.SourceRole &&
+			transition.OperationID == journal.ID && transition.ActivationID == handover.ActivationID
+		if directSource {
+			transitionMatches = transitionMatches && transition.To == config.BypassDirect
+		} else {
+			transitionMatches = transitionMatches && transition.To == handover.TargetRole &&
+				available && currentOwner == role
+		}
+		if !transitionMatches {
 			return false, fmt.Errorf("durable bypass handover %s does not match the active owner transition", journal.ID)
 		}
 		fence, ok := m.activationFenceFor(role)
-		if !ok || fence.ActivationID != handover.ActivationID {
-			return false, fmt.Errorf("durable bypass handover %s has a stale target activation", journal.ID)
+		if !ok || fence.ActivationID != handover.ActivationID || fence.ModeGeneration != handover.ModeGeneration {
+			return false, fmt.Errorf("durable bypass handover %s has a stale role activation", journal.ID)
 		}
 		// A historical ParkRemoved bit is not a fresh route proof. Keep the
-		// exact target row out of ordinary audit until recovery has compared
+		// exact handover row out of ordinary audit until recovery has compared
 		// the live kernel snapshot and durably retired this journal.
 		return true, nil
 	}
