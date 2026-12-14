@@ -341,6 +341,15 @@ func (r *selectedRouteReconciler) stableSnapshot(ctx context.Context) (stableSel
 	}
 }
 
+func (r *selectedRouteReconciler) requireFreshSnapshot(snapshot stableSelectedSnapshot, role string) error {
+	current := r.currentSequence()
+	if current != snapshot.Sequence {
+		return fmt.Errorf("selected-route snapshot became stale while auditing role %q: sequence %d -> %d",
+			role, snapshot.Sequence, current)
+	}
+	return nil
+}
+
 // handleEventBatch drains the channel into one debounced batch (§10.2):
 // the highest Sequence wins and the affected scopes union; a gap between
 // sequences escalates to Full.
@@ -562,6 +571,10 @@ func (r *selectedRouteReconciler) reconcileSnapshotChecked(ctx context.Context, 
 		complete := len(entries) > 0
 		for _, entry := range entries {
 			state.applyMu.Lock()
+			if err := r.requireFreshSnapshot(snapshot, role); err != nil {
+				state.applyMu.Unlock()
+				return err
+			}
 			current, ok := sr.registryEntry(role, entry.Prefix)
 			if !ok || current.State != entry.State || current.Desired != entry.Desired {
 				// §40.3: the snapshot is stale for this record — skip the
@@ -576,12 +589,20 @@ func (r *selectedRouteReconciler) reconcileSnapshotChecked(ctx context.Context, 
 				return err
 			}
 			if deferred {
-				// The durable handover transaction owns only this exact target
-				// bypass row until park removal is proven. It is not marked
+				// The durable handover transaction owns only this exact source or
+				// target bypass row until park removal is proven. It is not marked
 				// verified; the rest of the managed snapshot still proceeds.
+				if err := r.requireFreshSnapshot(snapshot, role); err != nil {
+					state.applyMu.Unlock()
+					return err
+				}
 				state.applyMu.Unlock()
 				complete = false
 				continue
+			}
+			if err := r.requireFreshSnapshot(snapshot, role); err != nil {
+				state.applyMu.Unlock()
+				return err
 			}
 			err = r.auditRecord(ctx, role, *current, snapshot.Rows[entry.Prefix], sr, m)
 			state.applyMu.Unlock()
@@ -616,6 +637,9 @@ func (r *selectedRouteReconciler) reconcileRoleSnapshotLocked(
 	entries := sr.RegistrySnapshot(role)
 	complete := len(entries) > 0
 	for _, entry := range entries {
+		if err := r.requireFreshSnapshot(snapshot, role); err != nil {
+			return err
+		}
 		current, ok := sr.registryEntry(role, entry.Prefix)
 		if !ok || current.State != entry.State || current.Desired != entry.Desired {
 			// The caller holds this role's mutation lock, but retain the stale
@@ -628,8 +652,14 @@ func (r *selectedRouteReconciler) reconcileRoleSnapshotLocked(
 			return err
 		}
 		if deferred {
+			if err := r.requireFreshSnapshot(snapshot, role); err != nil {
+				return err
+			}
 			complete = false
 			continue
+		}
+		if err := r.requireFreshSnapshot(snapshot, role); err != nil {
+			return err
 		}
 		if err := r.auditRecord(ctx, role, *current, snapshot.Rows[entry.Prefix], sr, r.manager); err != nil {
 			return err

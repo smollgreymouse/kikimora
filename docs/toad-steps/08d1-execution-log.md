@@ -13652,3 +13652,67 @@ VM доступ и журнал проверялись только через `
 - Новый `TestBypassHandoverToRoleDefersExactSourceAudit` на Ubuntu checkout до product fix завершился красным с assertion `the exact source record was not deferred during its role-to-role handover`. После правки он и существующий `TestBypassHandoverToDirectDefersExactSourceAudit` зелёные; combined green log SHA-256 `e874d0ed2668aa3e05f4cc771a1827b4c2e9673683020ba0db87b0a822b631d2`.
 - Полный `go test -count=1 ./internal/control` завершился PASS за 58.781 s; log SHA-256 `7475e51af91ab99ed8cf121fedf76470af824ec83b33993064640cbac6d8d35e`. Полный `go test -p=1 -count=1 ./...` завершился PASS; log SHA-256 `a2648e7c40a57e5dd8fc5be1c4fdc8aba9a41605c7883055deb9026cbe8fd0a3`. `go vet ./...` вернул `RC=0` без диагностик.
 - Все source checks выполнены на Ubuntu `.51` через `scripts/lab/vm.py`; scratch checkout основан на `6ca1ebc`, а изменённые Go-файлы переданы canonical `vm.py put`. Это не installed release evidence. Текущий установленный пакет остаётся `6ca1ebc`, строка 14 profiles с DNS deny остаётся нерешённой и требует проверки на новом exact candidate. После коммита — штатная сборка и установленный tracked acceptance; архивы `/var/tmp/kikimora-r8b-*` сохранены.
+## R8A: exact `1174a10` profile acceptance red; stale route snapshot regression fixed in source — 2026-12-14
+
+- Установленный кандидат побайтно совпал с exact package/build-info для source
+  `1174a1062ad7a64b157eace481b52cc2f0d86ecc`, Leshy
+  `b87fea8d0145f9c5261b9854f8af2ac659fc0695`, deb SHA-256
+  `09398c07cc409d5881308194b58a6ca6566b356c11a76ed561c16171f5f11944`.
+  Tracked harness SHA-256 `5aa8d156b8bf5d966d3fd923db01648fa7ae594e9ca35875999f67456488312d`.
+- `--phase profiles` на чистом fixture прошёл строки 7–16 и 18. Строки 7 и
+  12 записали существующий staged-import contract: импорт становится live
+  только после штатного старта Core; код приложения для promotion не менялся.
+  Row 14 подтвердил: после возврата на `default` внецелевая role-b остаётся
+  `Ready`, а её preference `profile-b -> role-b` сохраняется. Это наблюдение
+  требует отдельного решения о desired-state профилей.
+- Row 15 прошёл безопасную display-правку подключённой role-a: generation
+  обновилась, endpoint сохранился, туннель продолжил отдавать fixture marker.
+  Row 16 отклонил ровно одну невалидную display-правку; configured display,
+  endpoint, generation, Ready и marker старой конфигурации остались прежними.
+- Row 17 остановился при удалении остановленной role-a. Core вернул
+  integrity quarantine: unauthorized unreachable park
+  `185.125.190.100/32`, а retirement остался на `resources_clean` и закрыл
+  route authority. Route monitor показывает park add `03:10:48.104747`,
+  withdraw source `03:10:48.401127`, затем park delete `03:10:49.067249`;
+  после отказа свежий `ip -4 -details route show table all` не содержит ни
+  одного маршрута для `.100/.101`. EXIT cleanup удалил fixture namespaces и
+  временные UI/polkit-файлы; role-a lifecycle journal остался на
+  `resources_clean`, role-a TOML уже удалён, role-b остановлена, а текущий
+  Core сообщает `route_authority_ready=false` с тем же quarantine. Fixture
+  state `absent`. Это повторило ранее открытый park-row
+  quarantine, поэтому профили целиком не зелёные.
+- Причина оказалась в stale audit snapshot: full selected-route audit читает
+  стабильный по sequence snapshot до ожидания per-role `applyMu`, но перед
+  использованием проверял только registry state/Desired. Пока audit ждал,
+  transition мог установить и удалить park; после события старый snapshot
+  доходил до `PlanSelectedRoute` и карантинил роль, хотя kernel уже изменился.
+  Reconciler теперь сверяет observation sequence после захвата lock и прямо
+  перед audit/skip в обоих snapshot-путях. При несовпадении он отбрасывает
+  observation; planner и проверка чужих строк остаются без изменений.
+- `TestStaleParkSnapshotCannotQuarantineAfterRouteEvent` на Ubuntu source
+  checkout из `1174a10` был красным до guard: устаревшая park-строка приводила
+  к integrity quarantine. Red log SHA-256
+  `0dc29a87f01a0295d2ed0b97301f7cd6eb7dc6b04dcc162ab1ba7b47dac2aa7b`.
+  После guard regression зелёная, log SHA-256
+  `ac33ceb2c75ba065c89f983e1cab8f5bc8531c0f981a3ea88a393f58417d8385`.
+- На Ubuntu `.51` через `scripts/lab/vm.py`: полный
+  `go test -count=1 ./internal/control` PASS (58.9 s, log SHA-256
+  `43e787661f193f0526090046219359158edc2d6004b8a99fe1fdfd934e44fce1`),
+  `go test -p=1 -count=1 ./...` PASS (log SHA-256
+  `5f9c7a6f8fb61b8ad5dc4aec29ce4b37046e85c050332998f83a363160b7f7bb`),
+  `go vet ./...` RC=0 (пустой log SHA-256
+  `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
+- Installed profile evidence: общий log SHA-256
+  `a65719ebe1d99fd7aba0579c7c37ab15918f8222a5300a784c51e41f42754e67`,
+  steps `5adfcd35310493f4bf5eb4aca28428ab50a634e867cd1d84328088f41a4ae4c1`,
+  checks `fe629d5b7c1d8705e0540086910f5e48c0907d773849c1eb0ca50fbe7cf6050b`,
+  timeline `5603945f1f640eb64a7d5649cc48a2ceaee95b6ec62136bc1b176f14593df5fe`,
+  route monitor `b7bd840962f04316ad6ad0b1cafa9f1814f4288daf47950fd322cae50d73cd2a`,
+  UI journey `9f2aabbe64b6a49ead638f43ff35c9a766bc23ce4960850fd5483bb94670b9a5`,
+  AT-SPI steps `328915732891a27ccd2acead0771238ba5ff14660efbd8e25920c4917926410f`.
+  Control full-suite log SHA-256 `43e787661f193f0526090046219359158edc2d6004b8a99fe1fdfd934e44fce1`.
+- Candidate `1174a10` всё ещё установлен и не содержит stale-snapshot guard.
+  Source fix включён в этот change set; после его push собрать штатный
+  integrated release и повторить exact `profiles`. Строка 17 пока
+  не зачтена. Строки 19–21, 26 и restart row 11 на новом candidate не начаты.
+  Архивы `/var/tmp/kikimora-r8b-*` и live staged-import contract не менялись.

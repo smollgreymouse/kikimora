@@ -2,11 +2,11 @@
 
 Status: **MASTER EXECUTION ROADMAP / START HERE**
 
-## R8A current status — исправление source handover; installed retest pending — 2026-12-14
+## R8A current status — exact `1174a10`: rows 7–16,18 green; row 17 red; stale-snapshot fix awaiting install — 2026-12-14
 
-На исходниках поверх `6ca1ebc2ade1c57572ff4e30bca3bdf8c611611f` устранён ещё один путь к ложному integrity quarantine: exact source bypass record во время handover между двумя managed roles теперь остаётся под durable handover journal до fresh route proof. Regression была красной до изменения и зелёной после; полный `internal/control`, `go test -p=1 -count=1 ./...` и `go vet ./...` на Ubuntu `.51` прошли. Точные log SHA-256 добавлены в execution log и audit.
+Exact package из source `1174a1062ad7a64b157eace481b52cc2f0d86ecc` и pinned Leshy `b87fea8d0145f9c5261b9854f8af2ac659fc0695` установлен на Ubuntu `.51`. Tracked `--phase profiles` прошёл rows 7–16 и 18; строка 17 опять завершилась на удалении `role-a` с unauthorized park для `185.125.190.100/32`. Route monitor подтвердил, что handover удалил exact unreachable parks до запроса удаления роли, а свежий `ip route` после отказа уже не видел их. Внецелевой `role-b` остался `Ready` после возврата на `default`; поведение записано для отдельного решения по профилям.
 
-Исправление пока не собрано и не установлено. Установленным остаётся candidate `6ca1ebc`, для которого tracked `--phase profiles` остановился на строке 14 с DNS SERVFAIL; причина того controller deny ещё не установлена. Нельзя считать строки 12–14, 17–18 или другие installed gates пройденными новым source-тестом. Следующий шаг — коммит/пуш, штатная сборка exact release из нового HEAD, затем tracked `profiles` и `role-config` на ВМ. Порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 сохраняется; native C8R не начинать.
+Изолирован stale-snapshot path: full audit мог дождаться per-role lock со снимком старше observation sequence и передать его planner’у после route event. Добавлен guard свежести sequence и regression `TestStaleParkSnapshotCannotQuarantineAfterRouteEvent`; test красный на исходном `1174a10`, зелёный после guard. Полные `internal/control`, `go test -p=1 -count=1 ./...` и `go vet ./...` на Ubuntu `.51` прошли. Source fix зафиксирован в этом change set; installed `1174a10` его ещё не содержит. Следом — exact release и installed `profiles` повтор, затем `role-config` для строк 19–21, 26 и restart row 11. Строка 17 не зачтена; R8A открыт. Порядок R8A -> R8B -> R8C -> P1R2 -> X1R2 сохраняется; native C8R не начинать.
 
 ## Предыдущий статус — exact candidate 6ca1ebc, profiles red на строке 14 — 2026-12-14
 

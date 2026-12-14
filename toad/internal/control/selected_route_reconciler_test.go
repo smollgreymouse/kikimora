@@ -346,6 +346,42 @@ func TestStableSnapshotDiscardsEventDuringRead(t *testing.T) {
 	}
 }
 
+// TestStaleParkSnapshotCannotQuarantineAfterRouteEvent: an audit snapshot
+// can become stale after its read while it waits for the role mutation lock.
+// A transient park from a completed handover must not quarantine the role
+// after the observer has already reported that the kernel changed.
+func TestStaleParkSnapshotCannotQuarantineAfterRouteEvent(t *testing.T) {
+	h := newReconcilerHarness(t, "primary")
+	entry := seedActive(t, h, "203.0.113.10/32", 5)
+	park, err := h.fake.NormalizeManagedPark(context.Background(), entry.Prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := stableSelectedSnapshot{
+		Rows: map[netip.Prefix][]routing.SelectedKernelRow{
+			entry.Prefix: {{Kind: routing.SelectedKernelPark, Park: park}},
+		},
+		Sequence: h.obs.currentSequence(),
+	}
+
+	// The completed handover has restored the exact selected route and the
+	// native observer has advanced beyond the snapshot sequence.
+	h.obs.setRows(entry.Prefix, []routing.SelectedKernelRow{{
+		Kind: routing.SelectedKernelRoute,
+		Route: entry.Desired,
+	}})
+	h.obs.advance()
+	if err := h.rec.reconcileSnapshotChecked(context.Background(), snapshot); err == nil {
+		t.Fatal("a snapshot made stale by a route event must be discarded")
+	}
+	if state := h.sr.roleState("primary"); state.integrityQuarantined {
+		t.Fatalf("a stale park row must not quarantine the role: %s", state.integrityReason)
+	}
+	if err := h.rec.auditSnapshot(context.Background()); err != nil {
+		t.Fatalf("a fresh snapshot with the exact selected route must pass: %v", err)
+	}
+}
+
 // TestAuditAdvancesProcessedSequenceOnlyOnSuccess: §37.2/§40.4.
 func TestAuditAdvancesProcessedSequenceOnlyOnSuccess(t *testing.T) {
 	h := newReconcilerHarness(t, "primary")
