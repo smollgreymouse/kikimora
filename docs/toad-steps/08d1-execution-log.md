@@ -13841,3 +13841,10 @@ VM доступ и журнал проверялись только через `
 - Tracked `linux/tests/toad/selected-routes-netns.sh` создал disposable namespace `kk-selected-routes-10007`, собрал test binary из текущего `toad/` и запустил `TestManagedSelectedRoutesNetns`: `PASS` (`RC=0`). Harness SHA-256 `a3b95faec04048d5f319f67c74ce230b9e924c8f0f0576776a144eab3f3817d`; binary `/tmp/kk-selected-netns.test` SHA-256 `4d50cf4f116d622c9cb2ad588246b67ca0dcf260ef6c2f110cf8011649b4ff0c`; log `/var/tmp/kikimora-r8b-377aae5-selected-routes.log` SHA-256 `485e19295b7ceafb86ce32fa84da74b905b4dbd22770ec98e6e20641feeccd6e`.
 - Namespace cleanup прошёл: `ip netns list` пуст. Core/Leshy/Leshy-DNS/GDM active; IPv4 default route остался `192.168.1.1 dev enp0s3 metric 100`; disk 3.4 GiB free. Go/Cargo cache cleanup не удалил source или архивы `/var/tmp/kikimora-r8b-*`.
 - Выделенный selected-route kernel gate закрыт на current exact head. R8B остаётся открыт для managed recovery/route и live-provider G2/G6/G7. Порядок R8A → R8B → R8C → P1R2 → X1R2 сохраняется, native C8R не начинать.
+## 2026-12-14 — R8B exact-head Go suite и vet
+
+- Создан clean checkout из Git bundle на Ubuntu .51, HEAD 7e757a76095f465eeaf177ab2df3bdc9565725e7, detached; полный SHA совпал с origin branch. После source/harness 377aae5 в checkout вошла только документация.
+- go test -p=1 -count=1 ./...: RC=0, лог /var/tmp/kikimora-r8b-7e757a7-go-test.log, SHA-256 d4b8d46c271471b38db4665ce763852bbad451f514f7b0c2df7481f87053464c.
+- go vet ./...: RC=0, лог /var/tmp/kikimora-r8b-7e757a7-go-vet.log, SHA-256 7e1cd69fab85528649b3c67810caed1f9db026f90623c7d226ea1477c93b6a46.
+- Финишный read-only health check: Core/Leshy/Leshy-DNS/GDM active, default route через 192.168.1.1 dev enp0s3 metric 100, / 2.8 GiB free. Установленный package и /etc/kikimora не изменялись.
+- Это закрывает только полную Go suite и vet на точном checkout. R8B остаётся открыт для managed-provider coexistence и route/recovery proof; далее race suite и tracked fault/reboot gates. Архивы /var/tmp/kikimora-r8b-* сохранить.
