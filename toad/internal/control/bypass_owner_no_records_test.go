@@ -134,6 +134,28 @@ func TestBypassOwnerWithoutRecordsChangesDefaultThroughItsOwnPermit(t *testing.T
 	assertOwnerChangeClean(t, manager, config.BypassDirect)
 }
 
+func TestBypassOwnerWithoutRecordsFixtureReloadStaysFenced(t *testing.T) {
+	manager, _ := managedOwnerWithoutRecords(t)
+	manager.SetStartupLeshyObserver(nil)
+
+	calls := 0
+	observedFence := false
+	manager.reloadHook = func(context.Context) error {
+		calls++
+		snapshot := manager.Snapshot()
+		observedFence = snapshot.ManagedMode && !snapshot.RouteAuthorityReady
+		return nil
+	}
+
+	if err := manager.SetBypassMode(config.BypassDirect); err != nil {
+		t.Fatalf("SetBypassMode(direct) with fixture Leshy: %v", err)
+	}
+	if calls != 1 || !observedFence {
+		t.Fatalf("fixture reload calls=%d observed transition fence=%v, want one reload under the closed fence", calls, observedFence)
+	}
+	assertOwnerChangeClean(t, manager, config.BypassDirect)
+}
+
 // The rollback of the same change reloads Leshy a second time. It used to
 // fall back to the ordinary reload, which the gate refused for the same
 // reason, so a failed change left the authority quarantined.

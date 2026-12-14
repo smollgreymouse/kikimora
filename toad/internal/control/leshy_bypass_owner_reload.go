@@ -36,6 +36,13 @@ func (m *Manager) reloadLeshyForBypassTransition(ctx context.Context) error {
 // "permit-absent" for the whole systemd timeout, the rollback failed the same
 // way and the policy authority stayed quarantined until the next core start.
 func (m *Manager) reloadLeshyForBypassOwnerWithoutRecords(ctx context.Context) error {
+	if m.reloadHook != nil && m.startupLeshyObserver() == nil {
+		// An explicit development/test reload command owns a fixture Leshy
+		// process, not leshy.service. Keep the transition fence closed while
+		// that process is replaced; installed production runs have no custom
+		// hook and continue through the strict systemd identity permit below.
+		return m.reloadHook(ctx)
+	}
 	permit, err := m.prepareBypassOwnerWithoutRecordsReloadPermit()
 	if err != nil {
 		return err
