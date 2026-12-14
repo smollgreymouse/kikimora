@@ -401,13 +401,26 @@ profiles_host_path() {
     gateway="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | head -1)"
     PROFILES_HOST_DEFAULT="$(ip -4 route show default)"
     PROFILES_HOST_LAN="$(ip -4 route get "$gateway" 2>/dev/null | head -1)"
+    printf '%s\n' "$PROFILES_HOST_DEFAULT" >"$ARTIFACT_DIR/host-path-default-baseline.txt"
+    printf '%s\n' "$PROFILES_HOST_LAN" >"$ARTIFACT_DIR/host-path-lan-baseline.txt"
 }
 
 profiles_host_path_unchanged() {
-    local gateway
+    local gateway current_default current_lan
     gateway="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | head -1)"
-    [[ -n "$PROFILES_HOST_LAN" && "$(ip -4 route show default)" == "$PROFILES_HOST_DEFAULT" \
-        && "$(ip -4 route get "$gateway" 2>/dev/null | head -1)" == "$PROFILES_HOST_LAN" ]]
+    current_default="$(ip -4 route show default)"
+    current_lan="$(ip -4 route get "$gateway" 2>/dev/null | head -1)"
+    if [[ -n "$PROFILES_HOST_LAN" && "$current_default" == "$PROFILES_HOST_DEFAULT" \
+        && "$current_lan" == "$PROFILES_HOST_LAN" ]]; then
+        return 0
+    fi
+    {
+        printf 'baseline default: <%s>\nbaseline gateway path: <%s>\n' \
+            "$PROFILES_HOST_DEFAULT" "$PROFILES_HOST_LAN"
+        printf 'current default: <%s>\ncurrent gateway path: <%s>\n' \
+            "$current_default" "$current_lan"
+    } >>"$ARTIFACT_DIR/host-path-mismatch.log"
+    return 1
 }
 
 profiles_rules_unchanged() {

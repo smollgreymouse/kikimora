@@ -5,7 +5,7 @@ Status: **MASTER EXECUTION ROADMAP / START HERE**
 ## R8A current status — exact candidate 3849 установлен; Recovering-owner installed acceptance pending — 2026-12-14
 
 Текущая ветка `codex/kikimora-r8a-ubuntu-acceptance`, статус обновлён от
-`ce914d8`.
+`a4f0336`.
 
 Предыдущий exact candidate из source `365d638` (supplemental harness `86301bf`)
 прошёл tracked `--phase role-config`: 36 PASS, включая строки 15–16, 19–21,
@@ -59,8 +59,15 @@ handshake свежим до 180 s (`REJECT_AFTER_TIME`), поэтому увел
 ожидания до 210 s; критерии Recovering/publication/route ownership не менялись.
 Обновлённый tracked harness прошёл `bash -n` на Ubuntu; SHA-256
 `b1b6a066f6a364ba3a1bbec462256717d4c5cc76a494d8986d7d2f365714bdb0`.
-Повтор exact installed phase нужен для проверки DISCONNECT через UI и строк
-19–21/26.
+Во втором exact прогоне safe reload дошёл до Ready, сохранил endpoint и marker,
+но row 15 остановился на сравнении host default/LAN path. Постфактум маршрут
+по-прежнему шёл через `192.168.1.1`/`enp0s3`; до этого harness не сохранял
+baseline, поэтому причину несоответствия нельзя установить. Добавлена запись
+baseline/current в artifacts только при mismatch, предикат не менялся; этот
+инструментированный harness прошёл `bash -n` на Ubuntu, SHA-256
+`2e4ecd28f85f4695612f455ab32c5c3582cb5a0a75fe7de8c51ba6770e5b6c20`.
+Повтор exact installed phase нужен для определения причины и проверки
+DISCONNECT через UI и строк 19–21/26.
 
 R8A остаётся открытым. Возврат на `default` оставляет роль B Ready, поскольку
 default-профиль включает все роли; это не подтверждённое нарушение границы

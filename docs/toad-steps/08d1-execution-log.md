@@ -13477,3 +13477,28 @@ Ubuntu production readiness remain open.
   `--phase role-config`; Recovering-owner action, строки
   19–21, 26 и restart row 11 пока открыты. Archive `/var/tmp/kikimora-r8b-*`
   не удалялись.
+
+## R8A — диагностика host route acceptance — 2026-12-14
+
+- Повтор exact installed `--phase role-config` с tracked harness source
+  `a4f03362b37ad2fba77fe7520d32571e6bf0a41c` подтвердил candidate 3849 и
+  прошёл preconditions. Строка 15 выполнила safe reload: generation
+  `1797207236571373366`, изменён display, endpoint сохранился, marker и
+  route-authority checks прошли. Прогон завершился `RC=1` на строгой проверке
+  неизменности host default/LAN path до строки 16. Log
+  `/var/tmp/kikimora-r8a-a4f0336-role-config.log`, SHA-256
+  `55987612e12d8b5daab06587eb0bfeeda60f51a791fba3e8491f0a7a27f4c16d`; steps
+  SHA-256 `85ff52bddfa8150ccdf7224d35a0ad5a4b0a06ba1aa238af3480f2c67d44f0d1`;
+  checks log пустой (SHA-256 `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
+- После cleanup read-only наблюдение показало default route через
+  `192.168.1.1 dev enp0s3`, тот же gateway path, Core и Leshy-DNS active,
+  `route_authority_ready=true`, роль Ready/published с 15 активными selected
+  routes. Harness до этого не сохранял baseline маршрутов, поэтому неясно,
+  какое сравнение оказалось ложным. Маршруты и unit state вручную не меняли.
+- Tracked harness дополнен фиксацией baseline и current default/gateway route
+  при mismatch. Сравнение осталось прежним; изменение только добавляет точные
+  данные для диагностики. Через `scripts/lab/vm.py put` файл прошёл `bash -n`
+  на Ubuntu; SHA-256 `2e4ecd28f85f4695612f455ab32c5c3582cb5a0a75fe7de8c51ba6770e5b6c20`.
+  Новый exact run нужен для выяснения mismatch; строки 16, Recovering-owner
+  DISCONNECT, 19–21, 26 и restart row 11 открыты. Архивы `/var/tmp/kikimora-r8b-*`
+  и live staged-import contract не затрагивались.
