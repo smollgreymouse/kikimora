@@ -506,7 +506,7 @@ void RealCoreMatrixTest::mutationMatrixDrivesTheCore()
     const QString importRequest = core.createTunnel(
         {{QStringLiteral("name"), importedName},
          {QStringLiteral("protocol"), QStringLiteral("openconnect")},
-         {QStringLiteral("gateway"), QStringLiteral("192.0.2.1")},
+         {QStringLiteral("gateway"), QStringLiteral("198.51.100.1")},
          {QStringLiteral("username"), QStringLiteral("tester")},
          {QStringLiteral("password_file"), QDir::tempPath() + QStringLiteral("/oc.password")}});
     QTRY_VERIFY_WITH_TIMEOUT(imported.count() >= 1, 20000);

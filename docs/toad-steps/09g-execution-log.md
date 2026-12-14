@@ -3534,3 +3534,57 @@ python3 scripts/lab/vm.py run ubuntu --sudo "bash /var/tmp/kikimora-r8b-recovery
   Root disk is 97% used with 555 MiB free. No package, VPN profile, service, or
   system configuration was changed. The roadmap cursor remains R8A; Ubuntu
   production readiness is not established.
+
+### W6.3 no-VPN UI inventory and fixes — 2026-12-14 (Ubuntu .51)
+
+Scope was the outstanding Linux desktop source gate on Qt 6.10.2. The source
+checkout began at 7e757a76095f465eeaf177ab2df3bdc9565725e7; four tracked test
+and harness files were overlaid from the local tree. This run predates the
+commit that records those overlays, so it is evidence for the tested contents,
+not a frozen release candidate.
+
+The initial runs exposed three test-layer issues:
+
+- The RealCore UI fixture used 192.0.2.1, which is the installed Leshy DNS stub
+  address on leshy-dns0. Linux therefore resolved the fixture gateway as a
+  local route instead of the expected test routing table/interface; focused
+  real-core-e2e, real-core-ui and real-core-matrix tests failed. The fixture
+  and matrix expectation now use documentation address 198.51.100.1. The
+  targeted three-test CTest selection passed 3/3 after the change.
+- ui-visual-state inherited the caller's XDG_CONFIG_HOME and rendered the
+  host autostart target path. Its two Settings captures failed pixel comparison
+  while the other seven captures matched. The test now sets a fixed isolated
+  /tmp/km-ui config root before QApplication construction. Only the two
+  affected Qt 6.10.2 references changed; the other seven are byte-identical.
+  Both updated captures were visually checked. The comparison tolerance remains
+  24.
+- Strict ShellCheck reported SC2015 on the generation gate, SC2329 on callback
+  functions and EXIT cleanup, plus two unused variables. The gate is now an
+  explicit if, callback suppressions explain their dynamic call sites, and the
+  unused assignments were removed without changing acceptance conditions.
+
+Verification on the VM:
+
+- Fresh desktop build and full CTest: 100% passed, 0 failed out of 12, 82.73
+  seconds. Log SHA-256
+  bccba313fc26cc34c356964fa75d98dd12a4d9411e7a8d11fc695868c1a52479.
+- Tracked desktop/tests/run-required-suites.sh: RC=0, 162 total PASS across
+  the 11 required suites, zero skips; the DPR2 accessibility rerun was 15/15.
+  Log SHA-256
+  02ace0ca409fb669928fe1a59ce00fb35d390fcf0a2479ade0b38198e44c5da3.
+- bash -n linux/tests/toad/installed-desktop-journey-vm.sh,
+  shellcheck --shell=bash --exclude=SC1091 and
+  python3 -m py_compile desktop/tests/installed_desktop_journey.py all
+  returned zero.
+- After the run, Core, Leshy, Leshy DNS and GDM were active; default route
+  remained through 192.168.1.1 dev enp0s3 metric 100; / had 1.7 GiB free.
+  No package, VPN profile, service configuration or R8B archive was changed.
+
+Remaining no-real-VPN gates are the packaging contracts and rerun from a clean
+committed source SHA, pinned Qt 6.8.3 golden/hosted UI verification, W6.6
+install/upgrade/purge on one frozen integrated 1.5.0 candidate, and W6.7's
+complete 26-row installed GNOME/Wayland journey on that candidate using the
+synthetic AWG fixture. They remain open until exact-candidate evidence exists.
+R8B live-provider G2/G6/G7 still require real OpenConnect/AWG inputs and are not
+represented as passed. Release order remains R8A -> R8B -> R8C -> P1R2 -> X1R2;
+native C8R remains untouched.

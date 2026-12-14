@@ -261,5 +261,14 @@ void VisualStateTest::capturesEveryNamedState()
     captureOne(kCaptures[captureIndex]);
 }
 
-QTEST_MAIN(VisualStateTest)
+int main(int argc, char *argv[])
+{
+#if defined(Q_OS_LINUX)
+    // The Settings capture must not inherit the desktop user's real autostart file.
+    qputenv("XDG_CONFIG_HOME", QByteArrayLiteral("/tmp/km-ui"));
+#endif
+    QApplication app(argc, argv);
+    VisualStateTest test;
+    return QTest::qExec(&test, argc, argv);
+}
 #include "VisualStateTest.moc"

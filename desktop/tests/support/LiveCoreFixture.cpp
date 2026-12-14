@@ -50,7 +50,7 @@ QString roleConfig(const QString &root, const QString &name, const QStringList &
         QStringLiteral("rule_priority = %1").arg(rulePriority),
         QStringLiteral(""),
         QStringLiteral("[openconnect]"),
-        QStringLiteral("gateway = \"192.0.2.1\""),
+        QStringLiteral("gateway = \"198.51.100.1\""),
         QStringLiteral("username = \"fixture-%1\"").arg(name),
         QStringLiteral("password_file = \"%1\"").arg(passwordFile),
         QStringLiteral("vpn_protocol = \"anyconnect\""),

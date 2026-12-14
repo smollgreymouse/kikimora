@@ -139,9 +139,9 @@ chown "$JOURNEY_USER_UID:$JOURNEY_USER_UID" "$ARTIFACT_DIR" 2>/dev/null || true
 POLKIT_RULE="/etc/polkit-1/rules.d/49-kikimora-installed-journey.rules"
 USER_AUTOSTART="/home/$JOURNEY_USER/.config/autostart/kikimora.desktop"
 JOURNEY_LAUNCHER="/home/$JOURNEY_USER/.config/autostart/kikimora-journey-launch.desktop"
-# shellcheck disable=SC2317,SC2329  # reached through the EXIT trap, never directly.
 PROFILES_RELOAD_PROBE_PID=""
 PROFILES_ROUTE_MONITOR_PID=""
+# shellcheck disable=SC2317,SC2329  # reached through the EXIT trap, never directly.
 cleanup() {
     rm -f "$POLKIT_RULE" 2>/dev/null || true
     rm -f "$JOURNEY_LAUNCHER" 2>/dev/null || true
@@ -221,7 +221,6 @@ PROFILES_PROFILE_B="profile-b"
 PROFILES_PROFILE_B_RENAMED="profile-b-renamed"
 PROFILES_HOST_DEFAULT=""
 PROFILES_HOST_LAN=""
-PROFILES_UI_VERIFIED=0
 
 profiles_snapshot() { kk status --json >"$ARTIFACT_DIR/core-snapshot.json" 2>/dev/null; }
 profiles_json() {
@@ -239,6 +238,7 @@ profiles_field() {
     profiles_json "next(($2 for r in s[\"roles\"] if r[\"id\"] == \"$1\"), None)"
 }
 
+# shellcheck disable=SC2329  # called from the selected profile journey.
 profiles_role_unchanged() {
     # profiles_role_unchanged <role> <expected-state> <expected-desired>
     local role="$1" expected_state="$2" expected_desired="$3"
@@ -277,8 +277,10 @@ profiles_probe_after_generation() {
         fi
         sleep 0.1
     done
-    [[ "$generation" =~ ^[0-9]+$ ]] && (( generation > old_generation )) \
-        || { echo "replacement generation was not observed"; return 1; }
+    if [[ ! "$generation" =~ ^[0-9]+$ ]] || (( generation <= old_generation )); then
+        echo "replacement generation was not observed"
+        return 1
+    fi
     for _ in $(seq 1 24); do
         response="$(curl -s -m 1 --interface "kk-$role" "http://$dest:$port/" 2>/dev/null || true)"
         if [[ "$response" == "$marker" ]]; then
@@ -405,6 +407,7 @@ profiles_check() {
     fi
 }
 
+# shellcheck disable=SC2329  # invoked as a profiles_check callback.
 profiles_no_selected_route_entries() {
     # A missing checkpoint is safe; every checkpoint that remains must be
     # structurally readable and contain no selected routes.
@@ -485,6 +488,7 @@ profiles_default_route_identity() {
     printf '%s\n' "$routes"
 }
 
+# shellcheck disable=SC2329  # invoked as a profiles_check callback.
 profiles_host_path_unchanged() {
     local gateway current_default_raw current_default current_lan
     gateway="$(ip -4 route show default | awk '{for (i = 1; i < NF; i++) if ($i == "via") print $(i + 1)}' | head -1)"
@@ -510,11 +514,13 @@ profiles_host_path_unchanged() {
     return 1
 }
 
+# shellcheck disable=SC2329  # invoked as a profiles_check callback.
 profiles_rules_unchanged() {
     # profiles_rules_unchanged <reference rules>
     [[ "$(ip -4 rule show)" == "$1" ]]
 }
 
+# shellcheck disable=SC2329  # called from the selected phase journey.
 profiles_marker_by_address() {
     # The role's own interface: proves the tunnel and the peer, independent of
     # the default-route policy. Readiness is asynchronous: retry the exact
@@ -870,7 +876,6 @@ run_profiles_journey() {
         kk status --json 2>/dev/null | grep -q '"startup_ready":true' && break
         sleep 1
     done
-    PROFILES_BASE_RESTARTS="$(systemctl show kikimora-core -p NRestarts --value)"
     profiles_check "no selected-route record remains" \
         bash -c '! grep -l "\"prefix\"" /var/lib/kikimora/toads/*/selected-routes.json 2>/dev/null | grep -q .'
     profiles_check "the committed marker lists no zone" python3 -c \
@@ -1528,7 +1533,6 @@ if [[ -n "$UI_PID" ]]; then
         printf 'ui_pid=%s\nui_exe=%s\nsession_id=%s\nresolved_desktop=%s\n' \
             "$UI_PID" "$UI_EXE" "$SESSION_ID" "$PROC_DESKTOP" >>"$ARTIFACT_DIR/desktop-launch.txt"
         note "profiles: installed /usr/bin/kikimora-ui pid $UI_PID runs with the session environment"
-        PROFILES_UI_VERIFIED=1
     else
     SESSION_SCOPE="$(loginctl show-session "$SESSION_ID" -p Scope --value)"
     [[ -n "$SESSION_SCOPE" ]] || fail "loginctl returned no scope for the active session"

@@ -1,5 +1,15 @@
 # Kikimora authoritative implementation roadmap — 2026-11-11
 
+## Инвентарь незакрытых проверок без реальных VPN — 2026-12-14
+
+Уже закрытые синтетические R8B проверки на source 7e757a76095f465eeaf177ab2df3bdc9565725e7: Go unit/vet/race, mode-transition 27/27, managed-routing 16 PASS, selected-routes kernel test, G4 reboot 7/7 и packaged Core start-limit. Они VPN не требуют и повторно здесь не запускались.
+
+W6.3 Linux UI: свежая Qt 6.10.2 сборка, полный CTest и required-suite wrapper прошли на Ubuntu .51 с локальным test overlay. В полном CTest 12/12; required suites — 162 PASS, ноль FAIL/SKIP, DPR2 accessibility 15/15. bash -n, строгий ShellCheck и py_compile прошли. Исправлены endpoint collision в synthetic fixture, зависимость screenshot от пользовательского XDG каталога и замечания ShellCheck; порог сравнения пикселей не менялся.
+
+Открытые проверки без реальных VPN: W6.3 packaging contracts и exact-clean-head повтор; pinned Qt 6.8.3 golden/hosted UI matrix; W6.6 install/upgrade/purge на одном frozen 1.5.0 кандидате; W6.7 полный 26-строчный installed GNOME/Wayland journey на том же кандидате с synthetic AWG peers. Последние две требуют точного чистого интегрированного пакета; прежние фазы на более раннем кандидате не заменяют exact-candidate evidence.
+
+R8B live-provider G2/G6/G7 остаются отдельными незапущенными воротами: OpenConnect профиль/пароль, настоящий AWG handshake и tunnel-bound DNS/HTTPS. После них сохраняется порядок R8A -> R8B -> R8C -> P1R2 -> X1R2; native C8R не начинать. Подробный результат и hashes: docs/toad-steps/09g-execution-log.md, запись от 2026-12-14.
+
 ## R8B latest exact-head update — 2026-12-14
 
 На clean checkout 7e757a76095f465eeaf177ab2df3bdc9565725e7 Ubuntu .51 tracked managed-leshy-routing-netns.sh --suite full повторно прошёл все 16 строк (1, 1b, 2–18), RC=0. Harness SHA-256 403712436871c266ffa1c651606fd2bed46ef93b007bb7bffa6e62703179854e, log /var/tmp/kikimora-managed-full-7e757a7.log SHA-256 941000af11fb3320da1316b991dd1ab97b6772b8463cac3a7fcf42e546ff6d03. Cleanup оставил namespace отсутствующими, службы active и default route через 192.168.1.1 dev enp0s3 metric 100.
