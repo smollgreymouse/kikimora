@@ -390,6 +390,10 @@ print(role.get('selected_routes', {}).get('active', 0))") || active=0
 # ---- prepare ---------------------------------------------------------------
 prepare() {
     note "G4 prepare: case=$CASE"
+    # Freeze unrelated host routes/rules before the case mutates managed state.
+    local route_rules_before
+    route_rules_before=$(snapshot_routes)
+    printf '%s\n' "$route_rules_before" > "$EVIDENCE/routes-before.sha"
     # Clear only this case's prior state; other cases' evidence stays.
     rm -f "$CASE_FILE" "$EVIDENCE/$CASE.verify" "$BARRIER_DIR"/*.waiting "$BARRIER_DIR"/*.continue 2>/dev/null || true
 
@@ -587,13 +591,15 @@ try:
 except Exception:
     print(0)")
     python3 - "$CASE" "$SOURCE_SHA" "$expected_generation" "$WORK_DIR" \
-        "$CORE_WAS_ACTIVE" "$LESHY_WAS_ACTIVE" "$DNS_WAS_ACTIVE" <<'JSON'
+        "$CORE_WAS_ACTIVE" "$LESHY_WAS_ACTIVE" "$DNS_WAS_ACTIVE" "$route_rules_before" <<'JSON'
 import json, sys
 case, sha, generation, work = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 core_active, leshy_active, dns_active = map(int, sys.argv[5:8])
+route_rules_before = sys.argv[8]
 payload = {
     "case": case,
     "source_sha": sha,
+    "unrelated_route_rules_sha256": route_rules_before,
     "expected_generation": int(generation or 0),
     "unit_state_before": {
         "kikimora_core": core_active,
@@ -623,13 +629,14 @@ JSON
 verify() {
     note "G4 verify: case=$CASE"
     [[ -f "$CASE_FILE" ]] || die "case file missing: was prepare run before the reboot?"
-    local recorded_case recorded_sha expected_generation recorded_core_active recorded_leshy_active recorded_dns_active
+    local recorded_case recorded_sha expected_generation recorded_core_active recorded_leshy_active recorded_dns_active recorded_route_rules_before
     recorded_case=$(python3 -c "import json;print(json.load(open('$CASE_FILE'))['case'])")
     recorded_sha=$(python3 -c "import json;print(json.load(open('$CASE_FILE'))['source_sha'])")
     expected_generation=$(python3 -c "import json;print(json.load(open('$CASE_FILE'))['expected_generation'])")
     recorded_core_active=$(python3 -c "import json;print(json.load(open('$CASE_FILE')).get('unit_state_before', {}).get('kikimora_core', 1))")
     recorded_leshy_active=$(python3 -c "import json;print(json.load(open('$CASE_FILE')).get('unit_state_before', {}).get('leshy', 1))")
     recorded_dns_active=$(python3 -c "import json;print(json.load(open('$CASE_FILE')).get('unit_state_before', {}).get('kikimora_leshy_dns', 0))")
+    recorded_route_rules_before=$(python3 -c "import json;print(json.load(open('$CASE_FILE')).get('unrelated_route_rules_sha256', ''))")
     CORE_WAS_ACTIVE="$recorded_core_active"
     LESHY_WAS_ACTIVE="$recorded_leshy_active"
     DNS_WAS_ACTIVE="$recorded_dns_active"
@@ -759,7 +766,9 @@ except Exception:
     local routes_now
     routes_now=$(snapshot_routes)
     echo "$routes_now" > "$EVIDENCE/routes-after.sha"
-    note "route/rule snapshot recorded ($routes_now)"
+    [[ "$recorded_route_rules_before" =~ ^[0-9a-f]{64}$ ]] || die "case file has no valid unrelated route/rule baseline: $recorded_route_rules_before"
+    [[ "$routes_now" == "$recorded_route_rules_before" ]] || die "unrelated route/rule snapshot changed across reboot: before=$recorded_route_rules_before after=$routes_now"
+    note "unrelated route/rule snapshot matches prepare ($routes_now)"
 
     # Restore the exact packaged-unit activity captured before prepare. The
     # DNS companion is PartOf both services and must be resumed after Leshy.
