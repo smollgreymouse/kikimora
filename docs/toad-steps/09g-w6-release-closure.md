@@ -142,11 +142,23 @@ Fresh build directory:
 rm -rf build/w6-desktop
 cmake -S desktop -B build/w6-desktop -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build build/w6-desktop --parallel 2
-ctest --test-dir build/w6-desktop --output-on-failure
-desktop/tests/run-required-suites.sh build/w6-desktop
+mkdir -p build/w6-desktop/fixtures
+cd toad
+go build -o ../build/w6-desktop/fixtures/kikimora-core ./cmd/kikimora-core
+go build -o ../build/w6-desktop/fixtures/kikimora-fake-toad ./internal/control/testhelper
+cd ..
+sudo env \
+  KIKIMORA_CORE_BINARY="$PWD/build/w6-desktop/fixtures/kikimora-core" \
+  KIKIMORA_FAKE_TOAD_BINARY="$PWD/build/w6-desktop/fixtures/kikimora-fake-toad" \
+  ctest --test-dir build/w6-desktop --output-on-failure
+sudo env \
+  KIKIMORA_SKIP_GO_FIXTURES=1 \
+  KIKIMORA_CORE_BINARY="$PWD/build/w6-desktop/fixtures/kikimora-core" \
+  KIKIMORA_FAKE_TOAD_BINARY="$PWD/build/w6-desktop/fixtures/kikimora-fake-toad" \
+  bash desktop/tests/run-required-suites.sh build/w6-desktop
 ~~~
 
-Invoke exactly `desktop/tests/run-required-suites.sh build/w6-desktop`; do not replace the wrapper with a hand-picked subset.
+On Linux, build the two Go fixtures as the normal runner user before the commands above: Layer C runs Core endpoint-policy routing and requires `CAP_NET_ADMIN`, so CTest and the complete required-suite wrapper run with `sudo`. The wrapper receives only the fixture paths and skip-build switch it needs; it executes every Layer A/B/C suite. On macOS and Windows, run the platform wrapper without `sudo` so it builds the fixtures itself. Do not replace the wrapper with a hand-picked subset.
 
 Required:
 - 0 failed;

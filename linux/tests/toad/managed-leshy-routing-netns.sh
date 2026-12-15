@@ -116,6 +116,14 @@ print_diagnostics() {
     ip -n "$NS" -details -6 route show table main 2>/dev/null || true
     cat "$STATE/primary/selected-routes.json" 2>/dev/null || true
     cat "$ROOT/config/leshy-managed.json" 2>/dev/null || true
+    echo "--- generated Leshy configuration ---"
+    if [[ -n "${LESHY_CONFIG:-}" && -f "$LESHY_CONFIG" ]]; then
+        sed -n '1,240p' "$LESHY_CONFIG" 2>/dev/null || true
+    else
+        echo "generated Leshy configuration is unavailable"
+    fi
+    echo "--- fixture routing list ---"
+    cat /etc/kikimora/leshy/domains/primary.txt 2>/dev/null || true
     "$CORE" status --socket "$SOCKET" --json 2>/dev/null || true
     echo "--- core.log ---"; tail -50 "$ROOT/core.log" 2>/dev/null || true
     echo "--- leshy.log ---"; tail -50 "$ROOT/leshy.log" 2>/dev/null || true

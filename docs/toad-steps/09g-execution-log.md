@@ -3588,3 +3588,58 @@ synthetic AWG fixture. They remain open until exact-candidate evidence exists.
 R8B live-provider G2/G6/G7 still require real OpenConnect/AWG inputs and are not
 represented as passed. Release order remains R8A -> R8B -> R8C -> P1R2 -> X1R2;
 native C8R remains untouched.
+
+### 2026-12-15 — managed-routing family-readiness invalidation
+
+Exact source cb8b20aee185bae936fe0801d9050d203cd3cbe4 reproduced the hosted row-14 failure with pinned Leshy v0.6.0. The generated config contained the expected ipv6-loss.test domain. Root cause was in Leshy: the shared fixture returns the same IPv6 identity for each domain, Core family readiness changes without changing publication generation, and the verified-route fast path then skipped the Core re-query. This was not a fixture or timing issue; the row was not weakened.
+
+Fixed in companion Leshy commit 5e8e5206e5b4392e77cc676325c5a5e5b9e84937, tagged v0.6.1. Subscription snapshots now track Core validation family readiness and invalidate the affected zone when IPv4/IPv6 readiness changes even if publication generation is stable. Leshy CI run 49430317062 is success, including Linux and macOS integration, privileged Linux netns, Linux/macOS/Windows tests, formatting and clippy. The Release workflow run 49430317290 did not publish assets; its macOS-aarch64 job was cancelled and the dependent attach step skipped. No release asset is used by Kikimora acceptance.
+
+Kikimora pin now requests LESHY_REF=v0.6.1 and exact SHA 5e8e5206e5b4392e77cc676325c5a5e5b9e84937. Pre-fix Kikimora Toad CI run 49425670584 had one failure (linux-managed-smokes, row 14); synthetic AWG2/OpenConnect/Xray interop, route-parking, attachment, Go unit/race, Windows package and harness-contract jobs passed. The post-pin Toad CI run is pending the pin commit.
+
+Ubuntu .51, exact Kikimora source cb8b20aee185bae936fe0801d9050d203cd3cbe4:
+- Built pinned Leshy v0.6.1 from its exact source with cargo build --release --locked; binary SHA-256 ca3b402d1ebcb485a5bbc4b1ce076f4c164710171869dd03d63cad9bc6856d91.
+- Tracked managed-leshy-routing-netns.sh --suite hosted: all declared hosted rows PASS, including row 14; RC=0, log SHA-256 7ac0a246c37dc7c5dbad85553b5d6854bcbc09b87ef95389e040c19afe749f82.
+- Tracked managed-leshy-routing-netns.sh --suite full: all rows 1, 1b, 2–18 PASS (19 numbered rows, 0 FAIL), including row 12 managed recovery ordering, row 13 interface replacement and row 16 checkpoint recovery; RC=0, log SHA-256 541253d14ae317cd993ed2c0111d35e6590102f0d98120dfa43965944d48e04a. Harness SHA-256 47b379ce217c410f18815cef2121df7f41da96bb7f86486c00ac0bbe9a539f21.
+- Cleanup: no fixture namespace; Core, Leshy, Leshy-DNS and GDM active; default route remains via 192.168.1.1 dev enp0s3 metric 100; protected /var/tmp/kikimora-r8b-* archives untouched.
+
+The first W6.3 test_release_packaging.sh attempt was rejected by the builder's existing clean-worktree guard because the VM exact checkout had the uncommitted tracked diagnostic harness overlay. This is diagnostic input, not a package failure or acceptance pass. It must be rerun on a clean checkout after the pin/harness commit. Qt 6.10.2 fresh UI CTest/required-suite work is running separately; initial direct CTest invocation also needs the documented Layer-C Go fixture environment prepared before counting it.
+
+Open no-real-provider gates and their exact-candidate dependencies are listed at the top of docs/roadmap.md. No R8B archive was removed and no real VPN profile was opened or changed.
+
+### 2026-12-15 — Linux UI Layer-C privileges and no-VPN inventory
+
+На Ubuntu `.51`, source `cb8b20aee185bae936fe0801d9050d203cd3cbe4`, собрана
+свежая Desktop UI сборка на Qt 6.10.2. Первый fixture-ready CTest без root дал
+9/12: `real-core-e2e`, `real-core-ui`, `real-core-matrix` не смогли добавить
+Core endpoint-policy route (`operation not permitted`). Красный лог SHA-256
+`7e3a2eb487725e4f4ce521c74a1bc78031761b810be6f8342d0fcd3954d7da29`.
+Причина — Layer-C Core управляет системными маршрутами и требует
+`CAP_NET_ADMIN`; `LiveCoreFixture` выдаёт `sudo` только на создание dummy link,
+а процесс Core запускается с правами теста.
+
+Полный CTest с root прошёл 12/12 без отказов за 82.95 s, лог SHA-256
+`3dcc9fdc4a4ac2e1a5c5afc2f61fb937ba1925adf8f9a83869cbac5c90157c9b`.
+Tracked `desktop/tests/run-required-suites.sh` с root завершил все 11 suite:
+162 PASS, ноль FAIL/SKIP; обязательный DPR2 повтор — 15/15. Лог SHA-256
+`061cdb474e1e6f5e447d95a9d2cd37a8d34be9779144f71d21bbb4d5a2158f90`; Qt UI
+SHA-256 `085d91030bbc52cbdd8a92708d89f9249556a7060df3bcb89c8b8723f8952505`.
+
+Первый пробный вызов `sudo -E` не подходит: Ubuntu VM сообщает, что сохранение
+полного окружения запрещено. Исправлен `.github/workflows/desktop-ui.yml`:
+Linux workflow собирает Go fixtures runner-пользователем, затем запускает
+полный required-suite через `sudo env` с тремя нужными fixture-переменными;
+macOS и Windows остаются без root. W6.3 runbook задаёт тот же вызов для CTest
+и wrapper. Проверки Layer C, количество строк и пороги не ослаблялись.
+Командная форма workflow `sudo env KIKIMORA_SKIP_GO_FIXTURES=1 ... bash
+desktop/tests/run-required-suites.sh` повторно проверена на VM с готовыми
+fixture-бинарями: все 11 suite зелёные, zero mandatory skips; log SHA-256
+`2509a953a082661f32a7883a9971a48cfede46d1a4231ce9715b5b0c16122fb0`.
+
+Это диагностическое доказательство на `cb8b20a` и некоммиченном diagnostic
+overlay; оно не является exact clean-head или Qt 6.8.3 hosted evidence.
+Повторить после фиксации на clean source. Полный no-VPN инвентарь расширен в
+начале `docs/roadmap.md`: exact-source Go/race и R8B crash/reboot/package
+matrices, W6.3 package/static/Qt gates, W6.4–W6.8 exact-candidate checks.
+G2/G6/G7 остаются NOT RUN без настоящего provider input; W6.9 workstation
+canary запрещён текущим планом, W6.10 является публикацией.

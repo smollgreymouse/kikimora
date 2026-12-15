@@ -105,8 +105,30 @@ jobs:
         shell: bash
         run: go test ./internal/control ./internal/config ./cmd/kikimora-core
 
-      - name: Required suites (Layer A/B/C, fail on skip/warning)
-        if: runner.os != 'Windows'
+      - name: Build Layer-C Go fixtures (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p build/desktop-ui/fixtures
+          (cd toad && go build -o ../build/desktop-ui/fixtures/kikimora-core ./cmd/kikimora-core)
+          (cd toad && go build -o ../build/desktop-ui/fixtures/kikimora-fake-toad ./internal/control/testhelper)
+
+      # Layer C starts a real Core and its endpoint-policy route operations
+      # require CAP_NET_ADMIN. The Ubuntu runner has passwordless sudo; run the
+      # complete required matrix elevated so those rows execute instead of
+      # failing with EPERM. macOS does not need Linux route capabilities.
+      - name: Required suites (Linux, Layer A/B/C, fail on skip/warning)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo env \
+            KIKIMORA_SKIP_GO_FIXTURES=1 \
+            KIKIMORA_CORE_BINARY="$GITHUB_WORKSPACE/build/desktop-ui/fixtures/kikimora-core" \
+            KIKIMORA_FAKE_TOAD_BINARY="$GITHUB_WORKSPACE/build/desktop-ui/fixtures/kikimora-fake-toad" \
+            bash desktop/tests/run-required-suites.sh build/desktop-ui
+
+      - name: Required suites (macOS, Layer A/B/C, fail on skip/warning)
+        if: runner.os == 'macOS'
         shell: bash
         run: desktop/tests/run-required-suites.sh build/desktop-ui
 

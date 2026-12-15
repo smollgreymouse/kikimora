@@ -1,14 +1,38 @@
 # Kikimora authoritative implementation roadmap — 2026-11-11
 
-## Инвентарь незакрытых проверок без реальных VPN — 2026-12-14
+## Инвентарь незакрытых проверок без реальных VPN — 2026-12-15
 
-Уже закрытые синтетические R8B проверки на source 7e757a76095f465eeaf177ab2df3bdc9565725e7: Go unit/vet/race, mode-transition 27/27, managed-routing 16 PASS, selected-routes kernel test, G4 reboot 7/7 и packaged Core start-limit. Они VPN не требуют и повторно здесь не запускались.
+### Закрытые синтетические ворота
 
-W6.3 Linux UI: свежая Qt 6.10.2 сборка, полный CTest и required-suite wrapper прошли на Ubuntu .51 с локальным test overlay. В полном CTest 12/12; required suites — 162 PASS, ноль FAIL/SKIP, DPR2 accessibility 15/15. bash -n, строгий ShellCheck и py_compile прошли. Исправлены endpoint collision в synthetic fixture, зависимость screenshot от пользовательского XDG каталога и замечания ShellCheck; порог сравнения пикселей не менялся.
+На exact source cb8b20aee185bae936fe0801d9050d203cd3cbe4 hosted managed-routing сперва упал на строке 14 с Leshy v0.6.0: после потери IPv6 readiness Core продолжал отдавать закэшированный AAAA, потому что изменение family readiness не меняло publication generation. В Leshy исправлена инвалидация кэша зоны при изменении validation.families.ipv4/ipv6.ready независимо от generation; опубликованы commit 5e8e5206e5b4392e77cc676325c5a5e5b9e84937 и tag v0.6.1. Leshy CI run 49430317062 завершился success: Linux/macOS integration, Linux privileged netns, Linux/macOS/Windows unit, clippy/fmt и сборки прошли.
 
-Открытые проверки без реальных VPN: W6.3 packaging contracts и exact-clean-head повтор; pinned Qt 6.8.3 golden/hosted UI matrix; W6.6 install/upgrade/purge на одном frozen 1.5.0 кандидате; W6.7 полный 26-строчный installed GNOME/Wayland journey на том же кандидате с synthetic AWG peers. Последние две требуют точного чистого интегрированного пакета; прежние фазы на более раннем кандидате не заменяют exact-candidate evidence.
+С новым Leshy обе версии tracked managed-leshy-routing-netns.sh прошли на Ubuntu .51, source cb8b20a: --suite hosted (строки 1, 1b, 2–11, 14–18) и --suite full (строки 1, 1b, 2–18, включая recovery 12–13 и checkpoint-рестарт 16). Full — все 19 нумерованных строк PASS, без FAIL. Harness SHA-256 47b379ce217c410f18815cef2121df7f41da96bb7f86486c00ac0bbe9a539f21; tagged Core 42cc775330bce3a68abed0bc9e7da96601826abffc23b5c709e54714335b761a; release Core ab0afa241c37e0beb2226dab6fdbe46cf8545bbcb0537cea200cabd0f4e0436c; ready-toad 6a28c1a4ec1ec53f920d89b9980fe14743557bb073cc739468076819dbe54aa3; Leshy ca3b402d1ebcb485a5bbc4b1ce076f4c164710171869dd03d63cad9bc6856d91; routeprobe 9da343ee7375709dac23636f3453a1311632653dff350fad6b989b88c4f421b9. Hosted log SHA-256 7ac0a246c37dc7c5dbad85553b5d6854bcbc09b87ef95389e040c19afe749f82; full log SHA-256 541253d14ae317cd993ed2c0111d35e6590102f0d98120dfa43965944d48e04a. После cleanup namespace отсутствует, Core/Leshy/DNS/GDM active, LAN default route 192.168.1.1 dev enp0s3 metric 100 сохранён.
 
-R8B live-provider G2/G6/G7 остаются отдельными незапущенными воротами: OpenConnect профиль/пароль, настоящий AWG handshake и tunnel-bound DNS/HTTPS. После них сохраняется порядок R8A -> R8B -> R8C -> P1R2 -> X1R2; native C8R не начинать. Подробный результат и hashes: docs/toad-steps/09g-execution-log.md, запись от 2026-12-14.
+В Toad CI run 49425670584 все синтетические protocol/interoperability, AWG2 attachment, route-parking, Windows package, Go unit/race и harness-contract jobs прошли; единственный отказ был managed-routing row 14 на старом pin. Новая проверка на VM зелёная; повтор Toad CI с pin v0.6.1 ожидает commit этого обновления.
+
+Ubuntu `.51`, source cb8b20a, Qt 6.10.2: fixture-ready непривилегированный CTest получил 9/12; три Layer-C suite не смогли добавить endpoint route (`EPERM`/`operation not permitted`). Это подтвердило недостающий `CAP_NET_ADMIN` в Linux Desktop workflow, а не отказ продукта. Полный CTest с root прошёл 12/12; tracked `run-required-suites.sh` с root прошёл все 11 suite: 162 PASS, ноль FAIL/SKIP, плюс обязательный DPR2 повтор 15/15. CTest log SHA-256 `3dcc9fdc4a4ac2e1a5c5afc2f61fb937ba1925adf8f9a83869cbac5c90157c9b`, required log SHA-256 `061cdb474e1e6f5e447d95a9d2cd37a8d34be9779144f71d21bbb4d5a2158f90`. `.github/workflows/desktop-ui.yml` и W6.3 runbook теперь запускают Linux matrix с root; exact clean committed source и pinned Qt 6.8.3 всё ещё обязательны.
+
+### Незакрытые проверки без реальных VPN
+
+| Проверка | Состояние |
+|---|---|
+| R8B — exact-current-source Go unit/vet/race, mode-transition crash matrix, D1–D18 dual-profile matrix, selected-route kernel proof, G4 reboot matrix и packaged start-limit | Ранее проходило на исходниках `7e757a7`/`87a6d26`; полный managed-routing уже прошёл на `cb8b20a` с Leshy v0.6.1. Остальные matrices повторить на clean committed exact source, без изменения acceptance. VPN credentials не нужны. |
+| W6.3 — Go source gates и обязательные lifecycle/recovery regression scopes на exact clean committed source | Существующие успехи относятся к более ранним source SHA; зафиксировать и запустить точный список из W6.3. VPN не нужны. |
+| W6.3 — полный Desktop CTest и required-suite на exact clean committed source | Qt 6.10.2 red/green локально уже показал требование `CAP_NET_ADMIN`; все проверки зелёные с root, но source был `cb8b20a` с диагностическим overlay. Повторить на clean commit; затем пройти pinned Qt 6.8.3 hosted gate. Не исключать Layer C и не менять пороги. |
+| W6.3 — release/integrated package contracts, `bash -n`, ShellCheck, `py_compile` на exact clean source и pinned Leshy | Первая package попытка остановилась на clean-worktree guard из-за диагностического overlay; это не дефект пакета. После exact clean checkout запустить весь список W6.3. VPN не нужны. |
+| W6.3/W6.5 — pinned Qt 6.8.3 golden compare, Desktop hosted matrix и exact-source hosted workflows | Требуется зелёная Qt 6.8.3 матрица/сравнение и все path-triggered CI на зафиксированном source SHA. Qt 6.10.2 VM результат не заменяет этот gate. |
+| W6.4/W6.5 — source freeze 1.5.0 и неизменяемые hosted artifacts | Не начинать до полного W6.3; нужны exact SHA, CI run IDs, deb/tar/MSI/zip и сверка build-info/checksums. Это синтетическая/package проверка, VPN не нужен. |
+| W6.6 — fresh install/purge и все требуемые upgrade/package/runtime rows на одном exact 1.5.0 candidate | Не начато; зависит от замороженного candidate. Перед purge сохранить требуемое состояние в защищённом месте; архивы /var/tmp/kikimora-r8b-* сохранить. |
+| W6.7 — все 26 шагов установленного GNOME/Wayland journey с synthetic AWG fixture на том же candidate | Не начато; прежние run’ы на других пакетах не закрывают exact-candidate gate. |
+| W6.8 — Windows package/lifecycle/U9e regressions на том же candidate | Не начато; прежний Windows CI на source cb8b20a не является exact 1.5.0 candidate evidence. |
+
+W6.9 workstation canary требует реального provider config и отдельного оператора; текущий план запрещает запускать его на host workstation. W6.10 — публикация, а не acceptance-тест; до неё не переходить без завершения W6.6–W6.9.
+
+### Проверки, которым нужны реальные VPN/provider inputs
+
+R8B G2 требует доступный профиль OpenConnect и пароль; G6/G7 — реальный AWG handshake и tunnel-bound DNS/HTTPS. Профиль/fixture .local-vm-fixtures/ve-ad-tech на VM отсутствует, эти gates остаются NOT RUN и не выдаются за результат synthetic interop.
+
+Очерёдность R8A -> R8B -> R8C -> P1R2 -> X1R2 сохраняется; native C8R не начинать.
 
 ## R8B latest exact-head update — 2026-12-14
 
