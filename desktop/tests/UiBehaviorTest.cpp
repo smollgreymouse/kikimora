@@ -130,6 +130,9 @@ QString visibleTitleText(QQuickItem *root)
 void waitDrawerClose(QObject *drawer)
 {
     QTRY_VERIFY_WITH_TIMEOUT(!drawer->property("opened").toBool(), 1000);
+    // A closing popup can still intercept input after opened becomes false.
+    // Wait for the exit transition to release the overlay before clicking a row.
+    QTRY_VERIFY_WITH_TIMEOUT(!drawer->property("visible").toBool(), 3000);
     QTest::qWait(350);
 }
 }
