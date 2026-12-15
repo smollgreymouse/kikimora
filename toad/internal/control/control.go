@@ -3605,6 +3605,12 @@ func (m *Manager) buildUnderlaySnapshot(ctx context.Context) (netstate.Snapshot,
 }
 
 func (m *Manager) applyUnderlayChange(change netstate.Change) {
+	type failedRecoveryRetry struct {
+		name      string
+		operation uint64
+	}
+	var failedRetries []failedRecoveryRetry
+
 	m.mu.Lock()
 	previousEpoch := m.underlay.Epoch
 	merged, reason, materialChanged := netstate.Compare(m.underlay, change.Snapshot)
@@ -3633,6 +3639,28 @@ func (m *Manager) applyUnderlayChange(change netstate.Change) {
 				// starts or advances the one per-role recovery when a usable path exists.
 				current.recoveryPendingEpoch = merged.Epoch
 			}
+			// A hard recovery failure remains Failed until a new material
+			// underlay arrives. Claim that retry here, under the same lock used
+			// by scheduleCurrentValidations, so the two asynchronous paths cannot
+			// race past a Failed role and lose the only retry for this epoch.
+			usableUnderlay := merged.IPv4 != nil || merged.IPv6 != nil
+			failedRecovery := m.autoRecovery && m.recoveryDriver != nil && !m.suspended &&
+				usableUnderlay && current.enabled && current.process != nil &&
+				!current.validationInFlight && !current.recoveryInFlight &&
+				current.recoveryReservation == nil && current.profileWarmupID == "" &&
+				!m.restartHandoffPending[name] &&
+				!(m.roleConfigUpdate.Active && m.roleConfigUpdate.Role == name)
+			if failedRecovery {
+				productRole, productOK := m.product.Role(name)
+				failedRecovery = productOK && productRole.Desired &&
+					productRole.State == core.RoleFailed && productRole.Recovery.Step != "" &&
+					productRole.Recovery.Operation == productRole.Operation &&
+					productRole.Recovery.Epoch < merged.Epoch
+				if failedRecovery && m.product.MarkRecovering(name, "retrying recovery after a new underlay epoch") {
+					current.recoveryInFlight = true
+					failedRetries = append(failedRetries, failedRecoveryRetry{name: name, operation: productRole.Operation})
+				}
+			}
 			m.roles[name] = current
 		}
 	} else {
@@ -3660,6 +3688,9 @@ func (m *Manager) applyUnderlayChange(change netstate.Change) {
 	}
 	go m.scheduleCurrentValidations()
 	if autoRecovery && driver != nil && materialChanged && (change.Snapshot.IPv4 != nil || change.Snapshot.IPv6 != nil) {
+		for _, retry := range failedRetries {
+			go m.recoverRole(driver, retry.name, retry.operation, change.Snapshot.Epoch)
+		}
 		go m.retryPendingStarts()
 		go m.recoverStaleRoles(driver, change.Snapshot.Epoch)
 		go m.retryPendingManagedProcessExitReservations(change.Snapshot.Epoch)
