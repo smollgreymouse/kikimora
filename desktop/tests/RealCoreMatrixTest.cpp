@@ -720,6 +720,11 @@ void RealCoreMatrixTest::setBypassModeRoundTrip()
     QTRY_VERIFY_WITH_TIMEOUT(core.aggregateState() != QStringLiteral("Stopped"), 20000);
 
     // Default is direct; a role-backed rule round-trips and comes back.
+    // Starting is insufficient for a default owner. Windows adapter creation
+    // can finish after the aggregate leaves Stopped.
+    QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowCount() == 2 &&
+                             core.roles()->roleAt(0).stateText == QStringLiteral("Ready") &&
+                             core.roles()->roleAt(1).stateText == QStringLiteral("Ready"), 45000);
     QTRY_COMPARE_WITH_TIMEOUT(core.bypassMode(), QStringLiteral("direct"), 20000);
     core.setBypassMode(QStringLiteral("alpha"));
     QTRY_COMPARE_WITH_TIMEOUT(core.bypassMode(), QStringLiteral("alpha"), 20000);

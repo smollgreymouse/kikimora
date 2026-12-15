@@ -421,6 +421,12 @@ bool LiveCoreFixture::start(QString *error)
     underlayTimer.start();
     QByteArray lastStatus;
     while (underlayTimer.elapsed() < 10000) {
+        if (m_core.state() == QProcess::NotRunning) {
+            *error = QStringLiteral("core exited before underlay readiness (exit %1): %2")
+                         .arg(m_core.exitCode()).arg(output());
+            m_running = false;
+            return false;
+        }
         QProcess status;
         status.start(m_coreBinary, {QStringLiteral("status"), QStringLiteral("--socket"),
                                     m_socket, QStringLiteral("--json")});
@@ -442,8 +448,8 @@ bool LiveCoreFixture::start(QString *error)
         }
         QTest::qWait(100);
     }
-    *error = QStringLiteral("core did not publish an IPv4 underlay path within 10s; last status: %1")
-                 .arg(QString::fromUtf8(lastStatus).trimmed());
+    *error = QStringLiteral("core did not publish an IPv4 underlay path within 10s; last status: %1; core: %2")
+                 .arg(QString::fromUtf8(lastStatus).trimmed(), output());
     return false;
 }
 
@@ -451,7 +457,13 @@ void LiveCoreFixture::stop()
 {
     if (m_running) {
         m_running = false;
+#ifdef Q_OS_WIN
+        // A console Go process does not receive WM_CLOSE from QProcess::terminate.
+        // Killing it also closes the Core's child job objects.
+        m_core.kill();
+#else
         m_core.terminate();
+#endif
         if (!m_core.waitForFinished(5000)) {
             m_core.kill();
             m_core.waitForFinished(2000);

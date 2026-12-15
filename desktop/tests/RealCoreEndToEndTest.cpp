@@ -178,12 +178,14 @@ private slots:
 
         // Killing the core closes the channel: no stale actionable truth may
         // survive the socket.
-        QVERIFY2(fixture.restart(&error), qPrintable(error));
+        fixture.stop();
         QTRY_COMPARE_WITH_TIMEOUT(client.coreState(), QStringLiteral("Unavailable"), 5000);
         QCOMPARE(client.commandChannelReady(), false);
         QCOMPARE(client.safeToMutate(), false);
         QCOMPARE(client.safeToDisconnect(), false);
         QCOMPARE(client.startupReady(), false);
+
+        QVERIFY2(fixture.restart(&error), qPrintable(error));
 
         // The client redials and re-negotiates on its own: commands open only
         // after the new connection's authoritative snapshot.
