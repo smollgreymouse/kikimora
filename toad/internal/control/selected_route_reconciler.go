@@ -698,9 +698,19 @@ func (r *selectedRouteReconciler) auditRecord(ctx context.Context, role string, 
 	// row is an integrity conflict. The record itself is the authorization
 	// context.
 	if _, err := routing.PlanSelectedRoute(rows, &entry); err != nil {
-		conflict := fmt.Errorf("foreign same-prefix row on %s: %v", entry.Prefix, err)
-		m.failSelectedRouteIntegrity(role, conflict)
-		return conflict
+		// The global snapshot may predate a completed park retirement even
+		// before the native event advances the observation sequence. The
+		// caller holds applyMu, so re-read before quarantining the role.
+		fresh, snapshotErr := r.stableSnapshot(ctx)
+		if snapshotErr != nil {
+			return snapshotErr
+		}
+		rows = fresh.Rows[entry.Prefix]
+		if _, freshErr := routing.PlanSelectedRoute(rows, &entry); freshErr != nil {
+			conflict := fmt.Errorf("foreign same-prefix row on %s: %v", entry.Prefix, freshErr)
+			m.failSelectedRouteIntegrity(role, conflict)
+			return conflict
+		}
 	}
 
 	switch entry.State {

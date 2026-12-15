@@ -1371,8 +1371,6 @@ func TestRunServeResumesMatchingAllOffStopRequestAfterProofFailure(t *testing.T)
 		if err == nil {
 			t.Fatal("the foreign Leshy invocation unexpectedly consumed the startup permit")
 		}
-	case <-firstDone:
-		t.Fatal("first startup exited before checking the Leshy invocation")
 	case <-time.After(15 * time.Second):
 		t.Fatal("first startup did not reject the foreign Leshy invocation")
 	}

@@ -382,6 +382,29 @@ func TestStaleParkSnapshotCannotQuarantineAfterRouteEvent(t *testing.T) {
 	}
 }
 
+func TestRetiredParkSnapshotCannotQuarantineBeforeRouteEvent(t *testing.T) {
+	h := newReconcilerHarness(t, "primary")
+	entry := seedActive(t, h, "203.0.113.10/32", 5)
+	park, err := h.fake.NormalizeManagedPark(context.Background(), entry.Prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The park was retired under applyMu after the snapshot, but the
+	// native observer has not delivered the corresponding event yet.
+	snapshot := stableSelectedSnapshot{
+		Rows: map[netip.Prefix][]routing.SelectedKernelRow{
+			entry.Prefix: {{Kind: routing.SelectedKernelPark, Park: park}},
+		},
+		Sequence: h.obs.currentSequence(),
+	}
+	if err := h.rec.reconcileSnapshotChecked(context.Background(), snapshot); err != nil {
+		t.Fatalf("a retired park must be checked against the current kernel: %v", err)
+	}
+	if state := h.sr.roleState("primary"); state.integrityQuarantined {
+		t.Fatalf("a retired park must not quarantine the role: %s", state.integrityReason)
+	}
+}
+
 // TestAuditAdvancesProcessedSequenceOnlyOnSuccess: §37.2/§40.4.
 func TestAuditAdvancesProcessedSequenceOnlyOnSuccess(t *testing.T) {
 	h := newReconcilerHarness(t, "primary")
