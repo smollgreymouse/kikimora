@@ -3738,3 +3738,23 @@ Linux/macOS/Windows unit/race и Linux synthetic suites. Desktop CI
 14 PASS, 0 FAIL, 0 SKIP; real-core e2e — 4 PASS, real-core UI — 6 PASS.
 Это синтетическая проверка UI. Нативное управляемое маршрутизирование macOS,
 установленные системные сценарии и реальные VPN этими прогонами не подтверждены.
+
+### 2026-12-15 — финальный hosted прогон без реальных VPN
+
+На `2ecb3b2083462833e484b84cda03e093af6bee90` все десять workflow
+завершились успешно. Toad `49583410324` прошёл Go unit/race, Linux full
+managed-routing, crash, dual-profile и selected-routes. Desktop `49583510110`
+прошёл обязательные A/B/C на Linux/macOS/Windows и Qt 6.8.3 goldens.
+Build packages `49583501826` прошёл Linux/Windows lifecycle, Linux purge,
+start-limit, установленные UI-наборы и candidate-identity. Ссылки на остальные
+workflow и SHA-256 кандидата приведены в `08d1-execution-log.md`.
+
+В CI добавлены нативные интерфейсы оснастки Layer C для macOS/Windows,
+проверка remove/purge и запуск синтетического AT-SPI autostart. Исправлены
+гонки тестовой инициализации underlay и ожидания завершения UI-команд.
+Ранее отказавшие macOS jobs без выполненных шагов были повторены.
+
+Фактический reboot G4, post-reboot verify W6.6 и установленный GNOME/Wayland
+journey W6.7 на этом кандидате не проверены. Строки 15–16, 19–21, 26 и рестарт
+строки 11 в установленном journey остаются открытыми. G2/G6/G7 требуют
+реальных VPN. ВМ и архивы не изменялись, релиз не публиковался.

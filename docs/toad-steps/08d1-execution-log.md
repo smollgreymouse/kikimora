@@ -13919,3 +13919,31 @@ failpoint/crash rows: n/a
 artifact/package identity: protected backup path /var/tmp/kikimora-w6-20261207; retained unchanged
 remaining blockers: real OpenConnect profile and credential for G2; genuine AWG peer handshake plus tunnel DNS/HTTPS for G6/G7
 notes: All VM access used scripts/lab/vm.py. No /var/tmp/kikimora-r8b-* archive was deleted. Branch HEAD before this documentation commit was 8bb5e4e5309051af9284d8217b359d613ddd820b
+
+## 2026-12-15 — проверки без реального VPN в GitHub Actions
+
+Исходный коммит `2ecb3b2083462833e484b84cda03e093af6bee90`.
+Все перечисленные прогоны завершились success на этом SHA.
+
+- [Toad core](https://github.com/smollgreymouse/kikimora/actions/runs/49583410324) — Go unit/race, Linux full managed-routing, crash, dual-profile, selected-routes, контракты оснастки и синтетический AT-SPI autostart.
+- [Desktop UI](https://github.com/smollgreymouse/kikimora/actions/runs/49583510110) — обязательные A/B/C на Linux/macOS/Windows и сравнение эталонов Qt 6.8.3.
+- [Build packages](https://github.com/smollgreymouse/kikimora/actions/runs/49583501826) — Linux fresh/upgrade/remove/purge и start-limit, Windows MSI/portable lifecycle, установленные UI-наборы, candidate-identity.
+- [ShellCheck](https://github.com/smollgreymouse/kikimora/actions/runs/49583518942), [CLI JSON API](https://github.com/smollgreymouse/kikimora/actions/runs/49583528459), [endpoint underlay](https://github.com/smollgreymouse/kikimora/actions/runs/49583536650).
+- [Route parking](https://github.com/smollgreymouse/kikimora/actions/runs/49583545700), [VPN profiles](https://github.com/smollgreymouse/kikimora/actions/runs/49583553137), [Chrome](https://github.com/smollgreymouse/kikimora/actions/runs/49583561161), [Leshy DNS race](https://github.com/smollgreymouse/kikimora/actions/runs/49583567939).
+
+Манифест `candidate-identity` из Build packages, версия 1.5.0,
+Leshy `5e8e5206e5b4392e77cc676325c5a5e5b9e84937`.
+SHA-256 пакетов
+
+- deb `4f299e97cf0124d66317ea45d1192fd7cf5ea3fed5c94b762c15f99cbcb63efd`
+- tar.gz `a8d972b4dfb44428ed51dde2b7c4b70de4f3295cd922434a81131060167e11be`
+- MSI `bcb8d4cb4528d58335c7e3e49ac9533682cb0fb0cc24d5b2cd07a60902acad19`
+- zip `9df9b1912921d43189faebae5f4087917ed8496abd9694b4f37611221a256d8b`
+
+До финального прогона исправлены гонки тестовой инициализации underlay и
+ожидания UI-команд. GitHub дважды отменял задания macOS до выполнения шагов
+при ожидании runner; финальные задания macOS прошли.
+
+Фактический reboot G4, post-reboot verify W6.6 и установленный GNOME/Wayland
+journey W6.7 на этом кандидате не выполнены. G2/G6/G7 требуют реальных VPN.
+Лабораторная ВМ и архивы не изменялись. Релиз не публиковался.

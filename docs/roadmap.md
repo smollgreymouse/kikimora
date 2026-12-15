@@ -1,5 +1,38 @@
 # Kikimora authoritative implementation roadmap — 2026-11-11
 
+## Проверки без реального VPN — результат на `2ecb3b2`, 2026-12-15
+
+Все десять GitHub Actions workflow прошли на одном исходном коммите
+`2ecb3b2083462833e484b84cda03e093af6bee90`. Toad, Linux synthetic
+managed-routing full, mode-transition crash, D1–D18 и selected-routes прошли.
+Go unit/race, Desktop A/B/C на Linux/macOS/Windows, Qt 6.8.3 goldens,
+ShellCheck, CLI, endpoint underlay, route parking, VPN profiles, Chrome и
+Leshy DNS race также прошли. Синтетический AT-SPI autostart теперь запускается
+в CI. Нативная оснастка Layer C для macOS/Windows использует тестовые
+интерфейсы. Она не доказывает нативную маршрутизацию macOS.
+
+Build packages проверил Linux fresh/upgrade, remove/purge, packaged start-limit,
+Windows MSI/portable lifecycle, установленные Linux/Windows UI-наборы и
+сверку кандидата. CI-манифест `candidate-identity` содержит SHA-256 deb,
+tar.gz, MSI и zip, источник `2ecb3b2` и Leshy
+`5e8e5206e5b4392e77cc676325c5a5e5b9e84937`. Идентичность и ссылки
+на прогоны записаны в execution log. Пакеты остаются артефактами CI,
+публикация релиза не выполнялась.
+
+Открытые проверки без реального VPN сохраняются там, где нужен установленный
+рабочий стол или настоящий reboot. GitHub-hosted runner не даёт перезагрузить
+свой хост с продолжением job и не предоставляет локальную GNOME/Wayland-сессию.
+G4 ранее прошёл 7/7 на `87a6d26`, на данном кандидате повтор не выполнен.
+W6.6 прошёл hosted install/upgrade/remove/purge, но post-reboot verify свежей
+установки не выполнен. W6.7, включая строки 15–16, 19–21, 26 и рестарт
+строки 11, требует полного установленного GNOME/Wayland journey с локальным
+AWG fixture. Windows hosted lifecycle пройден, фактический reboot этим
+прогоном не подтверждён. G2/G6/G7 требуют реальных VPN и не запускались.
+
+Лабораторная ВМ не использовалась. Архивы `/var/tmp/kikimora-r8b-*`
+сохранить. Порядок R8A → R8B → R8C → P1R2 → X1R2 сохраняется,
+нативный C8R не начинать.
+
 ## Desktop Layer C на Linux, macOS и Windows — 2026-12-15
 
 На `d8b0865` Desktop CI `49519157530` прошёл обязательные наборы A/B/C
