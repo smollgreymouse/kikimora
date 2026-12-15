@@ -55,8 +55,16 @@ private:
     // template is anchored at the system temp dir: a bare name would be
     // relative to the test's working directory and the core requires an
     // absolute state_dir.
+#ifdef Q_OS_MACOS
+    // Darwin sockaddr_un has a 104-byte path limit, including the terminator.
+    QTemporaryDir m_temp{QStringLiteral("/tmp/kk-XXXXXX")};
+#else
     QTemporaryDir m_temp{QDir::temp().filePath(QStringLiteral("kk-XXXXXX"))};
+#endif
     QProcess m_core;
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    QProcess m_nativeInterfaces;
+#endif
     QString m_socket;
     QString m_configDir;
     QString m_publication;

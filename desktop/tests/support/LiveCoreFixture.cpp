@@ -5,6 +5,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
@@ -131,6 +132,61 @@ QStringList LiveCoreFixture::coreArguments() const
 
 namespace {
 
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+bool startNativeInterfaces(QProcess &process, QString &alpha, QString &beta, QString *error)
+{
+    const QString helper = qEnvironmentVariable("KIKIMORA_FIXTURE_INTERFACES_BINARY");
+    if (helper.isEmpty() || !QFileInfo::exists(helper)) {
+        *error = QStringLiteral("Layer C requires KIKIMORA_FIXTURE_INTERFACES_BINARY");
+        return false;
+    }
+    process.setProcessChannelMode(QProcess::SeparateChannels);
+    process.start(helper, {alpha, beta});
+    if (!process.waitForStarted(5000)) {
+        *error = QStringLiteral("cannot start native interface fixture: %1").arg(process.errorString());
+        return false;
+    }
+    QElapsedTimer timer;
+    timer.start();
+    QByteArray output;
+    while (timer.elapsed() < 45000 && process.state() != QProcess::NotRunning) {
+        process.waitForReadyRead(500);
+        output += process.readAllStandardOutput();
+        if (output.contains('\n')) {
+            const QJsonArray names = QJsonDocument::fromJson(output.trimmed()).array();
+            if (names.size() == 2 && names[0].isString() && names[1].isString() &&
+                names[0].toString() != names[1].toString()) {
+                alpha = names[0].toString();
+                beta = names[1].toString();
+                return true;
+            }
+            break;
+        }
+    }
+    *error = QStringLiteral("native interface fixture did not become ready: %1 %2")
+                 .arg(QString::fromUtf8(output), QString::fromUtf8(process.readAllStandardError()));
+    process.closeWriteChannel();
+    if (!process.waitForFinished(5000)) {
+        process.kill();
+        process.waitForFinished(5000);
+    }
+    return false;
+}
+
+void stopNativeInterfaces(QProcess &process)
+{
+    if (process.state() == QProcess::NotRunning)
+        return;
+    process.closeWriteChannel();
+    if (!process.waitForFinished(10000)) {
+        process.kill();
+        process.waitForFinished(5000);
+        qWarning() << "native interface fixture did not stop gracefully";
+    } else if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+        qWarning() << "native interface fixture failed:" << process.readAllStandardError();
+    }
+}
+#else
 // ready-toad resolves the configured interface and the addresses currently on
 // it. The dummy devices must therefore exist with an IPv4 address; the lab
 // guest and hosted runners grant passwordless sudo, so the fixture provisions
@@ -225,6 +281,7 @@ void removeFixtureInterface(const QString &name, bool *created)
                                     .arg(name).arg(removed);
     }
 }
+#endif
 
 } // namespace
 
@@ -255,6 +312,10 @@ bool LiveCoreFixture::start(QString *error)
         return false;
     }
     writeText(root.filePath(QStringLiteral("configs/profiles.list")), QStringLiteral("work\nhome\n"));
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    if (!startNativeInterfaces(m_nativeInterfaces, m_alphaInterface, m_betaInterface, error))
+        return false;
+#else
     if (!ensureFixtureInterface(m_alphaInterface, QStringLiteral("10.0.0.2/32"), error))
         return false;
     m_alphaInterfaceCreated = true;
@@ -263,6 +324,7 @@ bool LiveCoreFixture::start(QString *error)
         return false;
     }
     m_betaInterfaceCreated = true;
+#endif
     QFile::remove(m_socket);
     const QString alpha = roleConfig(m_configDir, QStringLiteral("alpha"),
                                      {QStringLiteral("default"), QStringLiteral("home")},
@@ -396,8 +458,12 @@ void LiveCoreFixture::stop()
         }
         m_exitNormal = m_core.exitStatus() == QProcess::NormalExit;
     }
+#if defined(Q_OS_MACOS) || defined(Q_OS_WIN)
+    stopNativeInterfaces(m_nativeInterfaces);
+#else
     removeFixtureInterface(m_betaInterface, &m_betaInterfaceCreated);
     removeFixtureInterface(m_alphaInterface, &m_alphaInterfaceCreated);
+#endif
 }
 
 bool LiveCoreFixture::restart(QString *error)

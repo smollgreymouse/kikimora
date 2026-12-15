@@ -113,6 +113,44 @@ jobs:
           (cd toad && go build -o ../build/desktop-ui/fixtures/kikimora-core ./cmd/kikimora-core)
           (cd toad && go build -o ../build/desktop-ui/fixtures/kikimora-fake-toad ./internal/control/testhelper)
 
+      - name: Build Layer-C native fixtures (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p build/desktop-ui/fixtures
+          cd toad
+          go build -o ../build/desktop-ui/fixtures/kikimora-core ./cmd/kikimora-core
+          go build -o ../build/desktop-ui/fixtures/kikimora-fake-toad ./internal/control/testhelper
+          go build -o ../build/desktop-ui/fixtures/fixture-interfaces ./internal/control/testhelper/fixture-interfaces
+
+      - name: Build Layer-C native fixtures (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixtures = Join-Path $env:GITHUB_WORKSPACE 'build/desktop-ui/fixtures'
+          New-Item -ItemType Directory -Force $fixtures | Out-Null
+          # Keep AF_UNIX socket paths below the Windows address length limit.
+          New-Item -ItemType Directory -Force 'C:/kktemp' | Out-Null
+          "TEMP=C:/kktemp" >> $env:GITHUB_ENV
+          "TMP=C:/kktemp" >> $env:GITHUB_ENV
+          Push-Location toad
+          try {
+            go build -o "$fixtures/kikimora-core.exe" ./cmd/kikimora-core
+            if ($LASTEXITCODE -ne 0) { throw 'core build failed' }
+            go build -o "$fixtures/kikimora-fake-toad.exe" ./internal/control/testhelper
+            if ($LASTEXITCODE -ne 0) { throw 'fake Toad build failed' }
+            go build -o "$fixtures/fixture-interfaces.exe" ./internal/control/testhelper/fixture-interfaces
+            if ($LASTEXITCODE -ne 0) { throw 'interface fixture build failed' }
+          } finally { Pop-Location }
+          $zip = Join-Path $env:RUNNER_TEMP 'wintun.zip'
+          Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $zip
+          Expand-Archive $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'wintun')
+          Copy-Item (Join-Path $env:RUNNER_TEMP 'wintun/wintun/bin/amd64/wintun.dll') $fixtures
+          "KIKIMORA_CORE_BINARY=$fixtures/kikimora-core.exe" >> $env:GITHUB_ENV
+          "KIKIMORA_FAKE_TOAD_BINARY=$fixtures/kikimora-fake-toad.exe" >> $env:GITHUB_ENV
+          "KIKIMORA_FIXTURE_INTERFACES_BINARY=$fixtures/fixture-interfaces.exe" >> $env:GITHUB_ENV
+
       - name: CTest (Linux, including Layer C)
         if: runner.os == 'Linux'
         shell: bash
@@ -125,7 +163,7 @@ jobs:
       # Layer C starts a real Core and its endpoint-policy route operations
       # require CAP_NET_ADMIN. The Ubuntu runner has passwordless sudo; run the
       # complete required matrix elevated so those rows execute instead of
-      # failing with EPERM. macOS does not need Linux route capabilities.
+      # failing with EPERM. macOS requires root to create utun interfaces.
       - name: Required suites (Linux, Layer A/B/C, fail on skip/warning)
         if: runner.os == 'Linux'
         shell: bash
@@ -139,12 +177,18 @@ jobs:
       - name: Required suites (macOS, Layer A/B/C, fail on skip/warning)
         if: runner.os == 'macOS'
         shell: bash
-        run: desktop/tests/run-required-suites.sh build/desktop-ui
+        run: |
+          fixtures="$GITHUB_WORKSPACE/build/desktop-ui/fixtures"
+          sudo env PATH="$PATH" KIKIMORA_SKIP_GO_FIXTURES=1 \
+            KIKIMORA_CORE_BINARY="$fixtures/kikimora-core" \
+            KIKIMORA_FAKE_TOAD_BINARY="$fixtures/kikimora-fake-toad" \
+            KIKIMORA_FIXTURE_INTERFACES_BINARY="$fixtures/fixture-interfaces" \
+            bash desktop/tests/run-required-suites.sh build/desktop-ui
 
       - name: Required suites (Layer A/B/C, fail on skip/warning)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: desktop/tests/run-required-suites.ps1 -BuildDir build/desktop-ui
+        run: desktop/tests/run-required-suites.ps1 -BuildDir build/desktop-ui -SkipGoFixtures
 
       - name: Offscreen QML smoke
         if: runner.os == 'Linux'
