@@ -318,13 +318,17 @@ void RealCoreMatrixTest::profileSwitchDrivesTheCore()
 
     // A user pick reaches the core through the combo's activated(int) signal;
     // assigning currentIndex alone only moves the visual selection.
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate() && combo->isEnabled(), 20000);
     const bool picked = QMetaObject::invokeMethod(combo, "activated", Qt::DirectConnection,
                                                   Q_ARG(int, index));
     QVERIFY2(picked, "profileCombo must expose activated(int)");
     QTRY_COMPARE_WITH_TIMEOUT(core.activeProfile(), target, 20000);
 
-    QMetaObject::invokeMethod(combo, "activated", Qt::DirectConnection,
-                              Q_ARG(int, entries.indexOf(original)));
+    // The authoritative profile can arrive before the selector's pending
+    // request completes. Wait for the same gate a user must wait for.
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate() && combo->isEnabled(), 20000);
+    QVERIFY(QMetaObject::invokeMethod(combo, "activated", Qt::DirectConnection,
+                                     Q_ARG(int, entries.indexOf(original))));
     QTRY_COMPARE_WITH_TIMEOUT(core.activeProfile(), original, 20000);
 }
 
