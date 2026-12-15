@@ -1,5 +1,16 @@
 # Kikimora authoritative implementation roadmap — 2026-11-11
 
+## Desktop Layer C на Linux, macOS и Windows — 2026-12-15
+
+На `d8b0865` Desktop CI `49519157530` прошёл обязательные наборы A/B/C
+на Linux, macOS и Windows, а также сравнение эталонов Qt 6.8.3.
+Для macOS и Windows добавлена оснастка нативных интерфейсов. Исправлены
+ожидание готовности ядра при перезапуске и синхронизация действий UI.
+На обеих платформах real-core matrix прошла 14 проверок без пропусков.
+Это подтверждает синтетический UI Layer C. Нативное управляемое
+маршрутизирование macOS и установленные системные сценарии этим прогоном
+не подтверждены. Реальные VPN и лабораторная ВМ не использовались.
+
 ## Инвентарь незакрытых проверок без реальных VPN — 2026-12-15
 
 ### Закрытые синтетические ворота
@@ -18,9 +29,9 @@ Ubuntu `.51`, source cb8b20a, Qt 6.10.2: fixture-ready непривилегир�
 |---|---|
 | R8B — Go unit/vet/race, mode-transition crash matrix, D1–D18 dual-profile matrix, selected-route kernel proof, G4 reboot matrix и packaged start-limit | GitHub Actions `49497349042` на `4dfb88d` прошёл синтетические Go, crash, dual-profile, selected-route и managed-routing проверки. Packaged start-limit прошёл в `49497388856`. Реальная перезагрузка G4 в hosted runner не выполнена. |
 | W6.3 — Go source gates и lifecycle/recovery regression scopes | Toad CI `49499873179` на `4f38996` прошёл Linux/macOS/Windows unit/race и Linux synthetic suites. Добавлена проверка замены и отката конфигурации подключённой роли. |
-| W6.3 — полный Desktop CTest и required-suite | Linux на Qt 6.8.3 прошёл в `49497383954`. macOS и Windows упали на Linux-only `sudo ip link` в Layer C. Нужна платформенная оснастка с сохранением обязательных проверок. |
+| W6.3 — полный Desktop CTest и required-suite | На `d8b0865` Linux, macOS и Windows прошли обязательные наборы A/B/C в `49519157530`. Платформенная оснастка Layer C использует нативные интерфейсы. |
 | W6.3 — release/integrated package contracts, `bash -n`, ShellCheck, `py_compile` | На `4dfb88d` Build packages `49497388856`, ShellCheck `49497408362` и acceptance-harness contracts прошли. Проверены Linux и Windows lifecycle, включая неоднозначное обновление и packaged start-limit. |
-| W6.3/W6.5 — pinned Qt 6.8.3 golden compare, Desktop hosted matrix и exact-source hosted workflows | Golden compare прошёл в `49497383954`; полная Desktop-матрица остаётся красной на macOS и Windows. Остальные семь workflows на `4dfb88d` прошли. |
+| W6.3/W6.5 — pinned Qt 6.8.3 golden compare, Desktop hosted matrix и exact-source hosted workflows | Golden compare и Desktop-матрица прошли в `49519157530`. Toad CI `49514916225` прошёл на `b23fac1`. Для заморозки требуется согласованный exact source всех workflows. |
 | W6.4/W6.5 — source freeze 1.5.0 и неизменяемые hosted artifacts | Не начинать до полного W6.3; нужны exact SHA, CI run IDs, deb/tar/MSI/zip и сверка build-info/checksums. Это синтетическая/package проверка, VPN не нужен. |
 | W6.6 — fresh install/purge и все требуемые upgrade/package/runtime rows на одном exact 1.5.0 candidate | Не начато; зависит от замороженного candidate. Перед purge сохранить требуемое состояние в защищённом месте; архивы /var/tmp/kikimora-r8b-* сохранить. |
 | W6.7 — все 26 шагов установленного GNOME/Wayland journey с synthetic AWG fixture на том же candidate | Не начато; прежние run’ы на других пакетах не закрывают exact-candidate gate. |
