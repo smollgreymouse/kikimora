@@ -97,16 +97,29 @@ func TestSubscribeClientStreamsInitialAndNewRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancelServer := context.WithCancel(context.Background())
-	defer cancelServer()
+	ready := make(chan struct{})
+	serverDone := make(chan error, 1)
 	go func() {
-		if err := Serve(ctx, socket, manager); err != nil {
-			t.Log("serve error:", err)
-		}
+		serverDone <- ServeWithReady(ctx, socket, manager, func() { close(ready) })
 	}()
-
-	waitForControlEndpoint(t, socket)
+	defer func() {
+		cancelServer()
+		if err := <-serverDone; err != nil {
+			t.Errorf("serve error: %v", err)
+		}
+		_ = manager.Close()
+	}()
+	select {
+	case <-ready:
+	case err := <-serverDone:
+		serverDone <- err
+		t.Fatalf("server failed before becoming ready: %v", err)
+	case <-time.After(testWaitBudget):
+		t.Fatal("server did not become ready")
+	}
 
 	subCtx, cancelSub := context.WithCancel(context.Background())
+	defer cancelSub()
 	revisions := make(chan uint64, 4)
 	done := make(chan error, 1)
 	go func() {
@@ -126,6 +139,8 @@ func TestSubscribeClientStreamsInitialAndNewRevision(t *testing.T) {
 	var initial uint64
 	select {
 	case initial = <-revisions:
+	case err := <-done:
+		t.Fatalf("subscription ended before its initial snapshot: %v", err)
 	case <-time.After(testWaitBudget):
 		t.Fatal("timed out waiting for initial subscription snapshot")
 	}

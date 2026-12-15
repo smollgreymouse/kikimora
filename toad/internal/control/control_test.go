@@ -3231,6 +3231,23 @@ func TestAsyncFullRestartHandoff(t *testing.T) {
 		}
 	}
 
+	// The driver signals StartTransport before the recovery worker has
+	// released its ownership. Wait for the actual handoff before publishing
+	// the replacement's RouteReady snapshot.
+	deadline := time.Now().Add(testWaitBudget)
+	for {
+		manager.mu.Lock()
+		handoff := manager.restartHandoffPending["one"] && !manager.roles["one"].recoveryInFlight
+		manager.mu.Unlock()
+		if handoff {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("recovery did not release its owner for the replacement handoff")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Simulate BeginToadGeneration for the replacement process.
 	manager.mu.Lock()
 	manager.roles["one"].operation++

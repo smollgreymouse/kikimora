@@ -4,19 +4,16 @@ package control
 
 import (
 	"net"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
-// controlTestSocket returns a short AF_UNIX socket path for the test. Windows
-// AF_UNIX sockets work under the user temp directory; tests reuse one fixed
-// short name and rely on prepareControlAddress removing stale files before
-// each listener binds.
+// controlTestSocket returns a separate short AF_UNIX socket path per test.
+// A previous listener may still be closing when the next test starts.
 func controlTestSocket(t *testing.T, dir string) string {
 	t.Helper()
-	return filepath.Join(os.TempDir(), "kikimora-core-test.sock")
+	return filepath.Join(dir, "c.sock")
 }
 
 // waitForControlEndpoint blocks until the listener is reachable. Windows does
