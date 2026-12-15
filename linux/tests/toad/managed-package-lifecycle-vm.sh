@@ -412,8 +412,17 @@ mode_upgrade() { # mode_upgrade <shape>
     require_clean_host
     previous_with_state "$shape"
 
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "$CANDIDATE" >"$EVIDENCE/install-candidate.log" 2>&1
-    local rc=$?
+    local journal=/var/lib/kikimora/core/leshy-mode-transition.json
+    local journal_sha=""
+    if [[ "$shape" == "ambiguous" ]]; then
+        journal_sha="$(sha256sum "$journal" | cut -d' ' -f1)"
+    fi
+    local rc
+    if DEBIAN_FRONTEND=noninteractive apt-get install -y "$CANDIDATE" >"$EVIDENCE/install-candidate.log" 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
     if [[ "$shape" == "ambiguous" ]]; then
         # The product's abort surfaces as a failed core start: the candidate's
         # startup migration refuses the ambiguous schema-1 journal and the new
@@ -424,19 +433,20 @@ mode_upgrade() { # mode_upgrade <shape>
         # refused state (the journal + the package installed and stopped),
         # recorded as a deviation from the roadmap's version-preservation
         # wording (G6 2026-11-20).
-        if [[ "$rc" -ne 0 ]]; then
-            pass "ambiguous upgrade aborted the apt transaction (rc=$rc)"
-        fi
+        [[ "$rc" -ne 0 ]] || die "ambiguous upgrade must fail package configuration"
+        pass "ambiguous upgrade aborted the apt transaction (rc=$rc)"
         wait_core_ready 90 && die "the ambiguous upgrade must refuse to start the migrated core"
         local refuse_count
         refuse_count=$(journalctl -u kikimora-core --no-pager 2>/dev/null | grep -c "does not match the journaled" || true)
         note "migration refusal lines in the unit journal: $refuse_count"
         [[ "${refuse_count:-0}" -gt 0 ]] ||
             die "the migration refusal is not named in the core journal"
-        [[ -f /var/lib/kikimora/core/leshy-mode-transition.json ]] ||
-            die "the ambiguous journal was consumed by the refused migration"
-        dpkg -l kikimora 2>/dev/null | grep -q '^ii' ||
-            die "the package must stay installed after the refusal"
+        [[ -f "$journal" && "$(sha256sum "$journal" | cut -d' ' -f1)" == "$journal_sha" ]] ||
+            die "the ambiguous journal was changed or consumed by the refused migration"
+        [[ "$(dpkg-query -W -f='${Status}' kikimora)" == "install ok half-configured" ]] ||
+            die "the refused candidate must remain half-configured"
+        [[ "$(dpkg-query -W -f='${Version}' kikimora)" == "$(installed_version "$CANDIDATE")" ]] ||
+            die "the refused candidate version is not present"
         pass "ambiguous state refused the migration; the journal and the package are preserved"
     else
         [[ "$rc" -eq 0 ]] || die "candidate install failed"

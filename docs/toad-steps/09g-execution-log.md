@@ -3668,3 +3668,12 @@ Linux packaged start-limit. Для upgrade используется опубли
 1.4.0 с закреплённым SHA-256. Linux fresh выполняет prepare до границы
 перезагрузки, post-reboot verify требует отдельного запуска после реальной
 перезагрузки. Hosted runner при перезагрузке теряет сессию Actions.
+
+На `bfe3d87` Linux deb, packaged start-limit, fresh prepare и три обычных
+upgrade прошли в run `49494118311`. Ambiguous upgrade остановился на ожидаемом
+отказе apt из-за `set -e` до проверки журнала. Харнесс исправлен, добавлены
+проверки half-configured версии и неизменности журнала. Повторный прогон нужен.
+Linux Desktop и сравнение эталонов Qt 6.8.3 прошли в run `49494113561`.
+macOS и Windows выявили зависимость Layer C fixture от Linux `sudo ip link`.
+На этих платформах требуются платформенные fixtures; текущие отказы остаются
+открытыми до выполнения обязательных проверок.
