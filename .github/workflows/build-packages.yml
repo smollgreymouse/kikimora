@@ -493,10 +493,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $msi = (Get-ChildItem "$env:RUNNER_TEMP/candidate" -Filter '*.msi' -Recurse | Select-Object -First 1).FullName
           if (-not $msi) { throw 'Candidate MSI missing' }
-          $log = "$env:RUNNER_TEMP/installed-msi.log"
+          $log = "C:/uitests/installed-msi.log"
           $process = Start-Process msiexec -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$log`"") -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "MSI installation failed: $($process.ExitCode)" }
-          $env:KIKIMORA_QT_BIN = "$env:QT_ROOT_DIR/msvc2022_64/bin"
+          $env:KIKIMORA_QT_BIN = Join-Path $env:QT_ROOT_DIR 'bin'
           & ./desktop/tests/guest-run-suites.ps1 -Root C:/uitests
           if ($LASTEXITCODE -ne 0) { throw "Installed suites failed: $LASTEXITCODE" }
       - name: Publish installed-suite logs
@@ -504,9 +504,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: windows-installed-desktop
-          path: |
-            C:/uitests/*.log
-            ${{ runner.temp }}/installed-msi.log
+          path: C:/uitests/*.log
           if-no-files-found: warn
 
   candidate-identity:
