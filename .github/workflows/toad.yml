@@ -623,6 +623,8 @@ jobs:
           # 09G-W6.1: the installed desktop journey's Python driver is compiled
           # here so a syntax error fails the contract job, not a VM run.
           python3 -m py_compile desktop/tests/installed_desktop_journey.py
+          # Exercise the synthetic AT-SPI driver contract without a desktop session.
+          python3 desktop/tests/test_installed_desktop_autostart.py
       - name: Enforce the T1R2 identity contract on the Linux harnesses
         run: |
           set -euo pipefail
