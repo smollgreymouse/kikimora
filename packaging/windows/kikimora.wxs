@@ -298,18 +298,18 @@ manual, explicit step.
                                Name="core" Type="string" Value="[DATAROOT]state\core" KeyPath="yes" />
               </Component>
             </Directory>
-          </Directory>
-          <!-- 09G-W3.1: the mutable per-role state root below the hardened
-               state directory. -->
-          <Directory Id="DATAROOTSTATETOADS" Name="toads">
-            <Component Id="DataStateToadsDir" Guid="{D9F4A7C2-31B8-4E0A-9C6D-52E1B8F30A44}">
-              <CreateFolder>
-                <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-                <util:PermissionEx User="Administrators" GenericAll="yes" />
-              </CreateFolder>
-              <RegistryValue Root="HKLM" Key="Software\Kikimora\state"
-                             Name="toads" Type="string" Value="[DATAROOT]state\toads" KeyPath="yes" />
-            </Component>
+            <!-- The role state must be created under state, where the core
+                 and the mandatory ACL action both expect it. -->
+            <Directory Id="DATAROOTSTATETOADS" Name="toads">
+              <Component Id="DataStateToadsDir" Guid="{D9F4A7C2-31B8-4E0A-9C6D-52E1B8F30A44}">
+                <CreateFolder>
+                  <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+                  <util:PermissionEx User="Administrators" GenericAll="yes" />
+                </CreateFolder>
+                <RegistryValue Root="HKLM" Key="Software\Kikimora\state"
+                               Name="toads" Type="string" Value="[DATAROOT]state\toads" KeyPath="yes" />
+              </Component>
+            </Directory>
           </Directory>
           <Directory Id="DATAROOTTOADS" Name="toads">
             <Component Id="DataToadsDir" Guid="{E84B63CA-AF96-4508-8186-3FAB4F96E606}">

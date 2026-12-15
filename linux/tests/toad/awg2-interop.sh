@@ -273,7 +273,7 @@ wait_client_online() {
 
 wait_state_age_at_least() {
     local threshold="$1"
-    for _ in $(seq 1 100); do
+    for _ in $(seq 1 400); do
         local age
         age="$(state_field session.last_handshake_age_ms)"
         if [[ "$age" =~ ^[0-9]+$ ]] && (( age >= threshold )); then
@@ -285,11 +285,16 @@ wait_state_age_at_least() {
 }
 
 wait_fresh_handshake() {
-    for _ in $(seq 1 240); do
+    local previous_age="$1"
+    local deadline=$((SECONDS + 190))
+    # A surviving client may retain its session until the protocol rekey.
+    # Require a handshake newer than the outage baseline, even if a status
+    # poll misses the first subsecond after that handshake.
+    while (( SECONDS < deadline )); do
         assert_process_alive "$CLIENT_PID" "Toad"
         local age
         age="$(state_field session.last_handshake_age_ms)"
-        if [[ "$(state_field state)" == "online" ]] && [[ "$age" =~ ^[0-9]+$ ]] && (( age <= 750 )); then
+        if [[ "$(state_field state)" == "online" ]] && [[ "$age" =~ ^[0-9]+$ ]] && (( age < previous_age )); then
             return 0
         fi
         ip netns exec "$CLIENT_NS" ping -I kk-awg0 -c 1 -W 1 10.77.0.1 >/dev/null 2>&1 || true
@@ -487,11 +492,12 @@ assert_same_client_ifindex "baseline traffic"
 stop_server
 assert_process_alive "$CLIENT_PID" "Toad"
 assert_same_client_ifindex "reference outage"
-wait_state_age_at_least 1000
+wait_state_age_at_least 10000
+PREVIOUS_HANDSHAKE_AGE="$(state_field session.last_handshake_age_ms)"
 run_ui_test observe-not-ready
 SERVER_RECOVERY_START="$(date +%s%3N)"
 start_server
-wait_fresh_handshake
+wait_fresh_handshake "$PREVIOUS_HANDSHAKE_AGE"
 wait_ping
 SERVER_RESTART_MS=$(( $(date +%s%3N) - SERVER_RECOVERY_START ))
 assert_same_client_ifindex "reference restart recovery"

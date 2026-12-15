@@ -86,6 +86,8 @@ write_failure_summary() {
         dpkg -l kikimora 2>&1 || true
         echo "--- service states ---"
         systemctl is-active kikimora-core.service leshy.service 2>&1 || true
+        echo "--- core journal ---"
+        journalctl -u kikimora-core.service --no-pager -n 80 2>&1 || true
         echo "--- installer log tail ---"
         tail -40 "$EVIDENCE/install.log" 2>/dev/null || true
         tail -40 "$EVIDENCE/install-candidate.log" 2>/dev/null || true
@@ -317,6 +319,9 @@ previous_with_state() { # previous_with_state <local|schema1-empty|schema2|ambig
             # fails the startup closed (G6 2026-11-20; the earlier
             # leshy-managed-mode pair is read by no product code).
             mkdir -p /var/lib/kikimora/core
+            # The journal's source is generation 6. Stage the matching
+            # committed counter so recovery reaches the intended digest check.
+            printf '{"schema":1,"last_committed_generation":6}\n' > /var/lib/kikimora/core/leshy-mode-generation.json
             printf '%s' '{"schema":1,"id":"0123456789abcdef0123456789abcdef","from":"local","to":"managed","phase":"config_written","from_generation":6,"to_generation":7,"to_activation_id":"fedcba9876543210fedcba9876543210","socket":"/run/kikimora/leshy.sock","zones":["primary"],"config_digest_version":1,"config_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}' > /var/lib/kikimora/core/leshy-mode-transition.json
             ;;
     esac

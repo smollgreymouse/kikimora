@@ -184,6 +184,12 @@ if (Test-Path $msiPath) {
     Assert-True (Test-MsiRow $database "Directory" "Directory" "DATAROOTSTATECORE") "MSI creates the Phase E state\core directory"
     # 09G-W3.1: the live role lifecycle roots exist in the MSI layout.
     Assert-True (Test-MsiRow $database "Directory" "Directory" "DATAROOTSTATETOADS") "MSI creates the state\toads per-role state root"
+    $parentView = $database.OpenView('SELECT `Directory_Parent` FROM `Directory` WHERE `Directory` = ''DATAROOTSTATETOADS''')
+    $parentView.Execute()
+    $parentRecord = $parentView.Fetch()
+    $stateParent = if ($parentRecord) { $parentRecord.GetString(1) } else { "" }
+    $parentView.Close()
+    Assert-True ($stateParent -eq "DATAROOTSTATE") "MSI places the per-role state root under state"
     Assert-True (Test-MsiRow $database "Directory" "Directory" "DATAROOTSECRETS") "MSI creates the core-owned secrets directory"
     Assert-True (Test-MsiRow $database "Registry" "Name" "toads") "the state\toads root carries its provenance registry row"
     Assert-True (Test-MsiRow $database "Registry" "Name" "path") "the secrets root carries its provenance registry row"
