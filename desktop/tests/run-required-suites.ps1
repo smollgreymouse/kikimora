@@ -37,23 +37,36 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 $env:QT_QUICK_BACKEND = 'software'
 
 if (-not $SkipGoFixtures) {
-    Write-Host '== building Go fixtures (core + fake toad)'
+    Write-Host '== building Go fixtures (core, fake toad and native interfaces)'
     $fixtures = Join-Path $BuildDir 'fixtures'
     New-Item -ItemType Directory -Force -Path $fixtures | Out-Null
     $coreBin = Join-Path $fixtures 'kikimora-core.exe'
     $toadBin = Join-Path $fixtures 'kikimora-fake-toad.exe'
+    $interfacesBin = Join-Path $fixtures 'fixture-interfaces.exe'
     Push-Location (Join-Path $RepoRoot 'toad')
     try {
         go build -o $coreBin ./cmd/kikimora-core
         if ($LASTEXITCODE -ne 0) { throw "go build kikimora-core failed" }
         go build -o $toadBin ./internal/control/testhelper
         if ($LASTEXITCODE -ne 0) { throw "go build fake-toad failed" }
+        go build -o $interfacesBin ./internal/control/testhelper/fixture-interfaces
+        if ($LASTEXITCODE -ne 0) { throw "go build interface fixture failed" }
     }
     finally {
         Pop-Location
     }
     $env:KIKIMORA_CORE_BINARY = $coreBin
     $env:KIKIMORA_FAKE_TOAD_BINARY = $toadBin
+    $env:KIKIMORA_FIXTURE_INTERFACES_BINARY = $interfacesBin
+    $wintun = Join-Path $fixtures 'wintun.dll'
+    if (-not (Test-Path $wintun)) {
+        $sources = @($env:KIKIMORA_WINTUN_DLL,
+            (Join-Path $RepoRoot 'packaging/windows/files/wintun/wintun.dll'),
+            'C:/Program Files/Kikimora/wintun.dll')
+        $source = $sources | Where-Object { $_ -and (Test-Path $_ -PathType Leaf) } | Select-Object -First 1
+        if (-not $source) { throw 'Wintun fixture DLL missing; set KIKIMORA_WINTUN_DLL' }
+        Copy-Item -LiteralPath $source -Destination $wintun
+    }
 }
 
 $WarningPatterns = @(

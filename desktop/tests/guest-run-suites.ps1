@@ -35,13 +35,27 @@ $env:QTEST_FUNCTION_TIMEOUT = '600000'
 # U9e precondition, not an optional extra.
 foreach ($pair in @(
     @('KIKIMORA_CORE_BINARY', 'kikimora-core.exe'),
-    @('KIKIMORA_FAKE_TOAD_BINARY', 'kikimora-fake-toad.exe')
+    @('KIKIMORA_FAKE_TOAD_BINARY', 'kikimora-fake-toad.exe'),
+    @('KIKIMORA_FIXTURE_INTERFACES_BINARY', 'fixture-interfaces.exe')
 )) {
     $p = Join-Path $Root $pair[1]
-    if (Test-Path $p) {
-        [Environment]::SetEnvironmentVariable($pair[0], $p)
-    }
+    if (-not (Test-Path $p -PathType Leaf)) { throw "U9e fixture missing: $p" }
+    [Environment]::SetEnvironmentVariable($pair[0], $p)
 }
+# Wintun is loaded from the helper executable's directory or System32.
+$installedWintun = 'C:\Program Files\Kikimora\wintun.dll'
+$fixtureWintun = Join-Path $Root 'wintun.dll'
+if (-not (Test-Path $installedWintun -PathType Leaf)) { throw "installed Wintun missing: $installedWintun" }
+if (-not (Test-Path $fixtureWintun -PathType Leaf)) {
+    Copy-Item -LiteralPath $installedWintun -Destination $fixtureWintun
+} elseif ((Get-FileHash $fixtureWintun -Algorithm SHA256).Hash -ne
+          (Get-FileHash $installedWintun -Algorithm SHA256).Hash) {
+    throw "fixture Wintun does not match the installed driver"
+}
+# Keep temporary AF_UNIX socket paths within the Windows address limit.
+New-Item -ItemType Directory -Force 'C:/kktemp' | Out-Null
+$env:TEMP = 'C:/kktemp'
+$env:TMP = 'C:/kktemp'
 # The executables need the Qt runtime next to them; without this they die with
 # 0xC0000135 before a single case runs.
 $qtBin = Get-ChildItem 'C:\Qt' -Directory -ErrorAction SilentlyContinue |
@@ -91,13 +105,21 @@ function Run-Suite([string]$Name, [string]$Exe, [bool]$Live) {
             return
         }
     }
-    $output = & $path 2>&1 | Out-String
-    # U9i parity with the Linux runner: every suite's full output lands in a
-    # per-suite log under $Root, so a failing case is diagnosable after the
-    # run (the in-memory capture prints only the filtered lines).
     $suiteLog = Join-Path $Root ($Exe + '.log')
-    $output | Out-File -FilePath $suiteLog -Encoding utf8
-    $rc = $LASTEXITCODE
+    $consoleLog = Join-Path $Root ($Exe + '.console.log')
+    $errorLog = Join-Path $Root ($Exe + '.stderr.log')
+    Remove-Item -LiteralPath $suiteLog, $consoleLog, $errorLog -Force -ErrorAction SilentlyContinue
+    # QtTest writes its own log when GUI-subsystem binaries lack stdout.
+    $process = Start-Process -FilePath $path -NoNewWindow -Wait -PassThru `
+        -ArgumentList @("-o", "`"$suiteLog`",txt") -RedirectStandardOutput $consoleLog -RedirectStandardError $errorLog
+    $rc = $process.ExitCode
+    if ((Test-Path $consoleLog) -and (Get-Item $consoleLog).Length -gt 0) {
+        Get-Content $consoleLog | Add-Content -Path $suiteLog
+    }
+    if ((Test-Path $errorLog) -and (Get-Item $errorLog).Length -gt 0) {
+        Get-Content $errorLog | Add-Content -Path $suiteLog
+    }
+    $output = if (Test-Path $suiteLog) { Get-Content $suiteLog -Raw } else { '' }
     $lines = $output -split "`r?`n"
     ($lines | Where-Object { $_ -match '^(Totals|FAIL!|SKIP)' }) | ForEach-Object { Write-Host $_ }
 
@@ -114,6 +136,9 @@ function Run-Suite([string]$Name, [string]$Exe, [bool]$Live) {
         }
     }
     if ($rc -ne 0) { Fail "${Name}: exit $rc" }
+    if ($output -match 'ReferenceError|TypeError|Binding loop|QQmlApplicationEngine failed|QQuickStyle::setStyle\(\) must be called|Unable to assign|Cannot assign|required property') {
+        Fail "${Name}: unexpected QML warning"
+    }
 
     $script:results += [pscustomobject]@{ Suite = $Name; Totals = $totals; Exit = $rc }
 }
