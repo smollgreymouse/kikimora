@@ -391,9 +391,127 @@ jobs:
           path: ${{ runner.temp }}/lifecycle
           if-no-files-found: warn
 
+  linux-installed-desktop:
+    name: Linux installed Core desktop suites
+    needs: linux-deb
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: toad/go.sum
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          modules: "qtshadertools"
+          cache: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: kikimora-linux
+          path: ${{ runner.temp }}/candidate
+      - name: Build installed-core test fixtures
+        run: |
+          set -euo pipefail
+          cmake -S desktop -B build/installed-ui -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/installed-ui --parallel 3
+          mkdir -p build/installed-ui/fixtures
+          cd toad
+          go build -o ../build/installed-ui/fixtures/kikimora-core ./cmd/kikimora-core
+          go build -o ../build/installed-ui/fixtures/kikimora-fake-toad ./internal/control/testhelper
+      - name: Run installed-core suites
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y acl jq
+          candidate="$(find "$RUNNER_TEMP/candidate" -name '*.deb' -type f -print -quit)"
+          test -n "$candidate"
+          sudo apt-get install -y "$candidate"
+          sudo env PKEXEC_UID="$(id -u)" /usr/libexec/kikimora/kikimora-authorize-user --authorize-current-user
+          sudo env PATH="$PATH" bash desktop/tests/guest-run-suites.sh \
+            --build-dir "$PWD/build/installed-ui" \
+            --expected-kikimora-version "$(tr -d '[:space:]' < VERSION)" \
+            --expected-source-sha "$(git rev-parse HEAD)"
+      - name: Publish installed-suite logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-installed-desktop
+          path: build/installed-ui/installed-suite-logs
+          if-no-files-found: warn
+
+  windows-installed-desktop:
+    name: Windows installed Core desktop suites
+    needs: windows-msi
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: toad/go.sum
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          modules: "qtshadertools"
+          cache: true
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: kikimora-windows
+          path: ${{ runner.temp }}/candidate
+      - name: Build installed-core test fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = 'C:/uitests'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          cmake -S desktop -B build/installed-ui -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR/msvc2022_64"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          $suites = @('ui-behavior-test', 'system-theme-test', 'role-list-model-test',
+            'real-core-client-test', 'core-semantic-contract-test', 'tray-menu-test',
+            'real-core-ui-test', 'real-core-matrix-test', 'tray-live-test')
+          cmake --build build/installed-ui --parallel 3 --target $suites
+          if ($LASTEXITCODE -ne 0) { throw 'Suite build failed' }
+          foreach ($suite in $suites) { Copy-Item "build/installed-ui/$suite.exe" $root }
+          Push-Location toad
+          try {
+            go build -o "$root/kikimora-core.exe" ./cmd/kikimora-core
+            if ($LASTEXITCODE -ne 0) { throw 'Core fixture build failed' }
+            go build -o "$root/kikimora-fake-toad.exe" ./internal/control/testhelper
+            if ($LASTEXITCODE -ne 0) { throw 'Toad fixture build failed' }
+            go build -o "$root/fixture-interfaces.exe" ./internal/control/testhelper/fixture-interfaces
+            if ($LASTEXITCODE -ne 0) { throw 'Interface fixture build failed' }
+          } finally { Pop-Location }
+      - name: Install candidate and run installed-core suites
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = (Get-ChildItem "$env:RUNNER_TEMP/candidate" -Filter '*.msi' -Recurse | Select-Object -First 1).FullName
+          if (-not $msi) { throw 'Candidate MSI missing' }
+          $log = "$env:RUNNER_TEMP/installed-msi.log"
+          $process = Start-Process msiexec -ArgumentList @('/i', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$log`"") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "MSI installation failed: $($process.ExitCode)" }
+          $env:KIKIMORA_QT_BIN = "$env:QT_ROOT_DIR/msvc2022_64/bin"
+          & ./desktop/tests/guest-run-suites.ps1 -Root C:/uitests
+          if ($LASTEXITCODE -ne 0) { throw "Installed suites failed: $LASTEXITCODE" }
+      - name: Publish installed-suite logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installed-desktop
+          path: |
+            C:/uitests/*.log
+            ${{ runner.temp }}/installed-msi.log
+          if-no-files-found: warn
+
   candidate-identity:
     name: Verify combined candidate identities
-    needs: [setup, linux-deb, windows-msi, linux-package-lifecycle, windows-package-lifecycle, linux-packaged-start-limit]
+    needs: [setup, linux-deb, windows-msi, linux-package-lifecycle, windows-package-lifecycle, linux-packaged-start-limit, linux-installed-desktop, windows-installed-desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -61,7 +61,12 @@ $env:TMP = 'C:/kktemp'
 $qtBin = Get-ChildItem 'C:\Qt' -Directory -ErrorAction SilentlyContinue |
     Where-Object { Test-Path (Join-Path $_.FullName 'mingw_64\bin') } |
     Sort-Object Name -Descending | Select-Object -First 1
-if ($qtBin) {
+if ($env:KIKIMORA_QT_BIN) {
+    if (-not (Test-Path (Join-Path $env:KIKIMORA_QT_BIN 'Qt6Core.dll'))) {
+        throw "Qt runtime missing from KIKIMORA_QT_BIN"
+    }
+    $env:Path = "$Root;$env:KIKIMORA_QT_BIN;" + $env:Path
+} elseif ($qtBin) {
     $env:Path = "$Root;" + (Join-Path $qtBin.FullName 'mingw_64\bin') + ';' + $env:Path
 } else {
     $env:Path = "$Root;" + $env:Path
@@ -98,7 +103,6 @@ function Run-Suite([string]$Name, [string]$Exe, [bool]$Live) {
         return
     }
     if ($Live) {
-        & $coreExe start *> $null
         if (-not (Wait-Ready $TimeoutSeconds)) {
             Fail "${Name}: the installed composition never became ready"
             $script:results += [pscustomobject]@{ Suite = $Name; Totals = '<not ready>'; Exit = 'n/a' }
