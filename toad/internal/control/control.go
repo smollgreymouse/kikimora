@@ -2568,14 +2568,37 @@ func (m *Manager) scheduleValidation(name string, p Process) {
 				return
 			}
 			m.mu.Lock()
+			current, currentOK := m.roles[name]
 			autoRecovery, driver := m.autoRecovery, m.recoveryDriver
 			epoch := m.underlay.Epoch
-			m.mu.Unlock()
-			if autoRecovery && driver != nil && m.product.MarkRecovering(name, err.Error()) {
-				if role, ok := m.product.Role(name); ok {
-					go m.recoverRole(driver, name, role.Operation, epoch)
-				}
+			underlay := m.underlay
+			if !currentOK || current.process != p || !current.enabled || current.recoveryInFlight ||
+				current.recoveryReservation != nil || m.suspended || !autoRecovery || driver == nil || epoch == 0 ||
+				(underlay.IPv4 == nil && underlay.IPv6 == nil) {
+				m.mu.Unlock()
+				return
 			}
+			// Claim the recovery while holding the same lock used by
+			// recoverStaleRoles and other validation callbacks. Without this
+			// reservation, an underlay event can observe Recovering after
+			// MarkRecovering below and start a second worker for the same role.
+			current.recoveryInFlight = true
+			m.roles[name] = current
+			if !m.product.MarkRecovering(name, err.Error()) {
+				current.recoveryInFlight = false
+				m.roles[name] = current
+				m.mu.Unlock()
+				return
+			}
+			role, roleOK := m.product.Role(name)
+			if !roleOK {
+				current.recoveryInFlight = false
+				m.roles[name] = current
+				m.mu.Unlock()
+				return
+			}
+			m.mu.Unlock()
+			go m.recoverRole(driver, name, role.Operation, epoch)
 		}
 	}()
 }

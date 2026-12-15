@@ -103,7 +103,28 @@ func TestSetActiveProfileReleasesDepartingRoles(t *testing.T) {
 		}
 	}
 
-	snapshot := manager.Snapshot()
+	// SetActiveProfile commits synchronously, then starts the joining role from
+	// its fenced background settlement. The departing role's release can finish
+	// first, so wait for the joining process instead of racing that settlement.
+	deadline = time.Now().Add(testWaitBudget)
+	var snapshot Snapshot
+	for {
+		snapshot = manager.Snapshot()
+		joiningStarted := false
+		for _, role := range snapshot.Roles {
+			if role.ID == "two" && role.DesiredEnabled && role.State == string(core.RoleStarting) {
+				joiningStarted = true
+				break
+			}
+		}
+		if joiningStarted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("joining role two did not start after the switch: %+v", snapshot.Roles)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	for _, role := range snapshot.Roles {
 		want := role.ID == "two"
 		if role.DesiredEnabled != want {

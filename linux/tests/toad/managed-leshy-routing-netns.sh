@@ -468,6 +468,21 @@ start_leshy() {
     LESHY_PID=$!
 }
 
+# The zone's domain set comes from the role's routing list. It is staged
+# directly before the core starts (fixture staging in the pre-U5 layout,
+# where the routing directory is still the fixed product path): pushing it
+# through SetRoutingList here would run the Leshy reload hook, which
+# restarts the system service and races the enable transaction for the
+# shared writer lock. The SetRoutingList API path itself is proven by the
+# Windows row G gate and the §20.3 row 17 API rows.
+# late.test is never queried before row 15 so the fail-closed proof there is
+# a genuine classification (the fixture answers every name identically).
+printf 'example.com
+ipv6-loss.test
+ipv6-restored.test
+late.test
+' > /etc/kikimora/leshy/domains/primary.txt
+
 # ---------------------------------------------------------------------------
 note "row 1: the ready-toad role reaches Ready with both families"
 if [[ "$SUITE" == "full" ]]; then
@@ -494,21 +509,6 @@ done
 GEN1="$(status_field generation)"
 [[ -n "$GEN1" && "$GEN1" != "0" ]] || die "row 1: ToadGeneration is zero"
 pass "row 1: role Ready, both families, generation $GEN1"
-
-# The zone's domain set comes from the role's routing list. It is staged
-# directly before the core starts (fixture staging in the pre-U5 layout,
-# where the routing directory is still the fixed product path): pushing it
-# through SetRoutingList here would run the Leshy reload hook, which
-# restarts the system service and races the enable transaction for the
-# shared writer lock. The SetRoutingList API path itself is proven by the
-# Windows row G gate and the §20.3 row 17 API rows.
-# late.test is never queried before row 15 so the fail-closed proof there is
-# a genuine classification (the fixture answers every name identically).
-printf 'example.com
-ipv6-loss.test
-ipv6-restored.test
-late.test
-' > /etc/kikimora/leshy/domains/primary.txt
 
 note "row 1b: the production managed-mode transaction"
 ip netns exec "$NS" "$CORE" leshy-mode enable --leshy "$LESHY"     --socket "$SOCKET" --auth-file "$AUTH_FILE" --control-socket "$SOCKET"     > "$ROOT/enable.log" 2>&1     || die "row 1b: leshy-mode enable failed: $(cat "$ROOT/enable.log")"
