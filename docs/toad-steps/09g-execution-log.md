@@ -3659,3 +3659,12 @@ Run `49492256989` обнаружил два устаревших изображ�
 пути Windows, добавлен тест. Linux CTest добавлен перед полным required-suite.
 Результаты исправлений требуют нового прогона GitHub Actions. Реальные VPN
 профили и лабораторная ВМ в этих проверках не использовались.
+
+Повторные workflows для `6730e39` подтвердили success для ShellCheck, CLI JSON,
+endpoint underlay, route parking, VPN profiles, Chrome и Leshy DNS race.
+Сборки Desktop, Toad и пакетов продолжались на момент записи. В Build packages
+добавлены отдельные hosted-матрицы установленного Linux/Windows lifecycle и
+Linux packaged start-limit. Для upgrade используется опубликованный пакет
+1.4.0 с закреплённым SHA-256. Linux fresh выполняет prepare до границы
+перезагрузки, post-reboot verify требует отдельного запуска после реальной
+перезагрузки. Hosted runner при перезагрузке теряет сессию Actions.

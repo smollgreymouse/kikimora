@@ -240,3 +240,133 @@ jobs:
             packaging/windows/dist/kikimora-*/manifest.json
             packaging/windows/dist/kikimora-*/checksums.txt
           if-no-files-found: error
+
+  linux-package-lifecycle:
+    name: Linux package lifecycle (${{ matrix.mode }})
+    needs: linux-deb
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [fresh, upgrade-local, upgrade-schema1-empty, upgrade-schema2, upgrade-schema1-ambiguous]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kikimora-linux
+          path: ${{ runner.temp }}/candidate
+      - name: Fetch and verify the accepted baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/previous"
+          gh release download 1.4.0 --repo "$GITHUB_REPOSITORY" --pattern 'kikimora_1.4.0_amd64.deb' --dir "$RUNNER_TEMP/previous"
+          echo '65904655fd8099bbb0dbc4abe31f9d40b17db5eed7f9cfdeaf00895d5363e079  kikimora_1.4.0_amd64.deb' | (cd "$RUNNER_TEMP/previous" && sha256sum --check)
+      - name: Run installed package lifecycle
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y acl jq
+          candidate="$(find "$RUNNER_TEMP/candidate" -name '*.deb' -type f -print -quit)"
+          test -n "$candidate"
+          sudo env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$GITHUB_WORKSPACE" \
+            bash linux/tests/toad/managed-package-lifecycle-vm.sh \
+            --mode "$MODE" --candidate "$candidate" \
+            --previous "$RUNNER_TEMP/previous/kikimora_1.4.0_amd64.deb" \
+            --work-dir "$RUNNER_TEMP/lifecycle"
+      - name: Upload lifecycle evidence
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/lifecycle" ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/lifecycle"
+          fi
+      - name: Publish lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-lifecycle-${{ matrix.mode }}
+          path: ${{ runner.temp }}/lifecycle
+          if-no-files-found: warn
+
+  linux-packaged-start-limit:
+    name: Linux packaged Core start limit
+    needs: linux-deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kikimora-linux
+          path: ${{ runner.temp }}/candidate
+      - name: Run the packaged start-limit gate
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y acl jq
+          candidate="$(find "$RUNNER_TEMP/candidate" -name '*.deb' -type f -print -quit)"
+          test -n "$candidate"
+          sudo apt-get install -y "$candidate"
+          sudo env PKEXEC_UID="$(id -u)" /usr/libexec/kikimora/kikimora-authorize-user --authorize-current-user
+          sudo bash linux/tests/toad/packaged-core-start-limit-vm.sh \
+            --candidate "$candidate" --work-dir /var/tmp/kikimora-ci-start-limit
+      - name: Upload start-limit evidence
+        if: always()
+        run: |
+          if [ -d /var/tmp/kikimora-ci-start-limit ]; then
+            sudo chown -R "$(id -u):$(id -g)" /var/tmp/kikimora-ci-start-limit
+          fi
+      - name: Publish start-limit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packaged-start-limit
+          path: /var/tmp/kikimora-ci-start-limit
+          if-no-files-found: warn
+
+  windows-package-lifecycle:
+    name: Windows package lifecycle (${{ matrix.mode }})
+    needs: windows-msi
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [FreshMsi, FreshPortable, UpgradeLocal, UpgradeSchema1Empty, UpgradeSchema2, UpgradeSchema1Ambiguous]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kikimora-windows
+          path: ${{ runner.temp }}/candidate
+      - name: Fetch and verify the accepted baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/previous"
+          gh release download 1.4.0 --repo $env:GITHUB_REPOSITORY --pattern 'kikimora-1.4.0-windows-amd64.msi' --dir $dir.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash "$($dir.FullName)/kikimora-1.4.0-windows-amd64.msi" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '8ae1022ed8d262ceaabc2f77e56f761e3be625fde61f9b56ae3cce361f56e653') { throw 'Baseline MSI checksum mismatch' }
+      - name: Run installed package lifecycle
+        shell: pwsh
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidate = (Get-ChildItem "$env:RUNNER_TEMP/candidate" -Filter '*.msi' -Recurse | Select-Object -First 1).FullName
+          if (-not $candidate) { throw 'Candidate MSI missing' }
+          & ./packaging/windows/test_managed_package_lifecycle.ps1 -Mode $env:MODE `
+            -Candidate $candidate -Previous "$env:RUNNER_TEMP/previous/kikimora-1.4.0-windows-amd64.msi" `
+            -WorkDir "$env:RUNNER_TEMP/lifecycle"
+          exit $LASTEXITCODE
+      - name: Upload lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-lifecycle-${{ matrix.mode }}
+          path: ${{ runner.temp }}/lifecycle
+          if-no-files-found: warn
