@@ -76,6 +76,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/toad-smoke"
           go build -o "$RUNNER_TEMP/toad-smoke/kikimora-toad" ./cmd/kikimora-toad
           go build -o "$RUNNER_TEMP/toad-smoke/kikimora-core" ./cmd/kikimora-core
+          go build -tags kikimora_test_failpoints -o "$RUNNER_TEMP/toad-smoke/kikimora-core-failpoints" ./cmd/kikimora-core
+          go test -c -o "$RUNNER_TEMP/toad-smoke/selected-routes.test" ./internal/platform/linux/netlink
           go build -o "$RUNNER_TEMP/toad-smoke/ready-toad" ./internal/testtoad/cmd/ready-toad
           go build -o "$RUNNER_TEMP/toad-smoke/routeprobe" ./internal/control/testhelper/routeprobe
           go build -o "$RUNNER_TEMP/toad-smoke/toad-tun-test-helper" ./internal/platform/testhelper
@@ -475,6 +477,7 @@ jobs:
           name: kikimora-linux-smoke-binaries
           path: ${{ runner.temp }}/toad-smoke
       - name: Prepare binaries
+        id: prepare
         run: |
           chmod 0755 "$RUNNER_TEMP/toad-smoke"/*
           chmod 0755 leshy/target/release/leshy
@@ -498,6 +501,36 @@ jobs:
               --leshy "$GITHUB_WORKSPACE/leshy/target/release/leshy" \
               --routeprobe "$RUNNER_TEMP/toad-smoke/routeprobe" \
               --suite hosted
+      - name: Run the full managed-routing suite
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          sudo bash linux/tests/toad/managed-leshy-routing-netns.sh \
+            --core "$RUNNER_TEMP/toad-smoke/kikimora-core" \
+            --core-failpoints "$RUNNER_TEMP/toad-smoke/kikimora-core-failpoints" \
+            --ready-toad "$RUNNER_TEMP/toad-smoke/ready-toad" \
+            --leshy "$GITHUB_WORKSPACE/leshy/target/release/leshy" \
+            --routeprobe "$RUNNER_TEMP/toad-smoke/routeprobe" --suite full
+      - name: Run the mode-transition crash matrix
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          sudo bash linux/tests/toad/mode-transition-crash-vm.sh \
+            --core "$RUNNER_TEMP/toad-smoke/kikimora-core-failpoints" \
+            --leshy "$GITHUB_WORKSPACE/leshy/target/release/leshy" \
+            --routeprobe "$RUNNER_TEMP/toad-smoke/routeprobe" \
+            --work "$RUNNER_TEMP/kk-mode-transition"
+      - name: Run the dual-profile matrix
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          sudo bash linux/tests/toad/managed-dual-profile-netns.sh \
+            --core "$RUNNER_TEMP/toad-smoke/kikimora-core" \
+            --ready-toad "$RUNNER_TEMP/toad-smoke/ready-toad" \
+            --leshy "$GITHUB_WORKSPACE/leshy/target/release/leshy" \
+            --routeprobe "$RUNNER_TEMP/toad-smoke/routeprobe" --source-sha "$GITHUB_SHA"
+      - name: Verify selected routes in the kernel
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          sudo env KK_NETNS_TEST_BIN="$RUNNER_TEMP/toad-smoke/selected-routes.test" \
+            bash linux/tests/toad/selected-routes-netns.sh
 
   windows-cross-build:
     runs-on: windows-latest

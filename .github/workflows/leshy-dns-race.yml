@@ -6,6 +6,7 @@ on:
       - 'linux/files/leshy-dns'
       - 'linux/tests/leshy-dns-race.sh'
       - '.github/workflows/leshy-dns-race.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read

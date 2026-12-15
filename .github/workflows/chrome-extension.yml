@@ -9,6 +9,7 @@ on:
     paths:
       - 'browser/chrome/**'
       - '.github/workflows/chrome-extension.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
