@@ -131,10 +131,20 @@ func newManagedRetryFixture(t *testing.T, published bool, blockValidation bool) 
 	if err := manager.product.SetRoleDesired(context.Background(), "primary", true); err != nil {
 		t.Fatal(err)
 	}
-	manager.applyUnderlayChange(netstate.Change{
-		Snapshot: netstate.Snapshot{IPv4: &netstate.Path{Family: 4, IfIndex: 2, Interface: "eth0"}},
-		Reason:   netstate.ChangeInitial,
+	// Seed the initial path synchronously. Applying a change here would launch
+	// validation goroutines that could race the fixture's manually seeded state.
+	manager.mu.Lock()
+	initial, reason, changed := netstate.Compare(manager.underlay, netstate.Snapshot{
+		IPv4: &netstate.Path{Family: 4, IfIndex: 2, Interface: "eth0"},
 	})
+	if changed {
+		manager.underlay = initial
+		manager.product.SetUnderlay(initial, reason)
+	}
+	manager.mu.Unlock()
+	if !changed || initial.Epoch != 1 {
+		t.Fatal("could not establish initial underlay epoch")
+	}
 	if live, accepted := manager.observeToadSnapshotForProcess("primary", process, toadctl.Snapshot{
 		Generation: 7, Revision: 1, State: "online", RouteReady: true,
 		InterfaceName: "kk-awg0", IfIndex: 7, MTU: 1380,

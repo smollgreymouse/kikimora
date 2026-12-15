@@ -55,7 +55,7 @@ jobs:
       - name: Race tests
         run: go test -race ./...
       - name: Repeat handoff, subscription and underlay regressions
-        run: go test -race -count=10 -run '^(TestAsyncFullRestartHandoff|TestSubscribeClientStreamsInitialAndNewRevision|TestMaterialUnderlayChangeRevalidatesReadyRoleOnNewEpoch)$' ./internal/control
+        run: go test -race -count=10 -run '^(TestAsyncFullRestartHandoff|TestSubscribeClientStreamsInitialAndNewRevision|TestMaterialUnderlayChangeRevalidatesReadyRoleOnNewEpoch|TestHardRecoveryFailuresPreserveDesiredAndReplayAfterUnderlayReturn)$' ./internal/control
 
   # Build every binary used by Linux namespace/interoperability gates once.
   # The individual jobs below only download this artifact; this keeps the

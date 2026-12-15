@@ -400,6 +400,7 @@ void RealCoreMatrixTest::incompatibleProfileIsRejectedAndResynced()
     QVERIFY2(fixture.window, "no window");
     QTRY_VERIFY_WITH_TIMEOUT(core.profiles().size() >= 3, 20000);
     QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowCount() >= 2, 20000);
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
 
     const QString original = core.activeProfile();
     QString target;
@@ -424,12 +425,16 @@ void RealCoreMatrixTest::incompatibleProfileIsRejectedAndResynced()
     // role the active profile disables. The surviving invariant is the pair:
     // the switch COMMITS, and the committed default route belongs to the new
     // profile (here: direct, because `target` configured no role default).
-    core.connectAll();
+    QSignalSpy finished(&core, &RealCoreClient::commandFinished);
+    QVERIFY(finished.isValid());
+    QVERIFY2(waitForCommand(finished, core.connectAll(), &error), qPrintable(error));
     QTRY_VERIFY_WITH_TIMEOUT(core.aggregateState() != QStringLiteral("Stopped"), 20000);
-    core.setBypassMode(excluded);
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
+    QVERIFY2(waitForCommand(finished, core.setBypassMode(excluded), &error), qPrintable(error));
     QTRY_COMPARE_WITH_TIMEOUT(core.bypassMode(), excluded, 10000);
 
-    core.setActiveProfile(target);
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
+    QVERIFY2(waitForCommand(finished, core.setActiveProfile(target), &error), qPrintable(error));
     QTRY_COMPARE_WITH_TIMEOUT(core.activeProfile(), target, 20000);
     // No committed state may leave the effective owner outside the active
     // profile (AUD1 §2.5) — that is what the old rejection was protecting.
