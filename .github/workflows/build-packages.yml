@@ -255,6 +255,7 @@ jobs:
             packaging/windows/dist/*.zip
             packaging/windows/dist/kikimora-*/manifest.json
             packaging/windows/dist/kikimora-*/checksums.txt
+            packaging/windows/dist/kikimora-*/build-info.json
           if-no-files-found: error
 
   linux-package-lifecycle:
@@ -389,3 +390,36 @@ jobs:
           name: windows-lifecycle-${{ matrix.mode }}
           path: ${{ runner.temp }}/lifecycle
           if-no-files-found: warn
+
+  candidate-identity:
+    name: Verify combined candidate identities
+    needs: [setup, linux-deb, windows-msi, linux-package-lifecycle, windows-package-lifecycle, linux-packaged-start-limit]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kikimora-linux
+          path: ${{ runner.temp }}/linux-candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: kikimora-windows
+          path: ${{ runner.temp }}/windows-candidate
+      - name: Test candidate verification
+        run: python3 -m unittest discover -s scripts/release -p 'test_*.py'
+      - name: Verify artifact provenance and checksums
+        env:
+          LESHY_SHA: ${{ needs.setup.outputs.leshy_sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/verify_candidate.py \
+            --linux-dir "$RUNNER_TEMP/linux-candidate" \
+            --windows-dir "$RUNNER_TEMP/windows-candidate" \
+            --version "$(tr -d '[:space:]' < VERSION)" \
+            --source-sha "$(git rev-parse HEAD)" --leshy-sha "$LESHY_SHA" \
+            --output "$RUNNER_TEMP/candidate-identity.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-identity
+          path: ${{ runner.temp }}/candidate-identity.json
+          if-no-files-found: error

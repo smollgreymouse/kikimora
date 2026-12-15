@@ -2,6 +2,7 @@
 toad/**/*.go text eol=lf
 toad/go.mod text eol=lf
 toad/go.sum text eol=lf
+scripts/release/*.py text eol=lf
 
 # Shell scripts shipped into the packages must keep LF, or systemd fails on the shebang.
 linux/files/** text eol=lf
