@@ -3688,3 +3688,35 @@ AWG2 interop в run `49495941794` не дождался нового handshake �
 рестарта reference. Проверка теперь сравнивает возраст handshake с
 зафиксированным возрастом перед восстановлением и учитывает интервал
 протокольного rekey. Требуется повторный CI.
+
+### 2026-12-15 — результаты hosted-проверок без VPN
+
+На `4dfb88d` Toad run `49497349042` прошёл Go unit/race, AWG2,
+Xray, OpenConnect synthetic interop, managed routing, D1–D18,
+mode-transition и selected-route. Build packages `49497388856` прошёл
+Linux deb, packaged start-limit, пять Linux lifecycle и шесть Windows
+lifecycle, включая неоднозначное обновление. В последнем Linux ambiguous
+сценарии исправлена исходная фикстура committed generation 6. Для MSI
+исправлена вложенность state/toads и добавлена проверка Directory_Parent.
+
+ShellCheck `49497408362`, CLI JSON `49497393952`, endpoint underlay
+`49497398305`, route parking `49497403220`, VPN profiles `49497413493`,
+Chrome `49497418750` и Leshy DNS race `49497423885` прошли.
+Desktop `49497383954` прошёл Linux CTest/required suites и сравнение
+эталонов Qt 6.8.3. macOS и Windows завершились ошибкой Layer C:
+LiveCoreFixture создаёт интерфейсы через Linux `sudo ip link`.
+Платформенная оснастка остаётся открытой. На macOS managed selected-route
+writer пока не реализован, поэтому его нельзя считать проверенным.
+Обязательные строки и проверки пропусков сохранены.
+
+В `4f38996` добавлены синтетические проверки замены конфигурации
+подключённой роли и отката при отказе драйвера. Проверяются новое поколение,
+Ready, точное восстановление исходных байтов, повторная загрузка старого
+endpoint и удаление журнала. Toad run `49499873179` прошёл на Linux,
+macOS и Windows. Проверка моделирует драйвер и дополняет установленный
+сценарий строк 15–16.
+
+GitHub hosted runner не подтвердил реальную перезагрузку G4 и установленный
+GNOME/Wayland journey W6.7. Строки 15–16, 19–21, 26 и рестарт строки 11
+в установленном journey остаются открытыми. Реальные VPN G2/G6/G7 не
+запускались. Лабораторная ВМ в этих CI-прогонах не использовалась.
