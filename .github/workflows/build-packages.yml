@@ -308,6 +308,26 @@ jobs:
           path: ${{ runner.temp }}/lifecycle
           if-no-files-found: warn
 
+  linux-package-purge:
+    name: Linux package remove and purge
+    needs: linux-deb
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: kikimora-linux
+          path: ${{ runner.temp }}/candidate
+      - name: Verify remove and purge on the clean runner
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y jq
+          candidate="$(find "$RUNNER_TEMP/candidate" -name '*.deb' -type f -print -quit)"
+          test -n "$candidate"
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            bash linux/tests/toad/package-purge-hosted.sh "$candidate" "$(git rev-parse HEAD)"
+
   linux-packaged-start-limit:
     name: Linux packaged Core start limit
     needs: linux-deb
@@ -509,7 +529,7 @@ jobs:
 
   candidate-identity:
     name: Verify combined candidate identities
-    needs: [setup, linux-deb, windows-msi, linux-package-lifecycle, windows-package-lifecycle, linux-packaged-start-limit, linux-installed-desktop, windows-installed-desktop]
+    needs: [setup, linux-deb, windows-msi, linux-package-lifecycle, windows-package-lifecycle, linux-package-purge, linux-packaged-start-limit, linux-installed-desktop, windows-installed-desktop]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
