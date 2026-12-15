@@ -13,7 +13,7 @@ grep -E '^(Uid|Gid|Groups):' "/proc/$oldpid/status" || true
 echo "restarting user@${UID_NUM}.service"
 systemctl restart "user@${UID_NUM}.service"
 
-for i in {1..40}; do
+for _ in {1..40}; do
   newpid="$(systemctl show -p MainPID --value user@${UID_NUM}.service 2>/dev/null || true)"
   if [[ -n "$newpid" && "$newpid" != 0 && "$newpid" != "$oldpid" && -r "/proc/$newpid/status" ]]; then
     break

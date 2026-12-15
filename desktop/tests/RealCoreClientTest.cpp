@@ -8,6 +8,7 @@
 #include <QLocalServer>
 #include <QSet>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTest>
 
 #include <optional>
@@ -406,6 +407,16 @@ class RealCoreClientTest final : public QObject
     Q_OBJECT
 
 private slots:
+    void reportsMissingSocket()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        CoreSocket socket;
+        socket.connectToServer(dir.filePath(QStringLiteral("missing.sock")));
+        QVERIFY(!socket.waitForConnected(1000));
+        QCOMPARE(socket.lastProblem(), CoreSocket::CoreSocketProblem::ServerMissing);
+    }
+
     void mapsSnapshotAndUsesLengthPrefixedFrames()
     {
         const QString path = QDir::temp().filePath(QStringLiteral("kikimora-core-test-%1.sock").arg(QCoreApplication::applicationPid()));

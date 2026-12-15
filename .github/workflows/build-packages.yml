@@ -60,10 +60,10 @@ jobs:
         with:
           repository: smollgreymouse/leshy
           ref: ${{ needs.setup.outputs.leshy_ref }}
-          path: leshy
+          path: tmp/leshy
 
       - name: Assert Leshy companion pin (§50.3)
-        working-directory: leshy
+        working-directory: tmp/leshy
         run: |
           resolved="$(git rev-parse HEAD)"
           echo "leshy pinned SHA: $resolved"
@@ -93,12 +93,12 @@ jobs:
           echo "Kikimora VERSION:    $(tr -d '[:space:]' < VERSION)"
           echo "Leshy requested ref: ${{ needs.setup.outputs.leshy_ref }}"
           echo "Leshy expected SHA:  ${{ needs.setup.outputs.leshy_sha }}"
-          echo "Leshy resolved SHA:  $(git -C leshy rev-parse HEAD)"
+          echo "Leshy resolved SHA:  $(git -C tmp/leshy rev-parse HEAD)"
           echo "Qt version:         6.8.3 (jurplel/install-qt-action)"
 
       - name: Build integrated deb + tar.gz (UI mandatory)
         env:
-          KIKIMORA_LESHY_SRC: ${{ github.workspace }}/leshy
+          KIKIMORA_LESHY_SRC: ${{ github.workspace }}/tmp/leshy
           KIKIMORA_UI_BIN: ${{ github.workspace }}/build/desktop/kikimora-ui
           KIKIMORA_REQUIRE_UI: "1"
         run: |
@@ -108,7 +108,7 @@ jobs:
 
       - name: Headless packaging contract test
         env:
-          KIKIMORA_LESHY_SRC: ${{ github.workspace }}/leshy
+          KIKIMORA_LESHY_SRC: ${{ github.workspace }}/tmp/leshy
         run: bash linux/tests/test_release_packaging.sh
 
       - name: Integrated packaging contract test
@@ -162,10 +162,10 @@ jobs:
         with:
           repository: smollgreymouse/leshy
           ref: ${{ needs.setup.outputs.leshy_ref }}
-          path: leshy-win
+          path: tmp/leshy-win
 
       - name: Assert Leshy companion pin (§50.3)
-        working-directory: leshy-win
+        working-directory: tmp/leshy-win
         shell: pwsh
         run: |
           $resolved = (git rev-parse HEAD).Trim()
@@ -179,12 +179,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build leshy.exe
-        run: cargo build --release --manifest-path leshy-win/Cargo.toml
+        run: cargo build --release --manifest-path tmp/leshy-win/Cargo.toml
 
       - name: Stage Leshy payload
         run: |
           New-Item -ItemType Directory -Force -Path tmp\leshy-payload | Out-Null
-          Copy-Item leshy-win\target\release\leshy.exe tmp\leshy-payload\leshy.exe
+          Copy-Item tmp\leshy-win\target\release\leshy.exe tmp\leshy-payload\leshy.exe
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -207,7 +207,7 @@ jobs:
           Write-Host "Kikimora VERSION:    $ver"
           Write-Host "Leshy requested ref: ${{ needs.setup.outputs.leshy_ref }}"
           Write-Host "Leshy expected SHA:  ${{ needs.setup.outputs.leshy_sha }}"
-          $leshyResolved = (git -C leshy-win rev-parse HEAD).Trim()
+          $leshyResolved = (git -C tmp/leshy-win rev-parse HEAD).Trim()
           Write-Host "Leshy resolved SHA:  $leshyResolved"
           Write-Host "Qt version:         6.8.3 (jurplel/install-qt-action)"
 

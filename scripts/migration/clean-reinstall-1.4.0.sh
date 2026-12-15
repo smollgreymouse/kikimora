@@ -111,7 +111,7 @@ do
 done
 live_process_exists() {
   local name="$1"
-  ps -C "$name" -o stat= 2>/dev/null | grep -Eq '^[[:space:]]*[^Z]'
+  ps -C "$name" -o stat= 2>/dev/null | awk 'NF && $1 !~ /^Z/ { found=1 } END { exit !found }'
 }
 live_process_exists leshy && die "leshy process remains"
 live_process_exists kikimora-core && die "kikimora-core process remains"
@@ -135,7 +135,7 @@ step "Verify installed units and socket"
 [[ "$(systemctl show -p FragmentPath --value leshy.service)" == "/usr/lib/systemd/system/leshy.service" ]]   || die "leshy.service is not the packaged unit"
 [[ "$(systemctl show -p FragmentPath --value kikimora-core.service)" == "/usr/lib/systemd/system/kikimora-core.service" ]]   || die "core is not the packaged unit"
 systemctl is-active --quiet kikimora-core.service || die "core is not active"
-for i in {1..20}; do
+for _ in {1..20}; do
   [[ -S /run/kikimora/core.sock ]] && break
   sleep 0.25
 done

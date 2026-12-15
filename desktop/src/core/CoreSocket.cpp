@@ -7,6 +7,7 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 
 #if __has_include(<afunix.h>)
 #include <afunix.h>
@@ -70,18 +71,20 @@ bool CoreSocket::connectToServer(const QString &path)
         const int wsaError = WSAGetLastError();
         ::closesocket(handle);
         m_state = QLocalSocket::UnconnectedState;
+        const DWORD attributes = GetFileAttributesW(reinterpret_cast<LPCWSTR>(path.utf16()));
+        const DWORD pathError = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
         // Typed mapping (09G-W1.4): winsock codes onto the shared problem
         // state. No remediation text that prescribes groups or session
         // restarts — the UI explains the problem and offers Initialize.
         if (wsaError == WSAEACCES) {
             m_problem = CoreSocketProblem::AccessDenied;
             m_lastError = QStringLiteral("доступ к сокету запрещён — убедитесь, что сервис kikimora-core запущен от SYSTEM");
+        } else if (pathError == ERROR_FILE_NOT_FOUND || pathError == ERROR_PATH_NOT_FOUND) {
+            m_problem = CoreSocketProblem::ServerMissing;
+            m_lastError = QStringLiteral("сокет не найден — работает ли сервис kikimora-core?");
         } else if (wsaError == WSAECONNREFUSED) {
             m_problem = CoreSocketProblem::ConnectionRefused;
             m_lastError = QStringLiteral("сокет не отвечает — работает ли сервис kikimora-core?");
-        } else if (wsaError == WSAENOENT || wsaError == WSAEFILENOTFOUND) {
-            m_problem = CoreSocketProblem::ServerMissing;
-            m_lastError = QStringLiteral("сокет не найден — работает ли сервис kikimora-core?");
         } else {
             m_problem = CoreSocketProblem::Other;
             m_lastError = QStringLiteral("connect failed (error %1)").arg(wsaError);

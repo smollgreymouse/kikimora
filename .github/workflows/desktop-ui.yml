@@ -113,6 +113,15 @@ jobs:
           (cd toad && go build -o ../build/desktop-ui/fixtures/kikimora-core ./cmd/kikimora-core)
           (cd toad && go build -o ../build/desktop-ui/fixtures/kikimora-fake-toad ./internal/control/testhelper)
 
+      - name: CTest (Linux, including Layer C)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo env \
+            KIKIMORA_CORE_BINARY="$GITHUB_WORKSPACE/build/desktop-ui/fixtures/kikimora-core" \
+            KIKIMORA_FAKE_TOAD_BINARY="$GITHUB_WORKSPACE/build/desktop-ui/fixtures/kikimora-fake-toad" \
+            ctest --test-dir build/desktop-ui --output-on-failure
+
       # Layer C starts a real Core and its endpoint-policy route operations
       # require CAP_NET_ADMIN. The Ubuntu runner has passwordless sudo; run the
       # complete required matrix elevated so those rows execute instead of

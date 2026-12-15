@@ -60,13 +60,11 @@ if [[ -d "$KIKIMORA_LESHY_SRC/.git" ]]; then
 fi
 export KIKIMORA_BUILD_TYPE KIKIMORA_SOURCE_SHA KIKIMORA_SOURCE_BASE_SHA
 export KIKIMORA_SOURCE_SNAPSHOT_SHA256 KIKIMORA_LESHY_SHA
-for sha in "$KIKIMORA_LESHY_SHA"; do
-    if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-        echo "FAIL: build provenance requires a 40-hex Leshy SHA (got '$sha');" >&2
-        echo "      set KIKIMORA_LESHY_SRC to a git checkout or KIKIMORA_LESHY_SHA to the pinned revision" >&2
-        exit 1
-    fi
-done
+if [[ ! "$KIKIMORA_LESHY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "FAIL: build provenance requires a 40-hex Leshy SHA (got '$KIKIMORA_LESHY_SHA');" >&2
+    echo "      set KIKIMORA_LESHY_SRC to a git checkout or KIKIMORA_LESHY_SHA to the pinned revision" >&2
+    exit 1
+fi
 if [[ "$KIKIMORA_BUILD_TYPE" == release && ! "$KIKIMORA_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
     echo "FAIL: release build provenance requires a 40-hex Git source SHA" >&2
     exit 1
