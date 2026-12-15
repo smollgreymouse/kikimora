@@ -30,6 +30,7 @@ func TestMaterialUnderlayChangeRevalidatesReadyRoleOnNewEpoch(t *testing.T) {
 	}
 	manager.monitorCancel()
 	defer manager.Close()
+	isolateManagerRuntime(t, manager, dir)
 
 	// A live Toad control endpoint answering healthy Validate calls, like an OpenConnect
 	// client owning its TUN across the switch.
@@ -39,16 +40,7 @@ func TestMaterialUnderlayChangeRevalidatesReadyRoleOnNewEpoch(t *testing.T) {
 	go func() {
 		_ = (toadctl.Server{Socket: socket, Handler: validateServingToad{generation: 10}}).Serve(serverCtx)
 	}()
-	deadline := time.Now().Add(testWaitBudget)
-	for {
-		if conn, err := os.Stat(socket); err == nil && conn.Size() >= 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("toad control socket not ready")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForStubServer(t, socket)
 
 	process := &fakeProcess{done: make(chan error, 1)}
 	manager.mu.Lock()
@@ -77,11 +69,12 @@ func TestMaterialUnderlayChangeRevalidatesReadyRoleOnNewEpoch(t *testing.T) {
 	if live, accepted := manager.observeToadSnapshotForProcess("one", process, ready); !live || !accepted {
 		t.Fatalf("ready snapshot rejected: live=%v accepted=%v", live, accepted)
 	}
+	manager.scheduleValidation("one", process)
 	// The accepted snapshot starts a real asynchronous Validate request. Wait
 	// for that request to prove epoch 1 before switching underlays; an injected
 	// validation here could race the live completion and leave the role stuck
 	// Recovering when the second epoch arrives.
-	deadline = time.Now().Add(testWaitBudget)
+	deadline := time.Now().Add(testWaitBudget)
 	for time.Now().Before(deadline) {
 		role, ok := manager.product.Role("one")
 		if ok && role.State == core.RoleReady && role.ValidatedEpoch == 1 {
@@ -101,6 +94,7 @@ func TestMaterialUnderlayChangeRevalidatesReadyRoleOnNewEpoch(t *testing.T) {
 		},
 		Reason: netstate.ChangeInterface,
 	})
+	manager.scheduleValidation("one", process)
 
 	// The pipeline revalidates on epoch 2 and restores Ready without touching the
 	// process. The validation answer travels over the real toadctl socket.
