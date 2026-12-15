@@ -80,6 +80,26 @@ bool startOwnedCore(std::unique_ptr<UiTest::LiveCoreFixture> &fixture, QString *
     return true;
 }
 
+bool waitForCommand(QSignalSpy &finished, const QString &request, QString *error)
+{
+    if (request.isEmpty()) {
+        *error = QStringLiteral("empty command request");
+        return false;
+    }
+    const auto completion = [&]() -> const QList<QVariant> * {
+        for (const QList<QVariant> &row : finished)
+            if (row.at(0).toString() == request) return &row;
+        return nullptr;
+    };
+    if (!QTest::qWaitFor([&] { return completion() != nullptr; }, 20000)) {
+        *error = QStringLiteral("command did not complete: %1").arg(request);
+        return false;
+    }
+    const QList<QVariant> *row = completion();
+    *error = row->at(3).toString();
+    return row->at(2).toBool();
+}
+
 QObject *objectByName(QObject *root, const char *name)
 {
     return root ? root->findChild<QObject *>(QString::fromLatin1(name)) : nullptr;
@@ -456,12 +476,16 @@ void RealCoreMatrixTest::mutationMatrixDrivesTheCore()
     QTRY_VERIFY_WITH_TIMEOUT(core.profiles().contains(profile), 20000);
 
     // Switching to it disables the role it does not contain.
-    core.setActiveProfile(profile);
+    QSignalSpy finished(&core, &RealCoreClient::commandFinished);
+    QVERIFY(finished.isValid());
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
+    QVERIFY2(waitForCommand(finished, core.setActiveProfile(profile), &error), qPrintable(error));
     QTRY_COMPARE_WITH_TIMEOUT(core.activeProfile(), profile, 20000);
     QTRY_COMPARE_WITH_TIMEOUT(core.roles()->roleAt(alphaRow).desiredEnabled, true, 20000);
     QTRY_COMPARE_WITH_TIMEOUT(core.roles()->roleAt(betaRow).desiredEnabled, false, 20000);
 
     // Moving beta into the live profile starts it without a restart.
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
     QSignalSpy moved(&core, &RealCoreClient::commandFinished);
     QVERIFY(moved.isValid());
     const QString moveRequest = core.setTunnelProfiles(
@@ -489,17 +513,24 @@ void RealCoreMatrixTest::mutationMatrixDrivesTheCore()
                                  core.profilesForRole(QStringLiteral("beta")).join(QLatin1Char(',')))));
 
     // Moving it out again disables it; the role stays in default.
-    core.setTunnelProfiles(QStringLiteral("beta"), {QStringLiteral("default")});
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
+    QVERIFY2(waitForCommand(finished, core.setTunnelProfiles(
+        QStringLiteral("beta"), {QStringLiteral("default")}), &error), qPrintable(error));
     QTRY_VERIFY_WITH_TIMEOUT(!core.profilesForRole(QStringLiteral("beta")).contains(profile), 10000);
     QTRY_COMPARE_WITH_TIMEOUT(core.roles()->roleAt(betaRow).desiredEnabled, false, 20000);
 
-    core.setActiveProfile(QStringLiteral("default"));
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
+    QVERIFY2(waitForCommand(finished, core.setActiveProfile(QStringLiteral("default")), &error),
+             qPrintable(error));
     QTRY_COMPARE_WITH_TIMEOUT(core.activeProfile(), QStringLiteral("default"), 20000);
     QTRY_COMPARE_WITH_TIMEOUT(core.roles()->roleAt(alphaRow).desiredEnabled, true, 20000);
     QTRY_COMPARE_WITH_TIMEOUT(core.roles()->roleAt(betaRow).desiredEnabled, true, 20000);
 
     // Create -> live role -> RemoveTunnel deletes it (09G-W3.10: the matrix
     // create/remove rows are live and the role is visible immediately).
+    // Profile changes may still be closing the mutation gate after the
+    // authoritative profile name has arrived.
+    QTRY_VERIFY_WITH_TIMEOUT(core.commandChannelReady() && core.safeToMutate(), 20000);
     const QString importedName = QStringLiteral("imported-matrix");
     QSignalSpy imported(&core, &RealCoreClient::commandFinished);
     QVERIFY(imported.isValid());
@@ -509,7 +540,14 @@ void RealCoreMatrixTest::mutationMatrixDrivesTheCore()
          {QStringLiteral("gateway"), QStringLiteral("198.51.100.1")},
          {QStringLiteral("username"), QStringLiteral("tester")},
          {QStringLiteral("password_file"), QDir::tempPath() + QStringLiteral("/oc.password")}});
-    QTRY_VERIFY_WITH_TIMEOUT(imported.count() >= 1, 20000);
+    QVERIFY(!importRequest.isEmpty());
+    const auto importCompleted = [&]() {
+        for (const QList<QVariant> &row : imported)
+            if (row.at(0).toString() == importRequest &&
+                row.at(1).toString() == QStringLiteral("CreateTunnel")) return true;
+        return false;
+    };
+    QTRY_VERIFY_WITH_TIMEOUT(importCompleted(), 20000);
     bool importOk = false;
     for (const QList<QVariant> &row : imported) {
         if (row.at(0).toString() == importRequest
@@ -518,7 +556,8 @@ void RealCoreMatrixTest::mutationMatrixDrivesTheCore()
     }
     QVERIFY2(importOk, qPrintable(core.lastCommandError()));
     QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowForId(importedName) >= 0, 20000);
-    core.removeTunnel(importedName);
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
+    QVERIFY2(waitForCommand(finished, core.removeTunnel(importedName), &error), qPrintable(error));
     QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowForId(importedName) < 0, 20000);
 
     // A Ready role on the current epoch is either validated (empty error) or
@@ -716,6 +755,7 @@ void RealCoreMatrixTest::setBypassModeRoundTrip()
     RealCoreClient core(socketPath, nullptr);
     QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowCount() == 2, 20000);
     // R8B 2.7: the runtime default route requires a desired (connected) role.
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
     core.connectAll();
     QTRY_VERIFY_WITH_TIMEOUT(core.aggregateState() != QStringLiteral("Stopped"), 20000);
 
@@ -745,14 +785,21 @@ void RealCoreMatrixTest::bypassOwnerMembershipRejectionResyncs()
     QTRY_VERIFY_WITH_TIMEOUT(core.roles()->rowCount() == 2, 20000);
     QTRY_VERIFY_WITH_TIMEOUT(core.commandChannelReady(), 20000);
     // R8B 2.7: the runtime default route requires a desired (connected) role.
-    core.connectAll();
+    QSignalSpy finished(&core, &RealCoreClient::commandFinished);
+    QVERIFY(finished.isValid());
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
+    QVERIFY2(waitForCommand(finished, core.connectAll(), &error), qPrintable(error));
     QTRY_VERIFY_WITH_TIMEOUT(core.aggregateState() != QStringLiteral("Stopped"), 20000);
 
     // The fixture's home profile contains exactly alpha. Make alpha the
     // global default route while the live profile enables it.
-    core.setActiveProfile(QStringLiteral("home"));
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
+    QVERIFY2(waitForCommand(finished, core.setActiveProfile(QStringLiteral("home")), &error),
+             qPrintable(error));
     QTRY_COMPARE_WITH_TIMEOUT(core.activeProfile(), QStringLiteral("home"), 20000);
-    core.setBypassMode(QStringLiteral("alpha"));
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
+    QVERIFY2(waitForCommand(finished, core.setBypassMode(QStringLiteral("alpha")), &error),
+             qPrintable(error));
     QTRY_COMPARE_WITH_TIMEOUT(core.bypassMode(), QStringLiteral("alpha"), 20000);
 
     const QStringList authoritative = core.profilesForRole(QStringLiteral("alpha"));
@@ -761,6 +808,7 @@ void RealCoreMatrixTest::bypassOwnerMembershipRejectionResyncs()
     // Move alpha out of its live profile. The core must reject it (the
     // catch-all would point at a disabled tunnel), and the request must not
     // change the authoritative cache before the rejection arrives.
+    QTRY_VERIFY_WITH_TIMEOUT(core.safeToMutate(), 20000);
     const QString request = core.setTunnelProfiles(
         QStringLiteral("alpha"), QStringList{QStringLiteral("default")});
     QVERIFY(!request.isEmpty());

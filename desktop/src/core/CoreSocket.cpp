@@ -137,7 +137,19 @@ void CoreSocket::drain()
 {
     char buffer[64 * 1024];
     for (;;) {
-        const int received = ::recv(SOCKET(m_handle), buffer, sizeof(buffer), 0);
+        if (m_state != QLocalSocket::ConnectedState)
+            return;
+        const SOCKET handle = SOCKET(m_handle);
+        // The socket also uses synchronous writes. Check readability before
+        // each recv so draining a single frame never blocks the GUI thread.
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(handle, &readable);
+        timeval timeout{};
+        const int ready = ::select(0, &readable, nullptr, nullptr, &timeout);
+        if (ready == 0) return;
+        const int received = ready == SOCKET_ERROR ? SOCKET_ERROR
+                                                    : ::recv(handle, buffer, sizeof(buffer), 0);
         if (received > 0) {
             m_incoming.append(buffer, received);
             emit readyRead();

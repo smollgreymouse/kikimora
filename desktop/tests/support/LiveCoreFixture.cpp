@@ -370,6 +370,44 @@ bool LiveCoreFixture::start(QString *error)
         }
         QTest::qWait(50);
     }
+    // The control socket is bound before startup has finished. Wait for the
+    // authoritative startup snapshot before opening the generated config.
+    // On Windows an open QFile can prevent the core from replacing that file
+    // during restart.
+    QElapsedTimer underlayTimer;
+    underlayTimer.start();
+    QByteArray lastStatus;
+    while (underlayTimer.elapsed() < 20000) {
+        if (m_core.state() == QProcess::NotRunning) {
+            *error = QStringLiteral("core exited before underlay readiness (exit %1): %2")
+                         .arg(m_core.exitCode()).arg(output());
+            m_running = false;
+            return false;
+        }
+        QProcess status;
+        status.start(m_coreBinary, {QStringLiteral("status"), QStringLiteral("--socket"),
+                                    m_socket, QStringLiteral("--json")});
+        if (status.waitForFinished(1000) && status.exitStatus() == QProcess::NormalExit &&
+            status.exitCode() == 0) {
+            lastStatus = status.readAllStandardOutput();
+            const QJsonDocument document = QJsonDocument::fromJson(lastStatus);
+            const QJsonObject underlay = document.object().value(QStringLiteral("underlay")).toObject();
+            const QJsonObject ipv4 = underlay.value(QStringLiteral("ipv4")).toObject();
+            if (ipv4.value(QStringLiteral("ifindex")).toInt() > 0 &&
+                document.object().value(QStringLiteral("startup_ready")).toBool())
+                break;
+        } else {
+            status.kill();
+            status.waitForFinished(1000);
+            lastStatus = status.readAllStandardError();
+        }
+        QTest::qWait(100);
+    }
+    if (underlayTimer.elapsed() >= 20000) {
+        *error = QStringLiteral("core did not publish startup and IPv4 underlay readiness: %1; core: %2")
+                     .arg(QString::fromUtf8(lastStatus).trimmed(), output());
+        return false;
+    }
     // The generated config is written during startup authority; once present,
     // every zone route_target must live under the shared publication root.
     const QString generated = root.filePath(QStringLiteral("leshy/config.toml"));
@@ -387,6 +425,7 @@ bool LiveCoreFixture::start(QString *error)
         return false;
     }
     const QStringList lines = QString::fromUtf8(config.readAll()).split(QLatin1Char('\n'));
+    config.close();
     bool sawRouteTarget = false;
     for (const QString &line : lines) {
         if (!line.startsWith(QStringLiteral("route_target"))) continue;
@@ -412,45 +451,7 @@ bool LiveCoreFixture::start(QString *error)
         return false;
     }
 
-    // The control socket is bound before the asynchronous underlay observer
-    // publishes its first physical path. Tests that connect a role immediately
-    // after start() would race that initial snapshot and leave endpoint
-    // recovery in flight. Wait for the authoritative IPv4 path used by the
-    // fixture's documentation-only endpoint before exposing the fixture.
-    QElapsedTimer underlayTimer;
-    underlayTimer.start();
-    QByteArray lastStatus;
-    while (underlayTimer.elapsed() < 10000) {
-        if (m_core.state() == QProcess::NotRunning) {
-            *error = QStringLiteral("core exited before underlay readiness (exit %1): %2")
-                         .arg(m_core.exitCode()).arg(output());
-            m_running = false;
-            return false;
-        }
-        QProcess status;
-        status.start(m_coreBinary, {QStringLiteral("status"), QStringLiteral("--socket"),
-                                    m_socket, QStringLiteral("--json")});
-        if (status.waitForFinished(1000) && status.exitStatus() == QProcess::NormalExit &&
-            status.exitCode() == 0) {
-            lastStatus = status.readAllStandardOutput();
-            QJsonParseError parseError;
-            const QJsonDocument document = QJsonDocument::fromJson(lastStatus, &parseError);
-            if (parseError.error == QJsonParseError::NoError && document.isObject()) {
-                const QJsonObject underlay = document.object().value(QStringLiteral("underlay")).toObject();
-                const QJsonObject ipv4 = underlay.value(QStringLiteral("ipv4")).toObject();
-                if (ipv4.value(QStringLiteral("ifindex")).toInt() > 0)
-                    return true;
-            }
-        } else {
-            status.kill();
-            status.waitForFinished(1000);
-            lastStatus = status.readAllStandardError();
-        }
-        QTest::qWait(100);
-    }
-    *error = QStringLiteral("core did not publish an IPv4 underlay path within 10s; last status: %1; core: %2")
-                 .arg(QString::fromUtf8(lastStatus).trimmed(), output());
-    return false;
+    return true;
 }
 
 void LiveCoreFixture::stop()
