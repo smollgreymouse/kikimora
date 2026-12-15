@@ -155,12 +155,28 @@ private slots:
         }
         QVERIFY(client.revision() > initialRevision);
 
-        client.disconnectAll();
+        const int beforeDisconnect = commandFinished.size();
+        const QString disconnectRequest = client.disconnectAll();
+        QVERIFY(!disconnectRequest.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(commandCompletionIndex(commandFinished, beforeDisconnect,
+                                                         QStringLiteral("DisconnectAll"), disconnectRequest) >= 0, 20000);
+        const int disconnected = commandCompletionIndex(commandFinished, beforeDisconnect,
+                                                        QStringLiteral("DisconnectAll"), disconnectRequest);
+        QVERIFY2(commandFinished.at(disconnected).at(2).toBool(),
+                 qPrintable(commandFinished.at(disconnected).at(3).toString()));
         QTRY_VERIFY_WITH_TIMEOUT(allRoles(client, QStringLiteral("Stopped")), 10000);
 
         // Profile switch round-trips through the real control transport.
-        client.setActiveProfile(QStringLiteral("work"));
-        QTRY_COMPARE_WITH_TIMEOUT(client.activeProfile(), QStringLiteral("work"), 5000);
+        const int beforeSwitch = commandFinished.size();
+        const QString switchRequest = client.setActiveProfile(QStringLiteral("work"));
+        QVERIFY(!switchRequest.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(commandCompletionIndex(commandFinished, beforeSwitch,
+                                                         QStringLiteral("SetActiveProfile"), switchRequest) >= 0, 20000);
+        const int switched = commandCompletionIndex(commandFinished, beforeSwitch,
+                                                   QStringLiteral("SetActiveProfile"), switchRequest);
+        QVERIFY2(commandFinished.at(switched).at(2).toBool(),
+                 qPrintable(commandFinished.at(switched).at(3).toString()));
+        QTRY_COMPARE_WITH_TIMEOUT(client.activeProfile(), QStringLiteral("work"), 20000);
         client.setActiveProfile(QStringLiteral("default"));
         QTRY_COMPARE_WITH_TIMEOUT(client.activeProfile(), QStringLiteral("default"), 5000);
     }

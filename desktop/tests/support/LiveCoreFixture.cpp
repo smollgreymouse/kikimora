@@ -481,12 +481,14 @@ void LiveCoreFixture::stop()
 bool LiveCoreFixture::restart(QString *error)
 {
     stop();
+#ifndef Q_OS_WIN
     // The restarted local core regenerates its privileged credential: the
     // hardened key DACL (§31.6) grants SYSTEM/Administrators only, so an
     // unelevated same-user core could never read the previous file back.
     // A production restart runs as SYSTEM and reuses the key; this fixture
     // is a local install with no Leshy peer holding the old credential.
     QFile::remove(QDir(m_temp.path()).filePath(QStringLiteral("state/control-route-auth.key")));
+#endif
     return start(error);
 }
 
