@@ -30,6 +30,9 @@ param (
     # (the 2026-10-30 VM incident: MSVC exe over a mingw payload).
     [string]$QtDir = "",
     [string]$VcRuntimeDir = "",
+    [string]$SourceSha = "",
+    [string]$LeshySha = "",
+    [switch]$RequireProvenance,
     [switch]$SkipBuild,
     [switch]$AllowMissingWintun
 )
@@ -52,6 +55,17 @@ if (-not [System.IO.Path]::IsPathRooted($OutDir)) {
     $OutDir = Join-Path (Get-Location) $OutDir
 }
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
+if ($RequireProvenance -or $SourceSha -or $LeshySha) {
+    if ($SourceSha -cnotmatch '^[0-9a-f]{40}$' -or $LeshySha -cnotmatch '^[0-9a-f]{40}$') {
+        throw "release provenance requires 40-character source and Leshy SHAs"
+    }
+    $head = (git -C $RepoRoot rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0 -or $head -cne $SourceSha) {
+        throw "source SHA does not match the repository HEAD"
+    }
+    git -C $RepoRoot diff --quiet HEAD --
+    if ($LASTEXITCODE -ne 0) { throw "release provenance requires a clean tracked worktree" }
+}
 foreach ($name in @("UiExe", "CoreExe", "ToadExe", "WintunDll", "LeshyDir")) {
     $value = (Get-Variable $name -ValueOnly)
     if ($value -and -not [System.IO.Path]::IsPathRooted($value)) {
@@ -302,6 +316,23 @@ $manifest = [ordered]@{
 $manifest | ConvertTo-Json -Depth 3 | Out-File -Encoding utf8 (Join-Path $PackageDir "manifest.json")
 Write-Host "  created: manifest.json"
 
+$ProvenanceStaged = [bool]$SourceSha
+if ($ProvenanceStaged) {
+    $buildInfo = [ordered]@{
+        schema = 1
+        version = $Version
+        build_type = "release"
+        source_sha = $SourceSha
+        leshy_sha = $LeshySha
+    } | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $PackageDir "build-info.json"), $buildInfo + "`n", [Text.UTF8Encoding]::new($false))
+    Write-Host "  created: build-info.json ($SourceSha, $LeshySha)"
+} else {
+    # A reused output directory must never retain provenance from a prior build.
+    $oldBuildInfo = Join-Path $PackageDir "build-info.json"
+    if (Test-Path $oldBuildInfo) { Remove-Item -LiteralPath $oldBuildInfo -Force }
+}
+
 # checksums.txt covers every staged payload file (scripts and the ui payload
 # included), keyed by the package-relative path.
 $hashLines = Get-ChildItem $PackageDir -Recurse -File |
@@ -328,6 +359,7 @@ try {
     if ($UiExe -and (Test-Path $UiExe)) { $defines += "-dUiPresented=1" }
     if ($WintunStaged) { $defines += "-dWintunPresented=1" }
     if ($LeshyStaged) { $defines += "-dLeshyPresented=1" }
+    if ($ProvenanceStaged) { $defines += "-dProvenancePresented=1" }
     $candleArgs = @("-arch", "x64", "-dVersion=$Version", "-dPackageDir=$PackageDir") + $defines + @("kikimora.wxs")
     & (Join-Path $WixBin "candle.exe") -ext (Join-Path $WixBin "WixUtilExtension.dll") @candleArgs -out (Join-Path $OutDir "kikimora.wixobj")
     if ($LASTEXITCODE -ne 0) { throw "candle failed" }

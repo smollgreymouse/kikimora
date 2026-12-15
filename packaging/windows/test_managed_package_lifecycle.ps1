@@ -36,10 +36,17 @@ param(
     [Parameter(Mandatory = $true)][ValidateSet("FreshMsi", "FreshPortable", "UpgradeLocal", "UpgradeSchema1Empty", "UpgradeSchema2", "UpgradeSchema1Ambiguous")][string]$Mode,
     [Parameter(Mandatory = $true)][string]$Candidate,
     [string]$Previous = "",
+    [string]$ExpectedSourceSha = "",
+    [string]$ExpectedLeshySha = "",
     [Parameter(Mandatory = $true)][string]$WorkDir
 )
 
 $ErrorActionPreference = "Continue"
+if ($ExpectedSourceSha -or $ExpectedLeshySha) {
+    if ($ExpectedSourceSha -cnotmatch '^[0-9a-f]{40}$' -or $ExpectedLeshySha -cnotmatch '^[0-9a-f]{40}$') {
+        throw "expected source and Leshy SHAs must be 40 lowercase hex characters"
+    }
+}
 $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "test_managed_package_lifecycle.ps1 must run elevated"
@@ -198,6 +205,17 @@ function Assert-InstalledPayload {
     # never pass against a real integrated MSI.
     if (Test-Path "C:\Program Files\Kikimora\ui\kikimora-ui.exe") { Pass "ui\kikimora-ui.exe installed" } else { Fail "ui\kikimora-ui.exe missing (integrated release)" }
     if (Test-Path "C:\Program Files\Kikimora\wintun.dll") { Pass "wintun.dll installed" } else { Fail "wintun.dll missing" }
+    if ($ExpectedSourceSha) {
+        $infoPath = Join-Path (Split-Path $CoreExe -Parent) "build-info.json"
+        if (-not (Test-Path $infoPath)) { Fail "installed build-info.json missing"; return }
+        try {
+            $info = Get-Content $infoPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            if ($info.schema -eq 1 -and $info.build_type -ceq "release" -and
+                $info.source_sha -ceq $ExpectedSourceSha -and $info.leshy_sha -ceq $ExpectedLeshySha) {
+                Pass "installed build-info matches source and Leshy SHAs"
+            } else { Fail "installed build-info does not match the candidate identities" }
+        } catch { Fail "cannot read installed build-info: $($_.Exception.Message)" }
+    }
 }
 
 function Managed-Smoke {

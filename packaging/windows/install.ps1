@@ -297,6 +297,9 @@ if (Get-Service -Name "KikimoraCore" -ErrorAction SilentlyContinue) {
 New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 Copy-Item (Join-Path $PSScriptRoot "kikimora-core.exe") $InstallRoot -Force
 Copy-Item (Join-Path $PSScriptRoot "kikimora-toad.exe") $InstallRoot -Force
+if (Test-Path (Join-Path $PSScriptRoot "build-info.json")) {
+    Copy-Item (Join-Path $PSScriptRoot "build-info.json") $InstallRoot -Force
+}
 # wintun.dll must sit next to kikimora-toad.exe: the driver loads it with
 # LOAD_LIBRARY_SEARCH_APPLICATION_DIR only, so without it no Wintun adapter
 # can ever be created and every AWG2 role fails.

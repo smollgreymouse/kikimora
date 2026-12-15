@@ -14,6 +14,8 @@
 
 param (
     [Parameter(Mandatory = $true)][string]$OutDir,
+    [Parameter(Mandatory = $true)][string]$ExpectedSourceSha,
+    [Parameter(Mandatory = $true)][string]$ExpectedLeshySha,
     [switch]$RequireUi,
     [switch]$RequireLeshy,
     [switch]$RequireWintun
@@ -25,7 +27,11 @@ $ErrorActionPreference = "Stop"
 $HarnessPath = $PSCommandPath
 $HarnessSha256 = (Get-FileHash -Algorithm SHA256 -Path $HarnessPath).Hash.ToLowerInvariant()
 Write-Host "=== identity block ==="
-Write-Host "source sha: $SourceSha"
+Write-Host "source sha: $ExpectedSourceSha"
+Write-Host "Leshy sha: $ExpectedLeshySha"
+if ($ExpectedSourceSha -cnotmatch '^[0-9a-f]{40}$' -or $ExpectedLeshySha -cnotmatch '^[0-9a-f]{40}$') {
+    throw "expected source and Leshy SHAs must be 40 lowercase hex characters"
+}
 Write-Host "harness: $HarnessPath"
 Write-Host "harness sha256: $HarnessSha256"
 if (-not [System.IO.Path]::IsPathRooted($OutDir)) {
@@ -70,7 +76,7 @@ try {
     $packageDir = Join-Path $work "kikimora-$version-windows-amd64"
     Assert-True (Test-Path $packageDir) "the zip contains the package directory"
 
-    $mandatoryFiles = @("kikimora-core.exe", "kikimora-toad.exe", "install.ps1", "uninstall.ps1", "manifest.json", "checksums.txt", "ownership.conf")
+    $mandatoryFiles = @("kikimora-core.exe", "kikimora-toad.exe", "install.ps1", "uninstall.ps1", "manifest.json", "checksums.txt", "ownership.conf", "build-info.json")
     foreach ($name in $mandatoryFiles) {
         Assert-True (Test-Path (Join-Path $packageDir $name)) "zip payload stages $name"
     }
@@ -110,6 +116,14 @@ try {
     $manifestPath = Join-Path $packageDir "manifest.json"
     $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
     Assert-True ($manifest.version -eq $version) "manifest carries the release version"
+    $buildInfoPath = Join-Path $packageDir "build-info.json"
+    if (Test-Path $buildInfoPath) {
+        $buildInfo = Get-Content $buildInfoPath -Raw | ConvertFrom-Json
+        Assert-True ($buildInfo.schema -eq 1 -and $buildInfo.build_type -ceq "release") "build-info identifies a release"
+        Assert-True ($buildInfo.version -ceq $version) "build-info identifies the release version"
+        Assert-True ($buildInfo.source_sha -ceq $ExpectedSourceSha) "build-info matches the source SHA"
+        Assert-True ($buildInfo.leshy_sha -ceq $ExpectedLeshySha) "build-info matches the Leshy SHA"
+    }
 
     $manifestPaths = @($manifest.components | ForEach-Object { $_.path })
     foreach ($mandatory in @("kikimora-core.exe", "kikimora-toad.exe")) {
@@ -175,7 +189,7 @@ try {
             return $false
         }
 
-        foreach ($file in @("kikimora-core.exe", "kikimora-toad.exe", "ownership.conf")) {
+        foreach ($file in @("kikimora-core.exe", "kikimora-toad.exe", "ownership.conf", "build-info.json")) {
             Assert-True (Test-MsiRow $database "File" "FileName" $file) "MSI installs $file"
         }
         Assert-True (Test-MsiRow $database "ServiceInstall" "Name" "KikimoraCore") "MSI registers the KikimoraCore service"
