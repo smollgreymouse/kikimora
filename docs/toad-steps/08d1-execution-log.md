@@ -13947,3 +13947,40 @@ SHA-256 пакетов
 Фактический reboot G4, post-reboot verify W6.6 и установленный GNOME/Wayland
 journey W6.7 на этом кандидате не выполнены. G2/G6/G7 требуют реальных VPN.
 Лабораторная ВМ и архивы не изменялись. Релиз не публиковался.
+
+## 2026-12-15 — Ubuntu G4, W6.6 и W6.7
+
+Кандидат из Build packages `49583501826`, source
+`2ecb3b2083462833e484b84cda03e093af6bee90`, deb SHA-256
+`4f299e97cf0124d66317ea45d1192fd7cf5ea3fed5c94b762c15f99cbcb63efd`,
+Leshy `5e8e5206e5b4392e77cc676325c5a5e5b9e84937`.
+Штатный доступ через `scripts/lab/vm.py`, Ubuntu `192.168.1.51`.
+Перед изменениями сохранены пакет и состояние в root-only каталоге
+`/var/tmp/kikimora-accept-2ecb3b2-recovery`.
+
+- G4: семь prepare/reboot/verify прошли, boot ID сменились. В первом
+  config-written загрузка зависла на RCU stall, выполнен сброс VirtualBox.
+  Проверка прошла после сброса, затем успешен отдельный повтор с обычной
+  перезагрузкой. Harness SHA-256 `0e7153197bd8f02c5888db5dc31d39203c8db99dad55ae6700c11bba7fbc5cfb`,
+  failpoint Core `cccc45053c8ae5e8716cb0b89eabc3392df2a381d72c6e18b8c1a7e012fa5ab6`,
+  Leshy binary `47ae7591a3eda9f839984daa8ecefbea18583a063f3f5ccc97e49d6dc5d40412`.
+- W6.6: fresh, post-reboot verify, upgrade-local, upgrade-schema1-empty,
+  upgrade-schema2, upgrade-schema1-ambiguous и purge прошли. Для
+  неоднозначного обновления ожидаемый отказ apt имел RC=100.
+  Harness SHA-256 `c172370331e2365121e5d66833dc8b016f3efea2cc91c7b684abdf4f3340e0d0`.
+  Предыдущий deb 1.4.0 SHA-256 `65904655fd8099bbb0dbc4abe31f9d40b17db5eed7f9cfdeaf00895d5363e079`.
+- W6.7: fresh, profiles, role-config, post-reboot on и off завершились RC=0.
+  GNOME/Wayland, два локальных синтетических AWG-пира, UI-правка display,
+  отклонение и проверка старого конфига, рестарты UI/Core, DisconnectAll.
+  Harness SHA-256 `0634de1275cdbeee964f414393e1dc52902a4e629dd4a6d8d1f9ee4dfdd34ac8`.
+  Boot ID до post-on `19e510de-8d08-42d8-934e-3d11ffadcdf7`,
+  post-on `0995b080-94d1-41c3-bae7-08b53982c735`,
+  post-off `ab4db4c8-b40b-45d6-b9ba-26336ebef8ef`.
+
+Журналы находятся в `/var/tmp/kikimora-accept-2ecb3b2`.
+`evidence-SHA256SUMS` SHA-256
+`e52081d848bbad0d6f676eafe866a9264abf027857b0fec9420a59e119c7de86`,
+проверка всех записей успешна. После тестов восстановлен исходный пакет
+source `38bbb1a297ed0cb4d9cc23714d20c603b43b73a9` из dpkg-repack и
+операторское состояние. Службы активны, UI запущен, LAN route сохранён,
+тестовых namespace и NAT нет. Архивы сохранены.
