@@ -136,6 +136,11 @@ public:
     void setRouteAuthorityError(const QString &error);
     // Selected-route counters for one role, as the managed core publishes them.
     void setRoleSelectedRoutes(int row, const QVariantMap &stats);
+    // The real SetRoutingList reply carries a message only; the stored lists
+    // arrive in the following GetRoutingLists resync. Deferring publication
+    // reproduces that ordering deterministically for the drawer regression.
+    void setDeferRoutingListPublish(bool defer) { m_deferRoutingListPublish = defer; }
+    void publishDeferredRoutingLists();
 
 private:
     void applyScenario(int scenario);
@@ -176,6 +181,8 @@ private:
     QVariantMap m_routingLists{{QStringLiteral("primary"), QString()},
                                {QStringLiteral("secondary"), QString()},
                                {QStringLiteral("bypass"), QString()}};
+    bool m_deferRoutingListPublish = false;
+    QVariantMap m_deferredRoutingLists;
     QString m_aggregateState = QStringLiteral("Stopped");
     qulonglong m_revision = 1;
     int m_scenario = 0;

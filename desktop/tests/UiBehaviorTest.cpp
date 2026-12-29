@@ -688,6 +688,49 @@ private slots:
         QVERIFY(!saveRoutes->property("enabled").toBool());
     }
 
+    // R8A regression: the real core answers SetRoutingList with a message and
+    // a snapshot, while the stored list comes back in the next GetRoutingLists
+    // resync. A drawer that reloaded its draft from Core.routingLists on the
+    // completion signal wiped the typed list back to the stale pre-save value;
+    // when the resync arrived the draft looked dirty, so the UI reported a
+    // saved route as lost.
+    void savedRouteSurvivesDelayedRoutingListResync()
+    {
+        Fixture fixture;
+        QVERIFY(fixture.root);
+        QVERIFY(fixture.window);
+        QTRY_VERIFY_WITH_TIMEOUT(visualItemByName(fixture.window->contentItem(), "roleRow") != nullptr, 1000);
+        auto *role = visualItemByName(fixture.window->contentItem(), "roleRow");
+        auto *drawer = objectByName(fixture.root, "roleDrawer");
+        auto *detail = objectByName(fixture.root, "roleDetailDrawer");
+        QVERIFY(role);
+        QVERIFY(drawer);
+        QVERIFY(detail);
+        QTest::mouseClick(fixture.window, Qt::LeftButton, Qt::NoModifier,
+                          settledClickPoint(role, fixture.window));
+        QTRY_VERIFY_WITH_TIMEOUT(drawer->property("opened").toBool(), 1000);
+
+        auto *editor = itemByName(fixture.root, "routeListEditor");
+        auto *saveRoutes = itemByName(fixture.root, "routeListSaveButton");
+        QVERIFY(editor);
+        QVERIFY(saveRoutes);
+
+        fixture.core.setDeferRoutingListPublish(true);
+        editor->setProperty("text", QStringLiteral("chatgpt.com"));
+        QTRY_VERIFY_WITH_TIMEOUT(saveRoutes->property("enabled").toBool(), 1000);
+        QMetaObject::invokeMethod(saveRoutes, "clicked");
+        QTRY_VERIFY_WITH_TIMEOUT(!detail->property("commandPending").toBool(), 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(!detail->property("commandMessage").toString().isEmpty(), 1000);
+        // Completion arrived before the lists resync: the typed draft must
+        // still be there, never wiped to the pre-save empty cache.
+        QCOMPARE(editor->property("text").toString(), QStringLiteral("chatgpt.com"));
+
+        fixture.core.publishDeferredRoutingLists();
+        QTRY_COMPARE_WITH_TIMEOUT(editor->property("text").toString(),
+                                  QStringLiteral("chatgpt.com"), 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(!saveRoutes->property("enabled").toBool(), 1000);
+    }
+
     void dirtyRouteDraftRequiresConfirmation()
     {
         Fixture fixture;

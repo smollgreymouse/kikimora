@@ -1040,12 +1040,28 @@ QString FakeCoreBackend::saveRoutingList(const QString &name, const QString &con
 		if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) continue;
 		kept.append(line.toLower());
 	}
-	m_routingLists[name] = kept.join(QLatin1Char('\n'));
+	const QString normalized = kept.join(QLatin1Char('\n'));
 	m_commandMessage = QStringLiteral("%1 list saved (simulated)").arg(name);
-	bumpRevision();
 	const QString id = nextRequestId();
+	if (m_deferRoutingListPublish) {
+		// Mirror the real wire contract: completion first, lists on resync.
+		m_deferredRoutingLists.insert(name, normalized);
+		emitCommandFinishedQueued(id, QStringLiteral("SetRoutingList"), true, m_commandMessage);
+		return id;
+	}
+	m_routingLists[name] = normalized;
+	bumpRevision();
 	emitCommandFinishedQueued(id, QStringLiteral("SetRoutingList"), true, m_commandMessage);
 	return id;
+}
+
+void FakeCoreBackend::publishDeferredRoutingLists()
+{
+	if (m_deferredRoutingLists.isEmpty()) return;
+	for (auto it = m_deferredRoutingLists.cbegin(); it != m_deferredRoutingLists.cend(); ++it)
+		m_routingLists[it.key()] = it.value().toString();
+	m_deferredRoutingLists.clear();
+	bumpRevision();
 }
 
 QString FakeCoreBackend::removeTunnel(const QString &name)

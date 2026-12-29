@@ -29,14 +29,12 @@ ColumnLayout {
     // reloads the baseline only if the operator has not changed the draft
     // while the request was in flight (W2.5 draft separation).
     property var draftAtRequestStart: []
-    property string routeAtRequestStart: ""
 
     function startRequest(id) {
         root.pendingRequestId = String(id || "")
         root.commandError = ""
         root.commandMessage = ""
         root.draftAtRequestStart = root.draftProfiles.slice()
-        root.routeAtRequestStart = routeListEditor.text
     }
 
     // 09G-W2.7: one safety gate for every role action, primary and secondary
@@ -62,9 +60,12 @@ ColumnLayout {
                         && JSON.stringify(root.draftProfiles)
                            === JSON.stringify(root.draftAtRequestStart))
                     root.resetProfileDraft()
-                if (method === "SetRoutingList"
-                        && routeListEditor.text === root.routeAtRequestStart)
-                    root.resetRouteDraft()
+                // SetRoutingList answers with a message only; the stored list
+                // arrives in the following GetRoutingLists resync. Resetting
+                // from Core.routingLists here would reload the stale pre-save
+                // cache and make a saved list look lost. The draft stays as
+                // typed and the snapshot handler below adopts the confirmed
+                // list when it arrives, only while the draft is still clean.
                 if (method === "RemoveTunnel" && roleRemoveDialog.opened)
                     roleRemoveDialog.accept()
             } else {
