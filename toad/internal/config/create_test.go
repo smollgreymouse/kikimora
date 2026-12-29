@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -153,6 +154,58 @@ func TestCreateTunnelRejectsOpenConnectWithoutCredentials(t *testing.T) {
 // (independent audit): the link never carries a managed-interface address,
 // the core hands out the first free 10.9.0.x/32, and two links must not
 // collide.
+func TestTunnelInterfaceFitsLinuxLimitAndKeepsRolePrefix(t *testing.T) {
+	// Short names keep the historical readable form byte-for-byte.
+	for name, want := range map[string]string{
+		"role-a":       "kk-role-a",
+		"frankfurt":    "kk-frankfurt",
+		"abcdefghijkl": "kk-abcdefghijkl",
+	} {
+		if got := TunnelInterface(name); got != want {
+			t.Fatalf("TunnelInterface(%q) = %q, want %q", name, got, want)
+		}
+	}
+
+	long := "frankfurt-timeweb"
+	got := TunnelInterface(long)
+	if len(got) > maxTunnelInterfaceLen {
+		t.Fatalf("TunnelInterface(%q) = %q, length %d exceeds %d", long, got, len(got), maxTunnelInterfaceLen)
+	}
+	if !strings.HasPrefix(got, "kk-frankfu-") {
+		t.Fatalf("TunnelInterface(%q) = %q, want the role prefix preserved", long, got)
+	}
+	if !interfaceNameRE.MatchString(got) {
+		t.Fatalf("TunnelInterface(%q) = %q does not match the interface name grammar", long, got)
+	}
+	if again := TunnelInterface(long); again != got {
+		t.Fatalf("TunnelInterface is not deterministic: %q vs %q", got, again)
+	}
+
+	// Names that share the truncated prefix must still get distinct interfaces.
+	other := TunnelInterface("frankfurt-timeweb-2")
+	if other == got {
+		t.Fatalf("distinct long roles collided on %q", got)
+	}
+	if len(other) > maxTunnelInterfaceLen {
+		t.Fatalf("TunnelInterface(long-2) = %q, length %d exceeds %d", other, len(other), maxTunnelInterfaceLen)
+	}
+
+	// Very long and non-instance characters stay valid and bounded.
+	for _, name := range []string{
+		strings.Repeat("a", 200),
+		"role with spaces and ünïcode",
+		strings.Repeat("-", 40),
+	} {
+		iface := TunnelInterface(name)
+		if len(iface) > maxTunnelInterfaceLen {
+			t.Fatalf("TunnelInterface(%q) = %q, length %d exceeds %d", name, iface, len(iface), maxTunnelInterfaceLen)
+		}
+		if !interfaceNameRE.MatchString(iface) {
+			t.Fatalf("TunnelInterface(%q) = %q does not match the interface name grammar", name, iface)
+		}
+	}
+}
+
 func TestCreateTunnelAssignsFreeVlessAddress(t *testing.T) {
 	dir := t.TempDir()
 	first, err := CreateTunnel(dir, TunnelSpec{

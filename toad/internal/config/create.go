@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"os"
@@ -276,8 +278,16 @@ func ValidateInstanceName(name string) bool {
 	return instanceNameRE.MatchString(name)
 }
 
+// maxTunnelInterfaceLen is the Linux IFNAMSIZ-1 limit: an interface name is
+// at most 15 bytes. The name is derived in the core on every platform, so the
+// same limit is applied everywhere to keep role configuration portable.
+const maxTunnelInterfaceLen = 15
+
 // TunnelInterface derives an interface name from the tunnel name: the loader accepts
-// [A-Za-z0-9_.-]{1,63} only, so everything else becomes a dash.
+// [A-Za-z0-9_.-]{1,63} only, so everything else becomes a dash. The result must
+// also fit the Linux interface-name limit (15 bytes). Short names keep the
+// readable kk-<name> form; longer names keep a truncated role prefix plus a
+// short hash of the full name so distinct roles do not collide.
 func TunnelInterface(name string) string {
 	slug := strings.Map(func(r rune) rune {
 		switch {
@@ -291,9 +301,17 @@ func TunnelInterface(name string) string {
 	if slug == "" {
 		slug = "tun"
 	}
-	iface := "kk-" + slug
-	if len(iface) > 63 {
-		iface = iface[:63]
+	const prefix = "kk-"
+	if len(prefix)+len(slug) <= maxTunnelInterfaceLen {
+		return prefix + slug
 	}
-	return iface
+	sum := sha256.Sum256([]byte(name))
+	suffix := hex.EncodeToString(sum[:])[:4]
+	// prefix (3) + role prefix (7) + "-" (1) + hash (4) = 15.
+	rolePrefix := slug[:maxTunnelInterfaceLen-len(prefix)-1-len(suffix)]
+	rolePrefix = strings.TrimRight(rolePrefix, "-._")
+	if rolePrefix == "" {
+		rolePrefix = "tun"
+	}
+	return prefix + rolePrefix + "-" + suffix
 }
