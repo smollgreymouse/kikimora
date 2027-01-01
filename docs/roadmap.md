@@ -1,3 +1,28 @@
+## Релиз Kikimora 1.5.0 и Leshy v0.6.2 — 2027-01-01
+
+Leshy v0.6.2 (tag `v0.6.2`, commit
+`dc81b7fd2e2b9e3a57940e1b078ddf140cb51cad`) опубликован в
+`smollgreymouse/leshy`: `ipv4hint`/`ipv6hint` из HTTPS/SVCB-ответов теперь
+маршрутизируются как A/AAAA, а `ipv6hint` вырезается для IPv4-only зон и
+при отказе контроллера `family 6 is not ready for this role`. CI: Test
+ubuntu/windows, Privileged netns, Integration Linux, Build ubuntu — success;
+macOS x86_64 успешен на attempt 2. macOS aarch64 дважды отменён GitHub в
+очереди (недоступность runner), поэтому ассеты релиза собраны из run
+`53123651325` attempt 2: Linux x86_64/aarch64, Windows x64 installer+zip,
+macOS x86_64 и `checksums.txt`; `macos-aarch64` не приложен.
+
+Kikimora 1.5.0: пин `.github/managed-routing-companion.env` переведён на
+`LESHY_REF=v0.6.2` / `LESHY_SHA=dc81b7fd…`, `linux/install.sh` ожидает
+leshy 0.6.2. Source `30af9388a65aed9eb30f1157c02096f3797991e4`; Build
+packages run `53124004443` — success. GitHub Release `1.5.0` опубликован
+(latest): deb `5438b1f8…`, tar `a43eb97c…`, MSI `4ef3d708…`, zip
+`879d54cb…`, плюс `SHA256SUMS` и `SHA256SUMS-windows`. На ubuntu2604
+`.51` установлен релизный deb: build-info `source_sha=30af9388…`,
+`leshy_sha=dc81b7f…`, `kikimora-core version 1.5.0`, `leshy 0.6.2`;
+службы active, роль `frankfurt` Ready, DNS HTTPS `chatgpt.com` отдаёт
+alpn и `ipv4hint 104.18.32.47` без `ipv6hint`, маршрут
+`104.18.32.47 dev kk-frankfurt`; UI перезапущен на новом бинаре.
+
 # Kikimora authoritative implementation roadmap — 2026-11-11
 
 ## Ubuntu G4, W6.6 и W6.7 на кандидате `2ecb3b2` — 2026-12-15

@@ -13984,3 +13984,33 @@ Leshy `5e8e5206e5b4392e77cc676325c5a5e5b9e84937`.
 source `38bbb1a297ed0cb4d9cc23714d20c603b43b73a9` из dpkg-repack и
 операторское состояние. Службы активны, UI запущен, LAN route сохранён,
 тестовых namespace и NAT нет. Архивы сохранены.
+
+## Релиз Kikimora 1.5.0 / Leshy v0.6.2 — 2027-01-01
+
+- Leshy: ветка `fix/https-rr-hints-family-policy` (9265ff0) влита в
+  `fork/master`, версия поднята `dc81b7f`, tag `v0.6.2` запушен.
+  Релизный workflow по тегу: Linux x86_64/aarch64, Windows installer и
+  macOS x86_64 — success; macOS aarch64 дважды cancelled в очереди
+  GitHub runner'ов, `Attach release assets` skipped. GitHub Release
+  `v0.6.2` опубликован вручную с ассетами из run `53123651325` attempt 2
+  и `checksums.txt`. CI на `dc81b7f`: ubuntu/windows Test, Privileged
+  netns, Integration Linux и Build ubuntu — success; macOS jobs cancelled
+  (x86_64 успешен на attempt 2 в Release, CI macOS остался cancelled).
+- Kikimora: пин `.github/managed-routing-companion.env` →
+  `LESHY_REF=v0.6.2`, `LESHY_SHA=dc81b7fd2e2b9e3a57940e1b078ddf140cb51cad`;
+  `linux/install.sh EXPECTED_VERSION=0.6.2`; коммит `30af9388`, tag
+  `1.5.0` запушен. Build packages run `53124004443` — success.
+  GitHub Release `1.5.0` (latest) содержит 6 ассетов: SHA-256 deb
+  `5438b1f8182b3c50fd74f20e61c8fdf89203b6b6a48c962b779b8f7eae3118b1`,
+  tar `a43eb97cbf2188df2121965da51cf42bb3577f27e579c894d5ec2a8a4e0537be`,
+  MSI `4ef3d70872861c499402edbbd81a8f94b74543ae7d1cf56b816ec83ea722b4f5`,
+  zip `879d54cb2ebc29bbc3bd4f80992e0f4c8118686627c9f85a6692c903802fecc8`.
+  candidate-identity подтверждает source `30af9388…`, leshy `dc81b7fd…`.
+- Ubuntu `.51`: релизный deb установлен поверх прежнего 1.5.0
+  (бэкап `/tmp/kikimora-pre-1.5.0-rel-20270101.tar.gz`); build-info
+  `release`, source `30af9388…`, leshy `dc81b7fd…`; `leshy 0.6.2`,
+  `kikimora-core version 1.5.0`; kikimora-core/leshy/kikimora-leshy-dns
+  active; `frankfurt` Ready (amneziawg2); ответ Leshy на HTTPS-запрос
+  `chatgpt.com` содержит только `alpn` и `ipv4hint 104.18.32.47`;
+  маршрут `104.18.32.47 dev kk-frankfurt` установлен. Старый UI
+  перезапущен на релизном `/usr/bin/kikimora-ui`.
