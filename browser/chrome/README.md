@@ -1,15 +1,18 @@
 # Kikimora Chrome extension
 
-Manifest V3 extension for managing Kikimora `primary` and `secondary` domain
-lists directly from Google Chrome.
+Manifest V3 extension for managing the Kikimora **role routing lists**
+(`frankfurt`, …) directly from Google Chrome. The old `primary`/`secondary`
+zones are gone: every list belongs to a role, and the extension reads and
+writes them through the Kikimora core control socket — the same authority the
+desktop UI uses.
 
 The popup can:
 
 - prefill the domain from the active HTTP/HTTPS tab;
-- add it to `primary` or `secondary`;
-- show both configured domain lists;
+- add it to the selected role (radio list built from the roles known to the core);
+- show every role's configured domain list with its state and count;
 - filter visible domains;
-- remove a domain from its current zone.
+- remove a domain from its role.
 
 The extension uses the repository-level `kikimora.png` as its toolbar icon,
 extension-management icon, and popup header artwork. The Chrome-only installer
@@ -25,9 +28,9 @@ Chrome popup
     v
 com.kikimora.domain_manager
     |
-    +-- list --> /usr/local/sbin/kikimora domains list ZONE
-    |
-    +-- add/remove --> pkexec /usr/local/sbin/kikimora domains ...
+    | Unix socket /run/kikimora/core.sock (API v3, 4-byte BE length + JSON)
+    v
+Kikimora core: GetRoutingLists / SetRoutingList
 ```
 
 There is no localhost HTTP server and no listening network port. Chrome starts
@@ -39,12 +42,19 @@ amllchapajpfdibbngeghpjbbofemaif
 ```
 
 The extension ID is stable because `manifest.json` contains a fixed public key.
-The native host validates the caller origin, domain syntax, zone, and action.
+The native host validates the caller origin, role name, entry syntax
+(domain, wildcard, IP or CIDR) and action.
 
-Reading the lists uses the unprivileged Kikimora CLI. Adding or removing a domain
-uses `pkexec`, because the configuration belongs to root. Kikimora's existing CLI
-performs the transactional list update, rebuilds and validates the Leshy
-configuration, rolls back on failure, and restarts Leshy when necessary.
+Reads and writes go through the core socket as the desktop session user; no
+`pkexec` prompt is needed. The core performs the transactional list update
+(`SetRoutingList`), regenerates and validates the Leshy configuration, reloads
+Leshy, and rolls back on failure. `SetRoutingList` is rejected while a role
+lifecycle transition is in progress, so the extension only edits existing role
+lists — create roles in the Kikimora UI. `bypass.txt` is a global decision and
+is intentionally not editable from the extension.
+
+The socket path can be overridden with the `KIKIMORA_CORE_SOCKET` environment
+variable (used by tests).
 
 ## Install
 
@@ -57,10 +67,11 @@ sudo ./install.sh
 does **not** install browser files, the native messaging host, or Chrome
 registrations.
 
-Kikimora must already be installed at `/usr/local/sbin/kikimora`. The desktop
-must provide `python3` and `pkexec`. The extracted package must include the
-repository-level `kikimora.png`. From the root of the extracted Kikimora package
-run the dedicated installer command:
+Kikimora must already be installed at `/usr/local/sbin/kikimora` and running
+(the core control socket is `/run/kikimora/core.sock`). The desktop must provide
+`python3`. The extracted package must include the repository-level
+`kikimora.png`. From the root of the extracted Kikimora package run the
+dedicated installer command:
 
 ```bash
 ./browser/chrome/test.sh
@@ -86,18 +97,17 @@ Google Chrome for Testing, and Chromium.
 
 ## Use
 
-Open the extension to see the `primary` and `secondary` lists immediately. Use
-the filter field to find a domain in long lists.
+Open the extension to see every role's list immediately. Use the filter field
+to find a domain in long lists. The role's state from the core snapshot
+(`Ready`, …) is shown next to its name.
 
-To add the current site, choose **Primary** or **Secondary** and press **Add
-domain**. The domain field remains editable before submission.
+To add the current site, choose a role and press **Add domain**. The domain
+field remains editable before submission. Adding a domain that already exists
+in the selected role is reported as such without a rewrite.
 
-To remove an entry, press **Delete** next to it and confirm the action. Add and
-remove operations show a PolicyKit authorization dialog; list viewing does not.
-
-Adding a domain that is already in the other zone is rejected by Kikimora's
-configuration validation rather than silently moving it. Remove it from the old
-zone first.
+To remove an entry, press **Delete** next to it and confirm the action. The
+change is applied through the core socket; if the role list is currently
+protected by a lifecycle transition, the core error is shown in the popup.
 
 ## Uninstall
 

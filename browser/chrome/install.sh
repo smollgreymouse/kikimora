@@ -46,7 +46,6 @@ done
 
 [[ ${EUID} -eq 0 ]] || die 'run via sudo'
 command -v python3 >/dev/null 2>&1 || die 'python3 is required'
-[[ -x /usr/bin/pkexec ]] || die 'pkexec is required (install the policykit-1 package)'
 [[ -x /usr/local/sbin/kikimora ]] || die 'install Kikimora before the Chrome integration'
 
 for file in manifest.json popup.html popup.css popup.js; do
@@ -85,4 +84,4 @@ printf '\nChrome integration installed.\n'
 printf 'Extension ID: %s\n' "${EXTENSION_ID}"
 printf 'Load unpacked extension from: %s\n' "${EXTENSION_DEST}"
 printf '\nOpen chrome://extensions, enable Developer mode, choose Load unpacked, and select that directory.\n'
-printf 'Each domain change uses pkexec and asks for administrator authorization.\n'
+printf 'Domain changes are applied through the Kikimora core socket (%s).\n' "/run/kikimora/core.sock"

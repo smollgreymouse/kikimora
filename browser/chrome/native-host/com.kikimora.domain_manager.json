@@ -1,6 +1,6 @@
 {
   "name": "com.kikimora.domain_manager",
-  "description": "Add Chrome tab domains to Kikimora routing zones",
+  "description": "Manage Kikimora role routing lists from Chrome",
   "path": "/usr/local/libexec/kikimora/browser/kikimora-native-host",
   "type": "stdio",
   "allowed_origins": [

@@ -14014,3 +14014,23 @@ source `38bbb1a297ed0cb4d9cc23714d20c603b43b73a9` из dpkg-repack и
   `chatgpt.com` содержит только `alpn` и `ipv4hint 104.18.32.47`;
   маршрут `104.18.32.47 dev kk-frankfurt` установлен. Старый UI
   перезапущен на релизном `/usr/bin/kikimora-ui`.
+
+
+## Chrome-расширение: роли и control API — 2027-01-01
+
+- `browser/chrome/native-host/kikimora_native_host.py` переведён с legacy
+  CLI `kikimora domains --primary/--secondary` (pkexec) на control-сокет
+  ядра `/run/kikimora/core.sock` (API v3): `GetRoutingLists` →
+  `{roles: [{name, state, domains, count}], zones, counts}`;
+  `add-domain`/`remove-domain` → `GetRoutingLists` + `SetRoutingList`
+  целиком для выбранной роли (комментарии в списке сохраняются, `bypass`
+  отклоняется, неизвестная роль — ошибка без мутации).
+- Popup (`popup.html/js/css`, manifest 0.3.0) показывает радио-выбор роли
+  из ядра вместо Primary/Secondary и карточку на каждую роль с её
+  состоянием и счётчиком. Установщик больше не требует `pkexec`.
+- Проверено: 17 unit-тестов (включая AF_UNIX round-trip) на ВМ — OK;
+  `node --check popup.js` (локально, node 24) — OK; живой прогон на
+  `.51` против реального сокета: `list-domains` вернул
+  `frankfurt: Ready [chatgpt.com]`, add/remove `example.com` прошли через
+  `SetRoutingList` с перезапуском Leshy, список вернулся к
+  `chatgpt.com`, `kk status` — `frankfurt: Ready (amneziawg2)`.

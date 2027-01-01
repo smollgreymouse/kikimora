@@ -41,6 +41,15 @@ if action_icons != {"16": "kikimora.png", "32": "kikimora.png"}:
 PY_ICON
 
 grep -Fq 'src="kikimora.png"' "${SCRIPT_DIR}/extension/popup.html"
+grep -Fq 'id="role-options"' "${SCRIPT_DIR}/extension/popup.html"
+if grep -Fq 'name="zone"' "${SCRIPT_DIR}/extension/popup.html"; then
+  printf 'Popup must select a Kikimora role, not the legacy primary/secondary zone.\n' >&2
+  exit 1
+fi
+if grep -Fq 'pkexec' "${SCRIPT_DIR}/install.sh" "${SCRIPT_DIR}/native-host/kikimora_native_host.py"; then
+  printf 'Chrome integration must use the core control socket, not pkexec.\n' >&2
+  exit 1
+fi
 grep -Fq 'BRAND_IMAGE_SOURCE="${SCRIPT_DIR}/../../kikimora.png"' "${SCRIPT_DIR}/install.sh"
 
 installer_help="$(bash "${ROOT_INSTALLER}" --help)"

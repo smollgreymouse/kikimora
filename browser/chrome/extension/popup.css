@@ -76,12 +76,15 @@ legend {
 }
 
 fieldset {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
   margin: 0 0 12px;
   padding: 0;
   border: 0;
+}
+
+.role-options {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
 }
 
 legend { margin-bottom: 6px; }
